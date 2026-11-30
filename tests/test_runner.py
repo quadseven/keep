@@ -117,9 +117,13 @@ def test_a_credential_with_a_trailing_newline_never_reaches_the_log(caplog):
     server = Server(http(200, b'{"meta": {"rc": "ok"}, "data": []}'))
     collector = UnifiCollector(f"https://127.0.0.1:{server.port}", "TEST-KEY-0001\n", server.pem)
     runner = Runner([collector], 60)
-    with caplog.at_level("DEBUG"):
-        runner.collect_once()
+    try:
+        with caplog.at_level("DEBUG"):
+            runner.collect_once()
+    finally:
+        server.close()
     [record], _ = runner.snapshot()
     assert record.state is SourceState.FAILED
     assert record.reason == "refused: header X-API-KEY has a control character"
     assert "TEST-KEY-0001" not in caplog.text
+    assert not server.thread.is_alive()
