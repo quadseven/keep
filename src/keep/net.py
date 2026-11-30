@@ -117,6 +117,20 @@ def _exchange(
     return _read_body(response, max_bytes)
 
 
+def _refused_header(headers: dict[str, str] | None) -> str | None:
+    """The name of a header whose value holds a control character, or None.
+
+    http.client refuses such a value with a ValueError that quotes it whole, so
+    a credential read with a trailing newline would reach the log in a
+    traceback. Refusing it here, by name only, keeps the value out of every
+    message and off the wire.
+    """
+    for name, value in (headers or {}).items():
+        if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+            return name
+    return None
+
+
 def _reason(error: Exception) -> str:
     """The fixed, displayable reason for a failed exchange."""
     if isinstance(error, TimeoutError):
@@ -144,6 +158,9 @@ def fetch_json(
     parts = urlsplit(url)
     if parts.scheme != "https" or not parts.hostname:
         raise SourceError("refused: not an https URL")
+    refused = _refused_header(headers)
+    if refused is not None:
+        raise SourceError(f"refused: header {refused} has a control character")
     expired = threading.Event()
     try:
         with _verified_socket(parts, trust_pem, limits, expired) as tls:

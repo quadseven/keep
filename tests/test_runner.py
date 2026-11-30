@@ -108,3 +108,22 @@ def test_an_interval_that_would_spin_or_stall_the_loop_is_refused(interval):
 @pytest.mark.parametrize("interval", [60, 900.0])
 def test_a_sane_interval_is_kept(interval):
     assert Runner([Fake([])], interval).interval == interval
+
+
+def test_a_credential_with_a_trailing_newline_never_reaches_the_log(caplog):
+    from keep.collectors.unifi import UnifiCollector
+    from test_net import Server, http
+
+    server = Server(http(200, b'{"meta": {"rc": "ok"}, "data": []}'))
+    collector = UnifiCollector(f"https://127.0.0.1:{server.port}", "TEST-KEY-0001\n", server.pem)
+    runner = Runner([collector], 60)
+    try:
+        with caplog.at_level("DEBUG"):
+            runner.collect_once()
+    finally:
+        server.close()
+    [record], _ = runner.snapshot()
+    assert record.state is SourceState.FAILED
+    assert record.reason == "refused: header X-API-KEY has a control character"
+    assert "TEST-KEY-0001" not in caplog.text
+    assert not server.thread.is_alive()

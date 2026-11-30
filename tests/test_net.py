@@ -30,8 +30,8 @@ class Server:
         self.thread.start()
 
     def serve(self):
-        raw, _ = self.listener.accept()
         try:
+            raw, _ = self.listener.accept()
             tls = self.context.wrap_socket(raw, server_side=True)
             self.received = tls.recv(65536)
             if self.stall:
@@ -42,6 +42,16 @@ class Server:
             tls.close()
         except OSError:
             pass
+
+    def close(self):
+        """Stop a server no request reached: connect once so the blocked accept
+        returns, let the handshake fail on the closed peer, then join."""
+        try:
+            socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+        except OSError:
+            pass  # Nothing listening any more; the thread has already ended.
+        self.thread.join(2)
+        self.listener.close()
 
     @property
     def url(self):
@@ -153,3 +163,22 @@ def test_ssl_context_is_reused_for_the_same_trust_anchor():
     assert _context(None) is _context(None)
     assert _context(first.pem) is _context(first.pem)
     assert _context(first.pem) is not _context(second.pem)
+
+
+@pytest.mark.parametrize(
+    "value", ["TEST-KEY\n", "TEST-KEY\r\n", "TEST\nKEY", "TEST-KEY\x00", "TEST-KEY\x7f"]
+)
+def test_a_header_value_with_a_control_character_fails_closed_without_the_value(value):
+    # A secret mounted from a file often ends in a newline. http.client refuses
+    # it with a ValueError that quotes the whole value, which escaped as an
+    # unexpected error and was logged with its traceback.
+    server = Server(http(200, b"{}"))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, headers={"X-API-KEY": value}, trust_pem=server.pem)
+    finally:
+        server.close()
+    assert caught.value.reason == "refused: header X-API-KEY has a control character"
+    assert "TEST" not in caught.value.reason
+    assert b"TEST" not in server.received
+    assert not server.thread.is_alive()
