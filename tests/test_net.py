@@ -153,3 +153,18 @@ def test_ssl_context_is_reused_for_the_same_trust_anchor():
     assert _context(None) is _context(None)
     assert _context(first.pem) is _context(first.pem)
     assert _context(first.pem) is not _context(second.pem)
+
+
+@pytest.mark.parametrize(
+    "value", ["TEST-KEY\n", "TEST-KEY\r\n", "TEST\nKEY", "TEST-KEY\x00", "TEST-KEY\x7f"]
+)
+def test_a_header_value_with_a_control_character_fails_closed_without_the_value(value):
+    # A secret mounted from a file often ends in a newline. http.client refuses
+    # it with a ValueError that quotes the whole value, which escaped as an
+    # unexpected error and was logged with its traceback.
+    server = Server(http(200, b"{}"))
+    with pytest.raises(SourceError) as caught:
+        fetch_json(server.url, headers={"X-API-KEY": value}, trust_pem=server.pem)
+    assert caught.value.reason == "refused: header X-API-KEY has a control character"
+    assert "TEST" not in caught.value.reason
+    assert b"TEST" not in server.received
