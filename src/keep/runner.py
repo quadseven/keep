@@ -7,6 +7,7 @@ which inventory marks stale, and records the failure.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from collections import deque
 from collections.abc import Sequence
@@ -19,10 +20,21 @@ from keep.model import SourceError, SourceFailure, SourceRecord, SourceState
 
 log = logging.getLogger("keep.runner")
 FAILURES_KEPT = 200
+# Each pass takes a fresh token and reads every source in full, so a shorter
+# interval only adds load on the vendors' APIs.
+MIN_INTERVAL_SECONDS = 60.0
 
 
 class Runner:
     def __init__(self, collectors: Sequence[Collector], interval_seconds: float):
+        # Zero, negative and nan make Event.wait return at once, so the loop
+        # would call every source back to back; inf makes wait raise and stops
+        # collection after one pass. Refuse both at startup.
+        if not math.isfinite(interval_seconds) or interval_seconds < MIN_INTERVAL_SECONDS:
+            raise ValueError(
+                "KEEP_COLLECT_INTERVAL_SECONDS must be a finite number of seconds, "
+                f"at least {MIN_INTERVAL_SECONDS:g}"
+            )
         self.collectors = list(collectors)
         self.interval = interval_seconds
         self.lock = threading.Lock()
