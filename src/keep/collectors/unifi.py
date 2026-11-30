@@ -37,7 +37,13 @@ def _mac(item: dict[str, Any], what: str) -> str:
 def _epoch(value: Any) -> datetime | None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
-    return datetime.fromtimestamp(value, UTC)
+    try:
+        return datetime.fromtimestamp(value, UTC)
+    except (ValueError, OverflowError, OSError):
+        # Past what datetime holds, such as a stamp sent in milliseconds. It is
+        # a display field, so it reads as unknown rather than failing the
+        # whole source.
+        return None
 
 
 class UnifiCollector:

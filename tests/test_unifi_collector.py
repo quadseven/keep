@@ -98,3 +98,17 @@ def test_a_transport_failure_propagates():
 
 def test_missing_config_is_named():
     assert UnifiCollector(None, None).missing() == ["KEEP_UNIFI_BASE_URL", "KEEP_UNIFI_API_KEY"]
+
+
+def test_a_usable_last_seen_is_read():
+    [d] = collector(api([device()])).collect()
+    assert d.last_seen is not None and d.last_seen.year == 2023
+
+
+# Past the year 9999 that datetime can hold: a timestamp sent in milliseconds
+# (about 1.7e12), and one beyond what the platform clock can convert at all.
+@pytest.mark.parametrize("stamp", [1_700_000_000_000, 10**20])
+def test_an_out_of_range_last_seen_stays_unknown_instead_of_failing_the_source(stamp):
+    d, c = collector(api([device(last_seen=stamp)], [client(last_seen=stamp)])).collect()
+    assert d.last_seen is None and c.last_seen is None
+    assert d.name == "switch-1" and c.name == "client-1.example"
