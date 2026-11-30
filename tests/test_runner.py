@@ -1,4 +1,7 @@
+import math
 import threading
+
+import pytest
 
 from keep.model import SourceError, SourceState
 from keep.runner import Runner
@@ -91,3 +94,17 @@ def test_collectors_run_concurrently():
     assert not failures
     assert [record.state for record in records] == [SourceState.OK, SourceState.OK]
     assert [record.observations for record in records] == [["First"], ["Second"]]
+
+
+@pytest.mark.parametrize("interval", [0, -5, 59.9, math.nan, math.inf, -math.inf])
+def test_an_interval_that_would_spin_or_stall_the_loop_is_refused(interval):
+    # Zero, negative and nan make Event.wait return at once, so every pass
+    # would call each source again with no pause; inf raises inside wait and
+    # kills the collector thread after one pass.
+    with pytest.raises(ValueError, match="KEEP_COLLECT_INTERVAL_SECONDS"):
+        Runner([Fake([])], interval)
+
+
+@pytest.mark.parametrize("interval", [60, 900.0])
+def test_a_sane_interval_is_kept(interval):
+    assert Runner([Fake([])], interval).interval == interval
