@@ -182,3 +182,42 @@ def test_a_header_value_with_a_control_character_fails_closed_without_the_value(
     assert "TEST" not in caught.value.reason
     assert b"TEST" not in server.received
     assert not server.thread.is_alive()
+
+
+def test_a_slow_name_lookup_counts_against_the_total_deadline(monkeypatch):
+    """The total deadline started only once the connection was open, so name
+    resolution and every connect attempt ran outside it, and a resolver that
+    stalled held the collector past TOTAL_TIMEOUT."""
+    server = Server(http(200, json.dumps({"ok": 1}).encode()))
+    real = socket.getaddrinfo
+
+    def slow(*args, **kwargs):
+        time.sleep(1.5)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    started = time.monotonic()
+    with pytest.raises(SourceError) as caught:
+        fetch_json(server.url, trust_pem=server.pem, limits=Limits(total_timeout=0.3))
+    assert caught.value.reason == "timed out"
+    assert time.monotonic() - started < 1.2
+    server.close()
+
+
+def test_a_slow_connect_counts_against_the_total_deadline(monkeypatch):
+    """A connect that takes most of its own timeout leaves the exchange only
+    what is left of the total deadline, not a fresh one."""
+    server = Server(http(200, json.dumps({"ok": 1}).encode()))
+    real = socket.socket.connect
+
+    def slow(self, address):
+        time.sleep(0.5)
+        return real(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", slow)
+    started = time.monotonic()
+    with pytest.raises(SourceError) as caught:
+        fetch_json(server.url, trust_pem=server.pem, limits=Limits(total_timeout=0.3))
+    assert caught.value.reason == "timed out"
+    assert time.monotonic() - started < 1.2
+    server.close()

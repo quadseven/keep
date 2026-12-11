@@ -13,11 +13,12 @@ import json
 import socket
 import ssl
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import SplitResult, urlsplit
 
 from keep.model import SourceError
@@ -51,14 +52,79 @@ def _context(trust_pem: str | None) -> ssl.SSLContext:
     return context
 
 
+def _timed_out() -> NoReturn:
+    raise TimeoutError("total deadline passed")
+
+
+def _remaining(deadline: float) -> float:
+    """Seconds left before the total deadline, or TimeoutError when none are."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        _timed_out()
+    return left
+
+
+def _resolve(host: str, port: int, deadline: float) -> list[tuple[Any, ...]]:
+    """getaddrinfo, waited on only until the total deadline.
+
+    The lookup cannot be interrupted, so it runs on a daemon thread and a
+    stalled one is left to the resolver's own limits while the read fails now.
+    """
+    found: list[tuple[Any, ...]] = []
+    failed: list[Exception] = []
+
+    def lookup() -> None:
+        try:
+            found.extend(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except Exception as error:  # noqa: BLE001 - re-raised on the caller's thread
+            failed.append(error)
+
+    thread = threading.Thread(target=lookup, name="keep-resolve", daemon=True)
+    thread.start()
+    thread.join(_remaining(deadline))
+    if thread.is_alive():
+        _timed_out()
+    if failed:
+        raise failed[0]
+    return found
+
+
+def _connect(parts: SplitResult, limits: Limits, deadline: float) -> socket.socket:
+    """A connected socket, with resolution and every attempt inside the deadline."""
+    last: OSError = OSError("no address")
+    for family, kind, proto, _, address in _resolve(parts.hostname, parts.port or 443, deadline):
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.settimeout(min(limits.connect_timeout, _remaining(deadline)))
+            sock.connect(address)
+            return sock
+        except OSError as error:
+            sock.close()
+            if isinstance(error, TimeoutError) and deadline <= time.monotonic():
+                raise
+            last = error
+    raise last
+
+
 @contextmanager
 def _verified_socket(
-    parts: SplitResult, trust_pem: str | None, limits: Limits, expired: threading.Event
+    parts: SplitResult,
+    trust_pem: str | None,
+    limits: Limits,
+    expired: threading.Event,
+    deadline: float,
 ) -> Iterator[ssl.SSLSocket]:
-    """A TLS socket past verification, closed by force at the total deadline."""
-    raw = socket.create_connection(
-        (parts.hostname, parts.port or 443), timeout=limits.connect_timeout
-    )
+    """A TLS socket past verification, closed by force at the total deadline.
+
+    The deadline is set before the name lookup, so resolution, every connect
+    attempt, the handshake and the exchange all share the one total budget.
+    """
+    raw = _connect(parts, limits, deadline)
+    try:
+        left = _remaining(deadline)
+    except TimeoutError:
+        raw.close()
+        raise
     raw.settimeout(limits.read_timeout)
     tls = _context(trust_pem).wrap_socket(
         raw, server_hostname=parts.hostname, do_handshake_on_connect=False
@@ -73,7 +139,7 @@ def _verified_socket(
         except OSError:
             pass  # The peer already closed; the reader fails either way.
 
-    timer = threading.Timer(limits.total_timeout, expire)
+    timer = threading.Timer(left, expire)
     timer.daemon = True
     timer.start()
     try:
@@ -162,8 +228,9 @@ def fetch_json(
     if refused is not None:
         raise SourceError(f"refused: header {refused} has a control character")
     expired = threading.Event()
+    deadline = time.monotonic() + limits.total_timeout
     try:
-        with _verified_socket(parts, trust_pem, limits, expired) as tls:
+        with _verified_socket(parts, trust_pem, limits, expired, deadline) as tls:
             data = _exchange(tls, parts, headers, body, limits.max_bytes)
     except SourceError:
         raise
