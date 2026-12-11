@@ -85,22 +85,19 @@ class Action1Collector:
             raise SourceError("malformed payload: token")
         return token
 
-    def _endpoints(self, organization: str, headers: dict[str, str]) -> list[dict[str, Any]]:
-        """Every endpoint, or SourceError: a short list would hide devices."""
+    def _paged(self, url: str, headers: dict[str, str], what: str) -> list[dict[str, Any]]:
+        """Every item of a paged list, or SourceError: a short list would hide devices."""
         collected: list[dict[str, Any]] = []
-        url: str | None = (
-            f"{self.base_url}/endpoints/managed/{quote(organization, safe='')}"
-            f"?fields=*&limit={PAGE_SIZE}"
-        )
+        next_url: str | None = url
         total = None
         for _ in range(MAX_PAGES):
-            document = self.fetch(url, headers=headers)
-            collected.extend(_items(document, "endpoints"))
+            document = self.fetch(next_url, headers=headers)
+            collected.extend(_items(document, what))
             total = document.get("total_items")
-            url = text(document.get("next_page"))
-            if url is None:
+            next_url = text(document.get("next_page"))
+            if next_url is None:
                 break
-            if not url.startswith(f"{self.base_url}/"):
+            if not next_url.startswith(f"{self.base_url}/"):
                 # The bearer token only ever goes back to the configured API.
                 raise SourceError("malformed payload: next_page")
         else:
@@ -111,14 +108,22 @@ class Action1Collector:
             raise SourceError("malformed payload: total_items") from error
         if len(collected) != expected:
             raise SourceError("partial response")
-        # Pages are read by offset, so an endpoint added or removed between
-        # two reads shifts the list: one endpoint comes back twice and another
-        # is never returned, while the count still matches total_items.
-        # A missing id is left for the endpoint read to report as malformed.
+        # Pages are read by offset, so an item added or removed between two
+        # reads shifts the list: one item comes back twice and another is
+        # never returned, while the count still matches total_items.
+        # A missing id is left for the caller's read to report as malformed.
         ids = [ref for ref in (text(item.get("id")) for item in collected) if ref]
         if len(set(ids)) != len(ids):
             raise SourceError("partial response")
         return collected
+
+    def _endpoints(self, organization: str, headers: dict[str, str]) -> list[dict[str, Any]]:
+        return self._paged(
+            f"{self.base_url}/endpoints/managed/{quote(organization, safe='')}"
+            f"?fields=*&limit={PAGE_SIZE}",
+            headers,
+            "endpoints",
+        )
 
     def _observation(self, item: dict[str, Any], now: datetime) -> Observation:
         updates = _pair(item.get("missing_updates"), "missing_updates")
@@ -147,9 +152,9 @@ class Action1Collector:
         headers = {"Authorization": f"Bearer {self._token()}"}
         now = datetime.now(UTC)
         observations: list[Observation] = []
-        for organization in _items(
-            self.fetch(f"{self.base_url}/organizations", headers=headers), "organizations"
-        ):
+        # The organization list pages like the endpoint list. Reading only its
+        # first page would drop every endpoint of the organizations after it.
+        for organization in self._paged(f"{self.base_url}/organizations", headers, "organizations"):
             endpoints = self._endpoints(required(organization, "id"), headers)
             observations.extend(self._observation(item, now) for item in endpoints)
         return observations

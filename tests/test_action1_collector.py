@@ -28,7 +28,10 @@ class FakeApi:
     def __init__(self, pages=None, total=None, organizations=None, token=None):
         self.pages = pages if pages is not None else [([endpoint()], None)]
         self.total = total
-        self.organizations = organizations or {"items": [{"id": "TEST-ORG-0001"}]}
+        self.organizations = organizations or {
+            "items": [{"id": "TEST-ORG-0001"}],
+            "total_items": 1,
+        }
         self.token = token or {"access_token": "TEST-TOKEN"}
         self.seen = []
         self.page = 0
@@ -38,7 +41,9 @@ class FakeApi:
         if url.endswith("/oauth2/token"):
             assert body
             return self.token
-        if url.endswith("/organizations"):
+        if "/organizations" in url:
+            if isinstance(self.organizations, dict) and "pages" in self.organizations:
+                return self.organizations["pages"][url]
             return self.organizations
         items, next_page = self.pages[self.page]
         self.page += 1
@@ -120,6 +125,60 @@ def test_a_next_page_on_another_host_never_gets_the_token():
 def test_a_bad_endpoint_fails_the_source(item):
     with pytest.raises(SourceError, match="malformed payload"):
         collector(FakeApi(pages=[([item], None)])).collect()
+
+
+def org_pages(*pages):
+    """Organization pages keyed by URL; each holds its ids and whether a page follows."""
+    total = sum(len(ids) for ids, _ in pages)
+    urls = [f"{BASE}/organizations"] + [f"{BASE}/organizations?from={n}" for n in range(1, 9)]
+    return {
+        "pages": {
+            urls[n]: {
+                "items": [{"id": ref} for ref in ids],
+                "total_items": total,
+                "next_page": urls[n + 1] if more else "",
+            }
+            for n, (ids, more) in enumerate(pages)
+        }
+    }
+
+
+def test_it_follows_organization_pages():
+    # Before, only the first page of organizations was read and the source
+    # still read as OK, so every endpoint of the second organization was lost.
+    api = FakeApi(
+        pages=[([endpoint()], None), ([endpoint(id="TEST-ENDPOINT-0002")], None)],
+        organizations=org_pages((["TEST-ORG-0001"], True), (["TEST-ORG-0002"], False)),
+    )
+    api.total = 1
+    refs = sorted(o.ref for o in collector(api).collect())
+    assert refs == ["TEST-ENDPOINT-0001", "TEST-ENDPOINT-0002"]
+    assert any(url.endswith("/organizations?from=1") for url, _ in api.seen)
+
+
+def test_a_short_organization_list_is_a_failure():
+    api = FakeApi(organizations={"items": [{"id": "TEST-ORG-0001"}], "total_items": 2})
+    with pytest.raises(SourceError, match="partial response"):
+        collector(api).collect()
+
+
+def test_an_organization_list_without_a_total_fails_the_source():
+    api = FakeApi(organizations={"items": [{"id": "TEST-ORG-0001"}]})
+    with pytest.raises(SourceError, match="malformed payload: total_items"):
+        collector(api).collect()
+
+
+def test_an_organization_next_page_on_another_host_never_gets_the_token():
+    api = FakeApi(
+        organizations={
+            "items": [{"id": "TEST-ORG-0001"}],
+            "total_items": 2,
+            "next_page": "https://evil.example.net/organizations",
+        }
+    )
+    with pytest.raises(SourceError, match="next_page"):
+        collector(api).collect()
+    assert not any("evil" in url for url, _ in api.seen)
 
 
 @pytest.mark.parametrize("document", [{}, [], {"items": "x"}, {"items": ["x"]}])
