@@ -83,6 +83,24 @@ def test_a_short_list_is_a_failure_not_fewer_devices():
         collector(FakeApi(total=2)).collect()
 
 
+def test_an_endpoint_listed_twice_is_a_partial_response():
+    # The list changed between page reads: an endpoint added at the front
+    # pushed TEST-ENDPOINT-0002 onto the second page as well, so the count
+    # still matches total_items while the new endpoint was never returned.
+    second = f"{BASE}/endpoints/managed/TEST-ORG-0001?from=2"
+    third = f"{BASE}/endpoints/managed/TEST-ORG-0001?from=4"
+    ids = [f"TEST-ENDPOINT-000{n}" for n in range(1, 5)]
+    api = FakeApi(
+        pages=[
+            ([endpoint(id=ids[0]), endpoint(id=ids[1])], second),
+            ([endpoint(id=ids[1]), endpoint(id=ids[2])], third),
+            ([endpoint(id=ids[3])], None),
+        ],
+    )
+    with pytest.raises(SourceError, match="partial response"):
+        collector(api).collect()
+
+
 def test_a_next_page_on_another_host_never_gets_the_token():
     api = FakeApi(pages=[([endpoint()], "https://evil.example.net/x"), ([], None)])
     with pytest.raises(SourceError, match="next_page"):

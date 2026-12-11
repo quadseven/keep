@@ -111,6 +111,13 @@ class Action1Collector:
             raise SourceError("malformed payload: total_items") from error
         if len(collected) != expected:
             raise SourceError("partial response")
+        # Pages are read by offset, so an endpoint added or removed between
+        # two reads shifts the list: one endpoint comes back twice and another
+        # is never returned, while the count still matches total_items.
+        # A missing id is left for the endpoint read to report as malformed.
+        ids = [ref for ref in (text(item.get("id")) for item in collected) if ref]
+        if len(set(ids)) != len(ids):
+            raise SourceError("partial response")
         return collected
 
     def _observation(self, item: dict[str, Any], now: datetime) -> Observation:
