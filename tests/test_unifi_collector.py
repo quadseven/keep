@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from fixtures import mac
@@ -112,3 +114,70 @@ def test_an_out_of_range_last_seen_stays_unknown_instead_of_failing_the_source(s
     d, c = collector(api([device(last_seen=stamp)], [client(last_seen=stamp)])).collect()
     assert d.last_seen is None and c.last_seen is None
     assert d.name == "switch-1" and c.name == "client-1.example"
+
+
+def test_devices_and_clients_are_fetched_concurrently():
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def fetch(url, headers=None, trust_pem=None):
+        barrier.wait()
+        rows = [device()] if url.endswith("stat/device") else [client()]
+        return {"meta": {"rc": "ok"}, "data": rows}
+
+    d, c = collector(fetch).collect()
+    assert d.kind is Kind.NETWORK_DEVICE and d.name == "switch-1"
+    assert c.kind is Kind.CLIENT and c.name == "client-1.example"
+    assert d.observed_at == c.observed_at
+
+
+def test_output_order_is_devices_then_clients_even_when_clients_finish_first():
+    clients_done = threading.Event()
+    devices_payload = [
+        device(mac=mac(0x10), name="switch-1"),
+        device(mac=mac(0x11), name="ap-1"),
+    ]
+    clients_payload = [
+        client(mac=mac(0x20), hostname="client-1.example"),
+        client(mac=mac(0x21), hostname="client-2.example"),
+    ]
+
+    def fetch(url, headers=None, trust_pem=None):
+        if url.endswith("stat/device"):
+            assert clients_done.wait(timeout=2.0)
+            return {"meta": {"rc": "ok"}, "data": devices_payload}
+        clients_done.set()
+        return {"meta": {"rc": "ok"}, "data": clients_payload}
+
+    observations = collector(fetch).collect()
+    assert [obs.kind for obs in observations] == [
+        Kind.NETWORK_DEVICE,
+        Kind.NETWORK_DEVICE,
+        Kind.CLIENT,
+        Kind.CLIENT,
+    ]
+    assert [obs.name for obs in observations] == [
+        "switch-1",
+        "ap-1",
+        "client-1.example",
+        "client-2.example",
+    ]
+    assert len({obs.observed_at for obs in observations}) == 1
+
+
+@pytest.mark.parametrize("failing_path", ["stat/device", "stat/sta"])
+@pytest.mark.parametrize(
+    ("error", "match"),
+    [
+        (SourceError("timed out"), "timed out"),
+        (RuntimeError("unexpected boom"), "unexpected boom"),
+    ],
+)
+def test_partial_endpoint_failure_fails_closed(failing_path, error, match):
+    def fetch(url, headers=None, trust_pem=None):
+        if url.endswith(failing_path):
+            raise error
+        rows = [device()] if url.endswith("stat/device") else [client()]
+        return {"meta": {"rc": "ok"}, "data": rows}
+
+    with pytest.raises(type(error), match=match):
+        collector(fetch).collect()

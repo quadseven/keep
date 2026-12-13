@@ -69,10 +69,15 @@ def obs(name="<b>host</b>", **over):
     return Observation(**fields)
 
 
-def client(records, token=TOKEN, *, security_db=None, alive: bool = True):
+def client(records, token=TOKEN, *, security_db=None, alive: bool = True, whois=None):
     who = Who("operator@example.com", "TEST-NODE-1")
     gate = Gate(
-        token, ["127.0.0.1/32"], {"operator@example.com"}, set(), lambda _: who, TEST_TAILNET
+        token,
+        ["127.0.0.1/32"],
+        {"operator@example.com"},
+        set(),
+        whois if whois is not None else lambda _: who,
+        TEST_TAILNET,
     )
     app = create_app(gate, FakeRunner(records, alive=alive), security_db=security_db)
     return TestClient(app, client=("127.0.0.1", 5000))
@@ -337,3 +342,65 @@ def test_security_headers_middleware_passes_non_http_scopes_through(scope, messa
     assert seen["receive"] is receive
     assert seen["send"] is send
     assert sent == [message]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (TAILNET_CLIENT, "203.0.113.9"),
+        ("203.0.113.9", TAILNET_CLIENT),
+        (TAILNET_CLIENT, "198.51.100.6"),
+    ],
+)
+def test_duplicate_forwarded_for_headers_are_refused(first, second):
+    calls = []
+
+    def whois(ip):
+        calls.append(ip)
+        return Who("operator@example.com", "TEST-NODE-1")
+
+    web = client([ok_record(obs("TEST-DEVICE"))], whois=whois)
+    headers = [
+        ("X-Forwarded-For", first),
+        ("X-Forwarded-For", second),
+        ("X-Keep-Proxy-Token", TOKEN),
+    ]
+    api_response = web.get("/api/v1/devices", headers=headers)
+    assert api_response.status_code == 403
+    assert api_response.json()["reason"] == "no_client"
+
+    page_response = web.get("/", headers=headers)
+    assert page_response.status_code == 403
+    assert "TEST-DEVICE" not in page_response.text
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (TOKEN, "WRONG-PROXY-TOKEN"),
+        ("WRONG-PROXY-TOKEN", TOKEN),
+        (TOKEN, TOKEN),
+    ],
+)
+def test_duplicate_proxy_token_headers_are_refused(first, second):
+    calls = []
+
+    def whois(ip):
+        calls.append(ip)
+        return Who("operator@example.com", "TEST-NODE-1")
+
+    web = client([ok_record(obs("TEST-DEVICE"))], whois=whois)
+    headers = [
+        ("X-Forwarded-For", TAILNET_CLIENT),
+        ("X-Keep-Proxy-Token", first),
+        ("X-Keep-Proxy-Token", second),
+    ]
+    api_response = web.get("/api/v1/devices", headers=headers)
+    assert api_response.status_code == 403
+    assert api_response.json()["reason"] == "bad_proxy_token"
+
+    page_response = web.get("/", headers=headers)
+    assert page_response.status_code == 403
+    assert "TEST-DEVICE" not in page_response.text
+    assert calls == []
