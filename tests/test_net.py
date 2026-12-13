@@ -40,9 +40,10 @@ class Server:
             if self.hold is not None:
                 self.hold.wait(5)
             if self.stall:
+                tls.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
                 while True:
-                    tls.sendall(b"X-Slow: 1\r\n" if self.received else b"")
-                    time.sleep(0.05)
+                    tls.sendall(b" ")
+                    time.sleep(0.01)
             tls.sendall(self.reply)
             tls.close()
         except OSError:
@@ -136,21 +137,28 @@ def test_an_oversized_body_is_a_failure():
 def test_a_server_that_drips_forever_hits_the_total_deadline():
     server = Server(stall=True)
     started = time.monotonic()
-    with pytest.raises(SourceError) as caught:
-        fetch_json(
-            server.url, trust_pem=server.pem, limits=Limits(read_timeout=5, total_timeout=0.4)
-        )
-    assert caught.value.reason in ("timed out", "bad HTTP response")
-    assert time.monotonic() - started < 3
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(
+                server.url, trust_pem=server.pem, limits=Limits(read_timeout=5, total_timeout=0.05)
+            )
+    finally:
+        server.close()
+    assert caught.value.reason == "timed out"
+    assert time.monotonic() - started < 1
 
 
 def test_a_silent_server_times_out():
     listener = socket.create_server(("127.0.0.1", 0))
     port = listener.getsockname()[1]
-    with pytest.raises(SourceError) as caught:
-        fetch_json(f"https://127.0.0.1:{port}/", limits=Limits(read_timeout=0.2, total_timeout=1))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(
+                f"https://127.0.0.1:{port}/", limits=Limits(read_timeout=0.05, total_timeout=1)
+            )
+    finally:
+        listener.close()
     assert caught.value.reason == "timed out"
-    listener.close()
 
 
 def test_a_refused_connection_is_a_failure():
@@ -195,18 +203,23 @@ def test_a_slow_name_lookup_counts_against_the_total_deadline(monkeypatch):
     stalled held the collector past TOTAL_TIMEOUT."""
     server = Server(http(200, json.dumps({"ok": 1}).encode()))
     real = socket.getaddrinfo
+    release = threading.Event()
 
     def slow(*args, **kwargs):
-        time.sleep(1.5)
+        release.wait(2)
         return real(*args, **kwargs)
 
     monkeypatch.setattr(socket, "getaddrinfo", slow)
     started = time.monotonic()
-    with pytest.raises(SourceError) as caught:
-        fetch_json(server.url, trust_pem=server.pem, limits=Limits(total_timeout=0.3))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=server.pem, limits=Limits(total_timeout=0.05))
+    finally:
+        release.set()
+        monkeypatch.undo()
+        server.close()
     assert caught.value.reason == "timed out"
-    assert time.monotonic() - started < 1.2
-    server.close()
+    assert time.monotonic() - started < 1
 
 
 def test_a_slow_connect_counts_against_the_total_deadline(monkeypatch):
@@ -216,16 +229,19 @@ def test_a_slow_connect_counts_against_the_total_deadline(monkeypatch):
     real = socket.socket.connect
 
     def slow(self, address):
-        time.sleep(0.5)
+        time.sleep(0.08)
         return real(self, address)
 
     monkeypatch.setattr(socket.socket, "connect", slow)
     started = time.monotonic()
-    with pytest.raises(SourceError) as caught:
-        fetch_json(server.url, trust_pem=server.pem, limits=Limits(total_timeout=0.3))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=server.pem, limits=Limits(total_timeout=0.05))
+    finally:
+        monkeypatch.undo()
+        server.close()
     assert caught.value.reason == "timed out"
-    assert time.monotonic() - started < 1.2
-    server.close()
+    assert time.monotonic() - started < 1
 
 
 def test_a_dns_resolution_failure_fails_closed(monkeypatch):
