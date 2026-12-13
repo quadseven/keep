@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -13,7 +15,19 @@ from keep.net import fetch_json
 
 PAGE_SIZE = 100
 MAX_PAGES = 100
+MAX_ORG_WORKERS = 4
 LAST_SEEN_FORMAT = "%Y-%m-%d_%H-%M-%S"
+_MAC_SPLIT = re.compile(r"[,;\s]+")
+
+
+def _macs(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        candidates: Any = _MAC_SPLIT.split(value)
+    elif isinstance(value, list | tuple):
+        candidates = value
+    else:
+        return ()
+    return tuple(dict.fromkeys(addr for part in candidates if (addr := mac(part)) is not None))
 
 
 def _items(document: Any, what: str) -> list[dict[str, Any]]:
@@ -128,7 +142,6 @@ class Action1Collector:
     def _observation(self, item: dict[str, Any], now: datetime) -> Observation:
         updates = _pair(item.get("missing_updates"), "missing_updates")
         vulns = _pair(item.get("vulnerabilities"), "vulnerabilities")
-        address = mac(item.get("MAC"))
         return Observation(
             source=self.name,
             ref=required(item, "id"),
@@ -137,7 +150,7 @@ class Action1Collector:
             name=text(item.get("name")) or text(item.get("device_name")) or required(item, "id"),
             detail=text(item.get("OS")) or text(item.get("platform")),
             serial=serial(item.get("serial")),
-            macs=(address,) if address else (),
+            macs=_macs(item.get("MAC")),
             online=_online(item.get("status")),
             last_seen=_last_seen(item.get("last_seen")),
             updates_critical=updates[0],
@@ -151,10 +164,25 @@ class Action1Collector:
     def collect(self) -> list[Observation]:
         headers = {"Authorization": f"Bearer {self._token()}"}
         now = datetime.now(UTC)
-        observations: list[Observation] = []
         # The organization list pages like the endpoint list. Reading only its
         # first page would drop every endpoint of the organizations after it.
-        for organization in self._paged(f"{self.base_url}/organizations", headers, "organizations"):
-            endpoints = self._endpoints(required(organization, "id"), headers)
+        organizations = self._paged(f"{self.base_url}/organizations", headers, "organizations")
+        org_ids = [required(organization, "id") for organization in organizations]
+        if len(org_ids) <= 1:
+            endpoint_lists = [self._endpoints(org_id, headers) for org_id in org_ids]
+        else:
+            with ThreadPoolExecutor(
+                max_workers=min(MAX_ORG_WORKERS, len(org_ids)),
+                thread_name_prefix="keep-action1",
+            ) as pool:
+                futures = [pool.submit(self._endpoints, org_id, headers) for org_id in org_ids]
+                try:
+                    endpoint_lists = [future.result() for future in futures]
+                except BaseException:
+                    for future in futures:
+                        future.cancel()
+                    raise
+        observations: list[Observation] = []
+        for endpoints in endpoint_lists:
             observations.extend(self._observation(item, now) for item in endpoints)
         return observations
