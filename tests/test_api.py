@@ -1,6 +1,20 @@
+import json
 from datetime import UTC, datetime
 
+from fastapi.encoders import jsonable_encoder
+
+from keep import api
 from keep.model import Kind, SourceRecord, SourceState
+from keep.security import (
+    Breach,
+    Control,
+    CryptoAccount,
+    DeviceReading,
+    DeviceSecurity,
+    Incident,
+    Person,
+    Security,
+)
 from test_web import HEADERS, NOW, client, obs, ok_record
 
 
@@ -97,3 +111,150 @@ def test_timestamps_are_iso_strings():
     reading = obs("TEST-DEVICE", last_seen=moment)
     devices = client([ok_record(reading)]).get("/api/v1/devices", headers=HEADERS).json()
     assert devices["devices"][0]["readings"][0]["last_seen"] == moment.isoformat()
+
+
+def test_security_serializer_matches_jsonable_encoder_when_unconfigured():
+    data = Security(configured=False)
+    serialized = api.security(data)
+    expected = jsonable_encoder(data)
+    assert serialized == expected
+    assert json.dumps(serialized) == json.dumps(expected)
+
+
+def test_security_serializer_matches_jsonable_encoder_when_populated():
+    t1 = datetime(2026, 1, 10, 8, 30, 15, tzinfo=UTC)
+    t2 = datetime(2026, 1, 10, 9, 45, 0, tzinfo=UTC)
+    incident = Incident(
+        id=1,
+        kind="vendor",
+        service="TEST-SERVICE-1",
+        title="TEST-VENDOR-NOTICE",
+        severity="high",
+        action="Update client",
+        reported_on="2026-01-08",
+        state="open",
+        state_checked_on="2026-01-09",
+        affected_people=["TEST-PERSON-1", "TEST-PERSON-2"],
+    )
+    data = Security(
+        configured=True,
+        people=[
+            Person(
+                name="TEST-PERSON-1",
+                breach=Breach(
+                    count=2,
+                    latest_breach_name="TEST-BREACH-1",
+                    latest_breach_on="2026-01-01",
+                    passwords_involved=True,
+                    checked_on="2026-01-02",
+                ),
+                controls=[
+                    Control("equifax_freeze", "Equifax credit freeze", "in place", "2026-01-03"),
+                    Control("experian_freeze", "Experian credit freeze", "missing", "2026-01-03"),
+                    Control("transunion_freeze", "TransUnion credit freeze"),
+                ],
+                devices=[
+                    DeviceSecurity(
+                        name="TEST-LAPTOP",
+                        readings=[
+                            DeviceReading(
+                                source="Action1",
+                                source_state=SourceState.OK,
+                                kind=Kind.COMPUTER,
+                                observed_at=t1,
+                                updates_critical=3,
+                                updates_other=1,
+                                firmware_pending=None,
+                            ),
+                            DeviceReading(
+                                source="UniFi",
+                                source_state=SourceState.PENDING,
+                                kind=Kind.CLIENT,
+                                observed_at=t2,
+                                updates_critical=None,
+                                updates_other=None,
+                                firmware_pending=None,
+                            ),
+                        ],
+                    ),
+                    DeviceSecurity(
+                        name="TEST-SWITCH",
+                        readings=[
+                            DeviceReading(
+                                source="UniFi",
+                                source_state=SourceState.FAILED,
+                                kind=Kind.NETWORK_DEVICE,
+                                observed_at=t2,
+                                updates_critical=None,
+                                updates_other=None,
+                                firmware_pending=True,
+                            ),
+                            DeviceReading(
+                                source="Action1",
+                                source_state=SourceState.NOT_CONFIGURED,
+                                kind=Kind.COMPUTER,
+                                observed_at=t1,
+                                updates_critical=0,
+                                updates_other=None,
+                                firmware_pending=False,
+                            ),
+                        ],
+                        av_status="unknown",
+                        os_support="unknown",
+                    ),
+                    DeviceSecurity(name="TEST-UNREAD"),
+                ],
+                crypto_accounts=[
+                    CryptoAccount(
+                        service="TEST-CUSTODY-1",
+                        controls=[
+                            Control("mfa", "Passkey or 2FA", "in place", "2026-01-04"),
+                            Control(
+                                "withdrawal",
+                                "Withdrawal controls",
+                                "not offered",
+                                "2026-01-05",
+                            ),
+                        ],
+                    )
+                ],
+            ),
+            Person(
+                name="TEST-PERSON-2",
+                breach=Breach(
+                    count=None,
+                    latest_breach_name=None,
+                    latest_breach_on=None,
+                    passwords_involved=None,
+                    checked_on=None,
+                ),
+                controls=[Control("email_mfa", "Primary email passkey or 2FA", "unknown", None)],
+                devices=[],
+                crypto_accounts=[],
+            ),
+        ],
+        incidents=[
+            incident,
+            Incident(
+                id=2,
+                kind="breach",
+                service=None,
+                title="TEST-BREACH-NOTICE",
+                severity="critical",
+                action="Rotate password",
+                reported_on="2026-01-05",
+                state="done",
+                state_checked_on="2026-01-06",
+                affected_people=["TEST-PERSON-2"],
+            ),
+        ],
+    )
+
+    serialized = api.security(data)
+    expected = jsonable_encoder(data)
+    assert serialized == expected
+    assert json.dumps(serialized) == json.dumps(expected)
+
+    # Mutating serialized lists must not mutate the source dataclasses.
+    serialized["incidents"][0]["affected_people"].append("TEST-EXTRA")
+    assert incident.affected_people == ["TEST-PERSON-1", "TEST-PERSON-2"]

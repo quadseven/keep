@@ -9,7 +9,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -121,7 +120,7 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
         data = security_data()
         if data is None:
             return JSONResponse({"error": "Security database unavailable"}, 503)
-        return JSONResponse(jsonable_encoder(data))
+        return JSONResponse(api.security(data))
 
     @app.get("/security", response_class=HTMLResponse)
     def security_index(request: Request) -> HTMLResponse:
