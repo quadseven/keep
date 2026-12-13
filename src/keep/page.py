@@ -23,6 +23,7 @@ SEVERITY_LABELS = {
     Severity.MEDIUM: "medium",
     Severity.LOW: "low",
 }
+SEVERITY_BY_NAME = {label: level for level, label in SEVERITY_LABELS.items()}
 
 NOT_COLLECTED = (
     "Not collected yet: antivirus, Proxmox, Kubernetes, SSH hosts, image SBOM matching. "
@@ -51,6 +52,11 @@ ul{margin:6px 0 0;padding:0;list-style:none}li{padding:1px 0}
 .critical{color:var(--crit)}.high{color:var(--high)}.medium{color:var(--med)}.low{color:var(--low)}
 details{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:8px}
 summary{cursor:pointer;font-weight:600}a{color:inherit}
+.filter{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.filter input,.filter select,.filter button{font:inherit;font-size:14px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+.filter input{flex:1 1 200px;min-width:0}
+.filter button{cursor:pointer;font-weight:600}
+.filter-summary{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;margin-top:8px;font-size:13px;color:var(--mute)}
 """
 
 
@@ -108,14 +114,102 @@ def _device(device: Device) -> str:
     )
 
 
-def _folded(title: str, devices: list[Device]) -> str:
+def _folded(title: str, devices: list[Device], *, open_by_default: bool = False) -> str:
     if not devices:
         return ""
+    tag = "<details open>" if open_by_default else "<details>"
     return (
-        f"<details><summary>{escape(title)}: {len(devices)}</summary>"
+        f"{tag}<summary>{escape(title)}: {len(devices)}</summary>"
         + "".join(_device(device) for device in devices)
         + "</details>"
     )
+
+
+def _normalize_filters(
+    query: str, severity: str, source: str
+) -> tuple[str, Severity | None, str, str]:
+    clean_query = query.strip()
+    clean_severity_name = severity.strip().lower()
+    target_severity = SEVERITY_BY_NAME.get(clean_severity_name)
+    if target_severity is None:
+        clean_severity_name = ""
+    clean_source = source.strip()
+    return clean_query, target_severity, clean_severity_name, clean_source
+
+
+def _matches(device: Device, query: str, severity: Severity | None, source: str) -> bool:
+    if severity is not None and not any(f.severity is severity for f in device.findings):
+        return False
+    if source and not any(s.lower() == source.lower() for s in device.sources):
+        return False
+    if query:
+        needle = query.lower()
+        haystacks = [device.name, *device.sources, *(f.summary for f in device.findings)]
+        if device.detail:
+            haystacks.append(device.detail)
+        if not any(needle in text.lower() for text in haystacks):
+            return False
+    return True
+
+
+def _filter_view(view: View, query: str, severity: Severity | None, source: str) -> View:
+    return View(
+        attention=[d for d in view.attention if _matches(d, query, severity, source)],
+        unknown=[d for d in view.unknown if _matches(d, query, severity, source)],
+        healthy=[d for d in view.healthy if _matches(d, query, severity, source)],
+        clients=[d for d in view.clients if _matches(d, query, severity, source)],
+    )
+
+
+def _count(view: View) -> int:
+    return len(view.attention) + len(view.unknown) + len(view.healthy) + len(view.clients)
+
+
+def _filter_bar(
+    records: list[SourceRecord],
+    query: str,
+    severity_name: str,
+    source: str,
+    matched: int,
+    total: int,
+    active: bool,
+) -> str:
+    severity_options = ['<option value="">All severities</option>']
+    for label in SEVERITY_LABELS.values():
+        selected = " selected" if label == severity_name else ""
+        severity_options.append(f'<option value="{label}"{selected}>{label.capitalize()}</option>')
+    source_options = ['<option value="">All sources</option>']
+    for name in dict.fromkeys(record.name for record in records):
+        selected = " selected" if source and name.lower() == source.lower() else ""
+        escaped_name = escape(name)
+        source_options.append(f'<option value="{escaped_name}"{selected}>{escaped_name}</option>')
+    form = (
+        '<form method="get" action="/" class="filter">'
+        f'<input type="search" name="q" value="{escape(query)}" '
+        'placeholder="Search devices, findings, sources" aria-label="Search devices">'
+        f'<select name="severity" aria-label="Severity">{"".join(severity_options)}</select>'
+        f'<select name="source" aria-label="Source">{"".join(source_options)}</select>'
+        '<button type="submit">Filter</button>'
+        "</form>"
+    )
+    if not active:
+        return form
+    terms = []
+    if query:
+        terms.append(f'q: "{escape(query)}"')
+    if severity_name:
+        terms.append(f"severity: {escape(severity_name)}")
+    if source:
+        terms.append(f"source: {escape(source)}")
+    noun = "device" if total == 1 else "devices"
+    detail = f" ({', '.join(terms)})" if terms else ""
+    summary = (
+        '<div class="filter-summary">'
+        f"<span>Showing {matched} of {total} {noun}{detail}</span>"
+        '<a href="/">Clear filters</a>'
+        "</div>"
+    )
+    return form + summary
 
 
 def _shell(body: str) -> str:
@@ -132,24 +226,49 @@ def inventory_page(
     failures: list[SourceFailure],
     identity: str,
     now: datetime,
+    *,
+    query: str = "",
+    severity: str = "",
+    source: str = "",
 ) -> str:
     known = any(record.last_success for record in records)
+    clean_query, target_severity, severity_name, clean_source = _normalize_filters(
+        query, severity, source
+    )
+    active = bool(clean_query or target_severity is not None or clean_source)
+    total = _count(view)
+    shown = _filter_view(view, clean_query, target_severity, clean_source) if active else view
+    matched = _count(shown)
     parts = [
         "<h1>Keep</h1>",
         f'<div class="sub">Signed in as {escape(identity)}</div>',
         '<p><a href="/security">Security</a></p>',
         _sources(records, now),
+        _filter_bar(records, clean_query, severity_name, clean_source, matched, total, active),
         "<h2>Needs attention, worst first</h2>",
     ]
-    if view.attention:
-        parts.extend(_device(device) for device in view.attention)
-    elif known:
-        parts.append('<p class="sub">Nothing flagged by the sources read so far.</p>')
-    else:
+    if shown.attention:
+        parts.extend(_device(device) for device in shown.attention)
+    elif not known:
         parts.append('<p class="sub">No source has been read yet, so this list says nothing.</p>')
-    parts.append(_folded("Unknown, not enough data to call", view.unknown))
-    parts.append(_folded("Healthy", view.healthy))
-    parts.append(_folded("Other network clients, seen on the network only", view.clients))
+    elif active:
+        message = (
+            "No devices match the current filters."
+            if matched == 0
+            else "No devices needing attention match the current filters."
+        )
+        parts.append(f'<p class="sub">{message}</p>')
+    else:
+        parts.append('<p class="sub">Nothing flagged by the sources read so far.</p>')
+    parts.append(_folded("Unknown, not enough data to call", shown.unknown, open_by_default=active))
+    parts.append(_folded("Healthy", shown.healthy, open_by_default=active))
+    parts.append(
+        _folded(
+            "Other network clients, seen on the network only",
+            shown.clients,
+            open_by_default=active,
+        )
+    )
     if failures:
         rows = "".join(
             f"<li>{_age(f.at, now)}: {escape(f.source)}, {escape(f.reason)}</li>"

@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 
 from fixtures import TAILNET_CLIENT, TEST_TAILNET
 from keep.identity import Gate, Who
-from keep.model import Kind, Observation, SourceRecord, SourceState
+from keep.model import Kind, Observation, SourceFailure, SourceRecord, SourceState
 from keep.web import create_app
 
 TOKEN = "TEST-PROXY-TOKEN"
@@ -21,11 +21,12 @@ class FakeRunner:
         def is_alive():
             return True
 
-    def __init__(self, records):
+    def __init__(self, records, failures=None):
         self.records = records
+        self.failures = list(failures or [])
 
     def snapshot(self):
-        return self.records, []
+        return self.records, self.failures
 
 
 def obs(name="<b>host</b>", **over):
@@ -47,19 +48,17 @@ def obs(name="<b>host</b>", **over):
     return Observation(**fields)
 
 
-def client(records, token=TOKEN, *, security_db=None):
+def client(records, token=TOKEN, *, security_db=None, failures=None):
     who = Who("operator@example.com", "TEST-NODE-1")
     gate = Gate(
         token, ["127.0.0.1/32"], {"operator@example.com"}, set(), lambda _: who, TEST_TAILNET
     )
-    app = create_app(gate, FakeRunner(records), security_db=security_db)
+    app = create_app(gate, FakeRunner(records, failures=failures), security_db=security_db)
     return TestClient(app, client=("127.0.0.1", 5000))
 
 
-def ok_record(*observations):
-    return SourceRecord(
-        "Action1", SourceState.OK, last_success=NOW, observations=list(observations)
-    )
+def ok_record(*observations, name="Action1"):
+    return SourceRecord(name, SourceState.OK, last_success=NOW, observations=list(observations))
 
 
 def test_a_signed_in_operator_sees_escaped_findings():
@@ -115,3 +114,208 @@ def test_gzip_compresses_large_responses_and_keeps_security_headers():
         assert response.headers["x-frame-options"] == "DENY"
         assert response.headers["x-content-type-options"] == "nosniff"
     assert len(web.get("/api/v1/devices", headers=headers).json()["devices"]) == 10
+
+
+def _sample_records():
+    action1 = ok_record(
+        obs(
+            "TEST-CRIT-HOST",
+            ref="1",
+            detail="Workstation OS 14",
+            vulns_critical=3,
+            updates_critical=0,
+        ),
+        obs(
+            "TEST-HIGH-HOST",
+            ref="2",
+            detail="Server OS 22",
+            vulns_critical=0,
+            updates_critical=2,
+        ),
+        obs(
+            "TEST-LOW-HOST",
+            ref="3",
+            detail="Laptop OS 15",
+            vulns_critical=0,
+            updates_critical=0,
+            reboot_required=True,
+        ),
+        obs(
+            "TEST-UNKNOWN-HOST",
+            ref="4",
+            detail="Desktop OS 13",
+            vulns_critical=None,
+            updates_critical=0,
+        ),
+        obs(
+            "TEST-HEALTHY-HOST",
+            ref="5",
+            detail="Media OS 12",
+            vulns_critical=0,
+            updates_critical=0,
+        ),
+        name="Action1",
+    )
+    unifi = ok_record(
+        Observation(
+            source="UniFi",
+            ref="u1",
+            observed_at=NOW,
+            kind=Kind.NETWORK_DEVICE,
+            name="TEST-SWITCH",
+            detail="Switch 8-Port",
+            online=True,
+            firmware_pending=True,
+            firmware_target="7.1.0",
+        ),
+        Observation(
+            source="UniFi",
+            ref="u2",
+            observed_at=NOW,
+            kind=Kind.CLIENT,
+            name="TEST-PHONE",
+            detail="192.0.2.42",
+            online=True,
+        ),
+        name="UniFi",
+    )
+    return [action1, unifi]
+
+
+def test_filter_bar_renders_without_active_summary_when_unfiltered():
+    response = client(_sample_records()).get("/", headers=HEADERS)
+    assert response.status_code == 200
+    assert '<form method="get" action="/" class="filter">' in response.text
+    assert '<option value="Action1">Action1</option>' in response.text
+    assert '<option value="UniFi">UniFi</option>' in response.text
+    assert "Clear filters" not in response.text
+    assert "TEST-CRIT-HOST" in response.text
+    assert "TEST-SWITCH" in response.text
+    assert "TEST-HEALTHY-HOST" in response.text
+    assert "TEST-PHONE" in response.text
+
+
+def test_query_filter_matches_name_detail_finding_and_source_case_insensitively():
+    web = client(_sample_records())
+
+    by_name = web.get("/", params={"q": "crit-host"}, headers=HEADERS)
+    assert by_name.status_code == 200
+    assert "TEST-CRIT-HOST" in by_name.text
+    assert "TEST-HIGH-HOST" not in by_name.text
+    assert "Showing 1 of 7 devices" in by_name.text
+    assert '<a href="/">Clear filters</a>' in by_name.text
+
+    by_detail = web.get("/", params={"q": "192.0.2.42"}, headers=HEADERS)
+    assert "TEST-PHONE" in by_detail.text
+    assert "TEST-CRIT-HOST" not in by_detail.text
+    assert "Showing 1 of 7 devices" in by_detail.text
+
+    by_finding = web.get("/", params={"q": "FIRMWARE UPDATE"}, headers=HEADERS)
+    assert "TEST-SWITCH" in by_finding.text
+    assert "TEST-CRIT-HOST" not in by_finding.text
+    assert "Showing 1 of 7 devices" in by_finding.text
+
+    by_source = web.get("/", params={"q": "unifi"}, headers=HEADERS)
+    assert "TEST-SWITCH" in by_source.text
+    assert "TEST-PHONE" in by_source.text
+    assert "TEST-CRIT-HOST" not in by_source.text
+    assert "Showing 2 of 7 devices" in by_source.text
+
+
+def test_severity_filter_covers_all_levels_and_ignores_invalid_values():
+    web = client(_sample_records())
+    cases = [
+        ("critical", "TEST-CRIT-HOST", "TEST-HIGH-HOST"),
+        ("high", "TEST-HIGH-HOST", "TEST-CRIT-HOST"),
+        ("medium", "TEST-SWITCH", "TEST-LOW-HOST"),
+        ("low", "TEST-LOW-HOST", "TEST-SWITCH"),
+    ]
+    for level, expected, excluded in cases:
+        response = web.get("/", params={"severity": level}, headers=HEADERS)
+        assert response.status_code == 200
+        assert expected in response.text
+        assert excluded not in response.text
+        assert f'<option value="{level}" selected>' in response.text
+        assert "Showing 1 of 7 devices" in response.text
+
+    invalid = web.get("/", params={"severity": "bogus"}, headers=HEADERS)
+    assert invalid.status_code == 200
+    assert "Clear filters" not in invalid.text
+    assert "TEST-CRIT-HOST" in invalid.text and "TEST-SWITCH" in invalid.text
+
+
+def test_source_filter_filters_across_buckets_and_preserves_worst_first_order():
+    web = client(_sample_records())
+    response = web.get("/", params={"source": "Action1"}, headers=HEADERS)
+    assert response.status_code == 200
+    text = response.text
+    assert '<option value="Action1" selected>Action1</option>' in text
+    assert "Showing 5 of 7 devices" in text
+    assert "TEST-SWITCH" not in text and "TEST-PHONE" not in text
+    assert "TEST-UNKNOWN-HOST" in text and "TEST-HEALTHY-HOST" in text
+    assert text.index("TEST-CRIT-HOST") < text.index("TEST-HIGH-HOST") < text.index("TEST-LOW-HOST")
+
+
+def test_combined_filters_narrow_results_and_echo_values():
+    web = client(_sample_records())
+    response = web.get(
+        "/",
+        params={"q": "host", "severity": "high", "source": "Action1"},
+        headers=HEADERS,
+    )
+    assert response.status_code == 200
+    text = response.text
+    assert "TEST-HIGH-HOST" in text
+    assert "TEST-CRIT-HOST" not in text
+    assert "TEST-LOW-HOST" not in text
+    assert "Showing 1 of 7 devices" in text
+    assert 'value="host"' in text
+    assert '<option value="high" selected>' in text
+    assert '<option value="Action1" selected>' in text
+
+
+def test_empty_matches_fail_closed_with_sources_and_recent_failures_visible():
+    records = _sample_records()
+    records.append(SourceRecord("FailedSource", SourceState.FAILED, reason="timed out"))
+    failures = [SourceFailure("FailedSource", NOW, "timed out")]
+    web = client(records, failures=failures)
+
+    response = web.get("/", params={"q": "no-such-device-xyz"}, headers=HEADERS)
+    assert response.status_code == 200
+    text = response.text
+    assert "Showing 0 of 7 devices" in text
+    assert "No devices match the current filters." in text
+    assert '<a href="/">Clear filters</a>' in text
+    assert "Action1" in text and "UniFi" in text
+    assert "FailedSource" in text and "timed out" in text
+    assert "Recent source failures: 1" in text
+
+
+def test_query_parameters_are_html_escaped():
+    payload = '"><script>alert(1)</script>'
+    web = client(_sample_records())
+    response = web.get(
+        "/",
+        params={"q": payload, "severity": payload, "source": payload},
+        headers=HEADERS,
+    )
+    assert response.status_code == 200
+    text = response.text
+    assert "<script>" not in text
+    assert payload not in text
+    assert "&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in text
+
+
+def test_filtering_preserves_csp_zero_js_and_read_only_surface():
+    web = client(_sample_records())
+    response = web.get("/", params={"q": "crit", "severity": "critical"}, headers=HEADERS)
+    assert response.status_code == 200
+    assert (
+        response.headers["content-security-policy"]
+        == "default-src 'none'; style-src 'unsafe-inline'"
+    )
+    assert response.headers["cache-control"] == "no-store"
+    assert "<script" not in response.text.lower()
+    assert "onchange=" not in response.text.lower()
+    assert "onclick=" not in response.text.lower()
+    assert web.post("/?q=crit", headers=HEADERS).status_code == 405
