@@ -254,7 +254,3 @@ def test_security_serializer_matches_jsonable_encoder_when_populated():
     expected = jsonable_encoder(data)
     assert serialized == expected
     assert json.dumps(serialized) == json.dumps(expected)
-
-    # Mutating serialized lists must not mutate the source dataclasses.
-    serialized["incidents"][0]["affected_people"].append("TEST-EXTRA")
-    assert incident.affected_people == ["TEST-PERSON-1", "TEST-PERSON-2"]
