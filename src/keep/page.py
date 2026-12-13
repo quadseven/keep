@@ -24,6 +24,13 @@ SEVERITY_LABELS = {
     Severity.LOW: "low",
 }
 
+CONTROL_STATUS_STYLES = {
+    "in place": "state ok",
+    "missing": "state bad",
+    "unknown": "state wait",
+    "not offered": "meta",
+}
+
 NOT_COLLECTED = (
     "Not collected yet: antivirus, Proxmox, Kubernetes, SSH hosts, image SBOM matching. "
     "A device here has been checked only for what its listed sources report."
@@ -40,7 +47,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,san
 main{max-width:880px;margin:0 auto;padding:20px 16px 48px}
 h1{font-size:22px;margin:0}h2{font-size:15px;margin:28px 0 8px}
 .sub,.note{color:var(--mute);font-size:13px}.note{margin:8px 0 0}
-.src{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-top:14px}
+.src{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin:14px 0}
 .src div,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .state{font-weight:600}.ok{color:var(--ok)}.bad{color:var(--crit)}.wait{color:var(--med)}
 .locked{border:1px solid var(--crit);border-radius:8px;padding:12px;margin-top:14px;background:var(--panel)}
@@ -172,10 +179,14 @@ def _known(value: str | int | bool | None) -> str:
 
 
 def _control(control: Control) -> str:
+    style = CONTROL_STATUS_STYLES.get(control.status, "state wait")
     checked = (
         f"checked {escape(control.checked_on)}" if control.checked_on else "check date unknown"
     )
-    return f"<li>{escape(control.label)}: {escape(control.status.capitalize())} ({checked})</li>"
+    return (
+        f"<li>{escape(control.label)}: "
+        f'<span class="{style}">{escape(control.status.capitalize())}</span> ({checked})</li>'
+    )
 
 
 def _device_reading(reading: DeviceReading) -> str:
@@ -258,19 +269,63 @@ def _incident(incident: Incident) -> str:
     )
 
 
+def _folded_incidents(title: str, incidents: list[Incident]) -> str:
+    if not incidents:
+        return ""
+    return (
+        f"<details><summary>{escape(title)}: {len(incidents)}</summary>"
+        + "".join(_incident(incident) for incident in incidents)
+        + "</details>"
+    )
+
+
+def _security_summary(data: Security, open_incidents: int) -> str:
+    all_controls = [
+        control
+        for person in data.people
+        for control in (
+            *person.controls,
+            *(item for account in person.crypto_accounts for item in account.controls),
+        )
+    ]
+    missing_controls = sum(1 for control in all_controls if control.status == "missing")
+    unknown_controls = sum(1 for control in all_controls if control.status == "unknown")
+    items = (
+        ("Open incidents", open_incidents, "bad" if open_incidents else "ok"),
+        ("Missing controls", missing_controls, "bad" if missing_controls else "ok"),
+        ("Unknown controls", unknown_controls, "wait" if unknown_controls else "ok"),
+    )
+    cards = "".join(
+        f'<div><b>{label}</b> <span class="state {style}">{count}</span></div>'
+        for label, count, style in items
+    )
+    return f'<section class="src" aria-label="Security triage summary">{cards}</section>'
+
+
 def security_page(data: Security | None) -> str:
     header = '<p><a href="/">Devices</a></p><h1>Security</h1>'
     if data is None:
         return _shell(header + '<p class="locked">Security database unavailable.</p>')
     if not data.configured:
         return _shell(header + '<p class="sub">Security database is not configured.</p>')
+    open_incidents = [incident for incident in data.incidents if incident.state == "open"]
+    closed_incidents = [incident for incident in data.incidents if incident.state != "open"]
+    summary = _security_summary(data, len(open_incidents))
     people = "".join(_posture(person) for person in data.people)
-    feed = "".join(_incident(incident) for incident in data.incidents)
+    if not data.incidents:
+        feed = '<p class="sub">No matched incidents recorded.</p>'
+    else:
+        open_html = (
+            "".join(_incident(incident) for incident in open_incidents)
+            or '<p class="sub">No open incidents.</p>'
+        )
+        feed = open_html + _folded_incidents("Resolved and dismissed incidents", closed_incidents)
     return _shell(
         header
+        + summary
         + (people or '<p class="sub">No people recorded.</p>')
         + "<h2>Incident feed</h2>"
-        + (feed or '<p class="sub">No matched incidents recorded.</p>')
+        + feed
     )
 
 
