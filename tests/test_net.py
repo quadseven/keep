@@ -1,3 +1,4 @@
+import functools
 import json
 import socket
 import ssl
@@ -13,15 +14,21 @@ from keep.model import SourceError
 from keep.net import Limits, _context, fetch_json
 
 
+@functools.cache
+def _tls_identity(name: str = "default") -> tuple[ssl.SSLContext, str]:
+    ca = trustme.CA()
+    cert = ca.issue_cert("keep.test")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    cert.configure_cert(context)
+    return context, cert.cert_chain_pems[0].bytes().decode()
+
+
 class Server:
     """One local TLS listener that records what it received."""
 
-    def __init__(self, reply=None, stall=False, hold=None):
-        self.ca = trustme.CA()
-        cert = self.ca.issue_cert("keep.test")
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        cert.configure_cert(context)
-        self.pem = cert.cert_chain_pems[0].bytes().decode()
+    def __init__(self, reply=None, stall=False, cert="default", hold=None):
+        context, pem = _tls_identity(cert)
+        self.pem = pem
         self.received = b""
         self.reply = reply
         self.stall = stall
@@ -75,7 +82,7 @@ def test_the_trusted_certificate_reads_json():
 
 def test_any_other_certificate_never_gets_the_credential():
     server = Server(http(200, b"{}"))
-    other = Server(http(200, b"{}"))
+    other = Server(http(200, b"{}"), cert="other")
     with pytest.raises(SourceError) as caught:
         fetch_json(server.url, headers={"X-API-KEY": "TEST-KEY"}, trust_pem=other.pem)
     assert caught.value.reason == "TLS error"
@@ -172,7 +179,7 @@ def test_a_refused_connection_is_a_failure():
 
 def test_ssl_context_is_reused_for_the_same_trust_anchor():
     first = Server(http(200, b"{}"))
-    second = Server(http(200, b"{}"))
+    second = Server(http(200, b"{}"), cert="other")
     assert _context(None) is _context(None)
     assert _context(first.pem) is _context(first.pem)
     assert _context(first.pem) is not _context(second.pem)

@@ -1,6 +1,7 @@
 import json
 import socket
 import threading
+from ipaddress import ip_network
 
 import pytest
 
@@ -10,6 +11,7 @@ from keep.identity import Gate, Who, localapi_whois
 PROXY = "192.0.2.0/31"
 PEER = "192.0.2.1"
 CLIENT = TAILNET_CLIENT
+TEST_IPV6_TAILNET = (ip_network("2001:db8::/32"),)
 TOKEN = "TEST-PROXY-TOKEN"
 
 
@@ -65,6 +67,28 @@ def test_a_bad_request_is_refused_before_whois(peer, forwarded, token, reason):
     assert verdict.identity is None and verdict.reason == reason
 
 
+def test_an_allowed_ipv6_client_gets_in():
+    verdict = gate(tailnet=TEST_IPV6_TAILNET).check(PEER, "2001:db8::1", TOKEN)
+    assert verdict.identity == "operator@example.com" and verdict.reason == "ok"
+
+
+@pytest.mark.parametrize(
+    "forwarded",
+    [
+        "2001:db8::1%eth0",
+        "2001:db8::1%26x=1",
+        "2001:db8::1%eth0&x=1",
+        "2001:db8::1%eth0?x=1",
+    ],
+)
+def test_ipv6_scope_id_is_refused_before_whois(forwarded):
+    def never(_):
+        raise AssertionError("whois must not run")
+
+    verdict = gate(whois=never, tailnet=TEST_IPV6_TAILNET).check(PEER, forwarded, TOKEN)
+    assert verdict.identity is None and verdict.reason == "no_client"
+
+
 @pytest.mark.parametrize(
     "who,reason",
     [
@@ -94,14 +118,16 @@ def test_incomplete_sign_in_config_locks_everyone_out(over, named):
     assert any(item.startswith(named) for item in locked.missing)
 
 
-def serve_whois(path, status, body):
+def serve_whois(path, status, body, received=None):
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(path))
     listener.listen(1)
 
     def run():
         connection, _ = listener.accept()
-        connection.recv(65536)
+        request = connection.recv(65536)
+        if received is not None:
+            received.append(request)
         connection.sendall(
             f"HTTP/1.1 {status} X\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
         )
@@ -152,3 +178,56 @@ def test_whois_failure_is_no_identity(tmp_path_factory, status, body):
 
 def test_a_missing_socket_is_no_identity(tmp_path):
     assert localapi_whois(str(tmp_path / "gone"))(CLIENT) is None
+
+
+@pytest.mark.parametrize(
+    "ip,expected_addr",
+    [
+        (CLIENT, "198.51.100.5%3A1"),
+        ("2001:db8::1", "%5B2001%3Adb8%3A%3A1%5D%3A1"),
+        ("2001:db8::1%eth0&x=1", "%5B2001%3Adb8%3A%3A1%25eth0%26x%3D1%5D%3A1"),
+    ],
+)
+def test_whois_url_encodes_addr_query_parameter(tmp_path_factory, ip, expected_addr):
+    path = short(tmp_path_factory)
+    received = []
+    serve_whois(
+        path,
+        200,
+        json.dumps(
+            {"Node": {"StableID": "TEST-NODE-1"}, "UserProfile": {"LoginName": "o@example.com"}}
+        ).encode(),
+        received=received,
+    )
+    assert localapi_whois(str(path))(ip) == Who("o@example.com", "TEST-NODE-1")
+    request_line = received[0].split(b"\r\n", 1)[0].decode()
+    assert request_line == f"GET /localapi/v0/whois?addr={expected_addr} HTTP/1.1"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"Node": "not-a-dict", "UserProfile": {"LoginName": "o@example.com"}},
+        {"Node": [], "UserProfile": {"LoginName": "o@example.com"}},
+        {"Node": {"StableID": "TEST-NODE-1"}, "UserProfile": "not-a-dict"},
+        {"Node": {"StableID": "TEST-NODE-1"}, "UserProfile": []},
+        {"Node": {"StableID": ["TEST-NODE-1"]}, "UserProfile": {"LoginName": "o@example.com"}},
+        {"Node": {"StableID": 123}, "UserProfile": {"LoginName": "o@example.com"}},
+        {"Node": {"StableID": "TEST-NODE-1"}, "UserProfile": {"LoginName": 123}},
+        {"Node": {"StableID": "TEST-NODE-1"}, "UserProfile": {"LoginName": ["o@example.com"]}},
+        {
+            "Node": {"StableID": "TEST-NODE-1", "Tags": "tag:x"},
+            "UserProfile": {"LoginName": "o@example.com"},
+        },
+        {
+            "Node": {"StableID": "TEST-NODE-1", "Tags": 1},
+            "UserProfile": {"LoginName": "o@example.com"},
+        },
+        {"Node": {"StableID": ""}, "UserProfile": {"LoginName": ""}},
+    ],
+)
+def test_whois_malformed_field_types_fail_closed(tmp_path_factory, payload):
+    path = short(tmp_path_factory)
+    serve_whois(path, 200, json.dumps(payload).encode())
+    verdict = gate(whois=localapi_whois(str(path))).check(PEER, CLIENT, TOKEN)
+    assert verdict.identity is None and verdict.reason == "unknown_identity"
