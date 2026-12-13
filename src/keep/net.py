@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
 import ssl
 import threading
@@ -183,18 +184,23 @@ def _exchange(
     return _read_body(response, max_bytes)
 
 
-def _refused_header(headers: dict[str, str] | None) -> str | None:
-    """The name of a header whose value holds a control character, or None.
+_HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
-    http.client refuses such a value with a ValueError that quotes it whole, so
-    a credential read with a trailing newline would reach the log in a
-    traceback. Refusing it here, by name only, keeps the value out of every
-    message and off the wire.
+
+def _validate_headers(headers: dict[str, str] | None) -> None:
+    """Refuse invalid header names and control-char or non-latin-1 values.
+
+    http.client raises ValueError or UnicodeEncodeError on these inputs,
+    quoting the value or escaping fetch_json as an unexpected error. Refusing
+    them here keeps header values out of every message and off the wire.
     """
     for name, value in (headers or {}).items():
+        if not _HEADER_NAME_RE.fullmatch(name):
+            raise SourceError("refused: invalid header name")
         if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
-            return name
-    return None
+            raise SourceError(f"refused: header {name} has a control character")
+        if any(ord(char) > 0xFF for char in value):
+            raise SourceError(f"refused: header {name} is not latin-1")
 
 
 def _reason(error: Exception) -> str:
@@ -224,9 +230,7 @@ def fetch_json(
     parts = urlsplit(url)
     if parts.scheme != "https" or not parts.hostname:
         raise SourceError("refused: not an https URL")
-    refused = _refused_header(headers)
-    if refused is not None:
-        raise SourceError(f"refused: header {refused} has a control character")
+    _validate_headers(headers)
     expired = threading.Event()
     deadline = time.monotonic() + limits.total_timeout
     try:
