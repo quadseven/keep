@@ -115,3 +115,12 @@ def test_gzip_compresses_large_responses_and_keeps_security_headers():
         assert response.headers["x-frame-options"] == "DENY"
         assert response.headers["x-content-type-options"] == "nosniff"
     assert len(web.get("/api/v1/devices", headers=headers).json()["devices"]) == 10
+
+
+def test_html_css_includes_focus_visible_and_minimum_target_sizes():
+    html = client([ok_record(obs())]).get("/", headers=HEADERS).text
+    style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "a:focus-visible,summary:focus-visible{" in style
+    assert "outline:2px solid currentColor" in style
+    assert "summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}" in style
+    assert "p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;" in style
