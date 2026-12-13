@@ -61,16 +61,20 @@ def _serial(item: dict[str, Any]) -> str | None:
 
 
 def _last_seen(value: Any) -> datetime | None:
-    raw = text(value)
-    if raw is None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise SourceError("malformed payload: lastSeen")
+    raw = value.strip()
+    if not raw:
         return None
     try:
         moment = datetime.fromisoformat(raw)
         if moment.year <= 1:
             return None
         return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
-    except (ValueError, OverflowError):
-        return None
+    except (ValueError, OverflowError) as error:
+        raise SourceError("malformed payload: lastSeen") from error
 
 
 class TailscaleCollector:
