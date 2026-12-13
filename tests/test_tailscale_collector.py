@@ -74,8 +74,30 @@ def test_it_strips_trailing_slash_from_custom_base_url():
     assert fetch.calls[0][0] == f"{BASE}/api/v2/tailnet/example.com/devices?fields=all"
 
 
-def test_it_reads_online_and_offline_devices_with_unknown_counts():
-    online_item = device()
+def test_it_reads_online_device_fields():
+    [obs] = collector(api([device()])).collect()
+
+    assert obs.source == "Tailscale"
+    assert obs.kind is Kind.COMPUTER
+    assert obs.ref == "TEST-NODE-0001"
+    assert obs.name == "host-1"
+    assert obs.detail == "linux / ExampleOS 24.04 / 1.76.1"
+    assert obs.serial == "TEST-SERIAL-0001"
+    assert obs.online is True
+    assert obs.last_seen == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+
+def test_unknown_counts_stay_none():
+    [obs] = collector(api([device()])).collect()
+
+    assert obs.updates_critical is None
+    assert obs.updates_other is None
+    assert obs.vulns_critical is None
+    assert obs.vulns_other is None
+    assert obs.reboot_required is None
+
+
+def test_it_reads_offline_device_and_normalizes_timezone_and_serial():
     offline_item = device(
         nodeId="TEST-NODE-0002",
         id="TEST-ID-0002",
@@ -88,28 +110,14 @@ def test_it_reads_online_and_offline_devices_with_unknown_counts():
         lastSeen="2026-01-02T05:04:05+02:00",
         postureIdentity={"serialNumbers": ["N/A", "TEST-SERIAL-0002", "TEST-SERIAL-0003"]},
     )
-    first, second = collector(api([online_item, offline_item])).collect()
+    [obs] = collector(api([offline_item])).collect()
 
-    assert first.source == "Tailscale"
-    assert first.kind is Kind.COMPUTER
-    assert first.ref == "TEST-NODE-0001"
-    assert first.name == "host-1"
-    assert first.detail == "linux / ExampleOS 24.04 / 1.76.1"
-    assert first.serial == "TEST-SERIAL-0001"
-    assert first.online is True
-    assert first.last_seen == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
-    assert first.updates_critical is None
-    assert first.updates_other is None
-    assert first.vulns_critical is None
-    assert first.vulns_other is None
-    assert first.reboot_required is None
-
-    assert second.ref == "TEST-NODE-0002"
-    assert second.name == "host-2"
-    assert second.detail == "macOS / 1.76.2"
-    assert second.serial == "TEST-SERIAL-0002"
-    assert second.online is False
-    assert second.last_seen == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    assert obs.ref == "TEST-NODE-0002"
+    assert obs.name == "host-2"
+    assert obs.detail == "macOS / 1.76.2"
+    assert obs.serial == "TEST-SERIAL-0002"
+    assert obs.online is False
+    assert obs.last_seen == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
 def test_it_keeps_only_the_fields_it_uses():
