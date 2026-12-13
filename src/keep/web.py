@@ -16,6 +16,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from keep import api, security
 from keep.collectors.action1 import Action1Collector
+from keep.collectors.kubernetes import KubernetesCollector
 from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, localapi_whois
 from keep.inventory import build
@@ -174,6 +175,11 @@ def from_env() -> FastAPI:
             env("KEEP_UNIFI_API_KEY"),
             env("KEEP_UNIFI_CERT_PEM"),
             env("KEEP_UNIFI_SITE") or "default",
+        ),
+        KubernetesCollector(
+            env("KEEP_KUBERNETES_BASE_URL"),
+            env("KEEP_KUBERNETES_TOKEN"),
+            env("KEEP_KUBERNETES_CERT_PEM"),
         ),
     ]
     interval = float(env("KEEP_COLLECT_INTERVAL_SECONDS") or DEFAULT_INTERVAL_SECONDS)
