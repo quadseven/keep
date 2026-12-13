@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 
 from fixtures import TAILNET_CLIENT, TEST_TAILNET
 from keep.identity import Gate, Who
-from keep.model import Kind, Observation, SourceRecord, SourceState
+from keep.model import Kind, Observation, SourceFailure, SourceRecord, SourceState
 from keep.web import create_app
 
 TOKEN = "TEST-PROXY-TOKEN"
@@ -21,11 +21,12 @@ class FakeRunner:
         def is_alive():
             return True
 
-    def __init__(self, records):
+    def __init__(self, records, failures=None):
         self.records = records
+        self.failures = list(failures or [])
 
     def snapshot(self):
-        return self.records, []
+        return self.records, self.failures
 
 
 def obs(name="<b>host</b>", **over):
@@ -47,12 +48,12 @@ def obs(name="<b>host</b>", **over):
     return Observation(**fields)
 
 
-def client(records, token=TOKEN, *, security_db=None):
+def client(records, token=TOKEN, *, security_db=None, failures=None):
     who = Who("operator@example.com", "TEST-NODE-1")
     gate = Gate(
         token, ["127.0.0.1/32"], {"operator@example.com"}, set(), lambda _: who, TEST_TAILNET
     )
-    app = create_app(gate, FakeRunner(records), security_db=security_db)
+    app = create_app(gate, FakeRunner(records, failures), security_db=security_db)
     return TestClient(app, client=("127.0.0.1", 5000))
 
 
@@ -115,3 +116,75 @@ def test_gzip_compresses_large_responses_and_keeps_security_headers():
         assert response.headers["x-frame-options"] == "DENY"
         assert response.headers["x-content-type-options"] == "nosniff"
     assert len(web.get("/api/v1/devices", headers=headers).json()["devices"]) == 10
+
+
+def test_triage_summary_strip_shows_bucket_counts_links_and_severity_breakdown():
+    items = [
+        obs("TEST-CRIT-1", ref="1", vulns_critical=2, updates_critical=1),
+        obs("TEST-CRIT-2", ref="2", vulns_critical=1),
+        obs("TEST-HIGH-1", ref="3", vulns_critical=0, updates_critical=3),
+        obs("TEST-MED-1", ref="4", vulns_critical=0, updates_other=2),
+        obs("TEST-LOW-1", ref="5", vulns_critical=0, reboot_required=True),
+        obs("TEST-UNKNOWN-1", ref="6", vulns_critical=0, online=None),
+        obs("TEST-HEALTHY-1", ref="7", vulns_critical=0),
+        obs("TEST-HEALTHY-2", ref="8", vulns_critical=0),
+        Observation(source="UniFi", ref="9", observed_at=NOW, kind=Kind.CLIENT, name="TEST-CLIENT"),
+    ]
+    unifi = SourceRecord("UniFi", SourceState.OK, last_success=NOW, observations=[items[-1]])
+    action1 = ok_record(*items[:-1])
+    failures = [SourceFailure("UniFi", NOW, "timed out")]
+
+    response = client([action1, unifi], failures=failures).get("/", headers=HEADERS)
+    assert response.status_code == 200
+    text = response.text
+
+    assert response.headers["content-security-policy"] == (
+        "default-src 'none'; style-src 'unsafe-inline'"
+    )
+    assert "<script" not in text.lower()
+
+    # Summary strip sits between sources and the attention section.
+    assert text.index('class="src"') < text.index('class="triage"') < text.index('id="attention"')
+
+    # Bucket counts and jump links.
+    assert '<a class="chip" href="#attention">Needs attention <b>5</b></a>' in text
+    assert '<a class="chip" href="#unknown">Unknown <b>1</b></a>' in text
+    assert '<a class="chip" href="#healthy">Healthy <b>2</b></a>' in text
+    assert '<a class="chip" href="#clients">Clients <b>1</b></a>' in text
+    assert '<a class="chip bad" href="#failures">Failures <b>1</b></a>' in text
+
+    # Matching section and details anchor IDs.
+    for anchor_id in ("attention", "unknown", "healthy", "clients", "failures"):
+        assert f'id="{anchor_id}"' in text
+
+    # Severity breakdown counts devices by worst severity.
+    assert '<span class="sev critical">critical: <b>2</b></span>' in text
+    assert '<span class="sev high">high: <b>1</b></span>' in text
+    assert '<span class="sev medium">medium: <b>1</b></span>' in text
+    assert '<span class="sev low">low: <b>1</b></span>' in text
+
+
+def test_triage_summary_strip_omits_failures_and_severity_row_when_clear():
+    healthy = obs("TEST-HEALTHY-1", ref="1", vulns_critical=0)
+    text = client([ok_record(healthy)]).get("/", headers=HEADERS).text
+
+    assert '<a class="chip" href="#attention">Needs attention <b>0</b></a>' in text
+    assert '<span class="chip mute">Unknown <b>0</b></span>' in text
+    assert '<a class="chip" href="#healthy">Healthy <b>1</b></a>' in text
+    assert '<span class="chip mute">Clients <b>0</b></span>' in text
+    assert 'href="#failures"' not in text
+    assert 'id="failures"' not in text
+    assert "Attention by severity:" not in text
+
+
+def test_triage_summary_strip_fails_closed_when_no_source_has_succeeded():
+    record = SourceRecord("Action1", SourceState.FAILED, reason="timed out")
+    failures = [SourceFailure("Action1", NOW, "timed out")]
+    text = client([record], failures=failures).get("/", headers=HEADERS).text
+
+    assert "No source has been read yet. Triage counts are unavailable" in text
+    assert "Healthy" not in text
+    assert "Needs attention <b>0</b>" not in text
+    assert "Attention by severity:" not in text
+    assert '<a class="chip bad" href="#failures">Failures <b>1</b></a>' in text
+    assert 'id="failures"' in text
