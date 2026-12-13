@@ -3,10 +3,12 @@ import socket
 import ssl
 import threading
 import time
+from http.client import HTTPException
 
 import pytest
 import trustme
 
+from keep import net
 from keep.model import SourceError
 from keep.net import Limits, _context, fetch_json
 
@@ -14,7 +16,7 @@ from keep.net import Limits, _context, fetch_json
 class Server:
     """One local TLS listener that records what it received."""
 
-    def __init__(self, reply=None, stall=False):
+    def __init__(self, reply=None, stall=False, hold=None):
         self.ca = trustme.CA()
         cert = self.ca.issue_cert("keep.test")
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -23,6 +25,7 @@ class Server:
         self.received = b""
         self.reply = reply
         self.stall = stall
+        self.hold = hold
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
         self.context = context
@@ -34,6 +37,8 @@ class Server:
             raw, _ = self.listener.accept()
             tls = self.context.wrap_socket(raw, server_side=True)
             self.received = tls.recv(65536)
+            if self.hold is not None:
+                self.hold.wait(5)
             if self.stall:
                 while True:
                     tls.sendall(b"X-Slow: 1\r\n" if self.received else b"")
@@ -221,3 +226,150 @@ def test_a_slow_connect_counts_against_the_total_deadline(monkeypatch):
     assert caught.value.reason == "timed out"
     assert time.monotonic() - started < 1.2
     server.close()
+
+
+def test_a_dns_resolution_failure_fails_closed(monkeypatch):
+    def fail_resolve(*args, **kwargs):
+        raise socket.gaierror(socket.EAI_NONAME, "name not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail_resolve)
+    with pytest.raises(SourceError) as caught:
+        fetch_json("https://missing.example.test/api")
+    assert caught.value.reason == "connection failed"
+    assert isinstance(caught.value.__cause__, socket.gaierror)
+
+
+def test_connect_closes_failed_socket_and_falls_back_to_next_address(monkeypatch):
+    server = Server(http(200, json.dumps({"ok": 1}).encode()))
+    attempted = []
+    failed_sockets = []
+    closed_sockets = []
+    real_connect = socket.socket.connect
+    real_close = socket.socket.close
+
+    def fake_getaddrinfo(host, port, type=0):
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.1", server.port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", server.port)),
+        ]
+
+    def spy_connect(self, address):
+        attempted.append(address)
+        if address == ("192.0.2.1", server.port):
+            failed_sockets.append(self)
+            raise ConnectionRefusedError("refused")
+        return real_connect(self, address)
+
+    def spy_close(self):
+        closed_sockets.append(self)
+        return real_close(self)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket.socket, "connect", spy_connect)
+    monkeypatch.setattr(socket.socket, "close", spy_close)
+    try:
+        result = fetch_json(f"https://keep.test:{server.port}/api", trust_pem=server.pem)
+    finally:
+        server.thread.join(2)
+        server.listener.close()
+
+    assert result == {"ok": 1}
+    assert attempted == [("192.0.2.1", server.port), ("127.0.0.1", server.port)]
+    assert len(failed_sockets) == 1
+    assert failed_sockets[0] in closed_sockets
+
+
+def test_connect_stops_after_timeout_when_total_deadline_has_elapsed(monkeypatch):
+    created = []
+    attempted = []
+    closed = []
+    real_socket = socket.socket
+
+    class TrackingSocket(real_socket):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+        def connect(self, address):
+            attempted.append(address)
+            time.sleep(0.08)
+            raise TimeoutError("timed out")
+
+        def close(self):
+            closed.append(self)
+            super().close()
+
+    def fake_getaddrinfo(host, port, type=0):
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.1", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.2", 443)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket, "socket", TrackingSocket)
+
+    with pytest.raises(SourceError) as caught:
+        fetch_json("https://keep.test/api", limits=Limits(connect_timeout=0.05, total_timeout=0.05))
+    assert caught.value.reason == "timed out"
+    assert len(created) == 1
+    assert attempted == [("192.0.2.1", 443)]
+    assert created[0] in closed
+
+
+def test_a_malformed_http_response_fails_closed():
+    server = Server(b"NOT-HTTP\r\n\r\n")
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=server.pem)
+    finally:
+        server.thread.join(2)
+        server.listener.close()
+    assert caught.value.reason == "bad HTTP response"
+    assert isinstance(caught.value.__cause__, HTTPException)
+
+
+def test_total_deadline_expiry_during_exchange_raises_timed_out():
+    hold = threading.Event()
+    server = Server(reply=b"", hold=hold)
+    started = time.monotonic()
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(
+                server.url,
+                trust_pem=server.pem,
+                limits=Limits(read_timeout=5, total_timeout=0.1),
+            )
+    finally:
+        hold.set()
+        server.thread.join(2)
+        server.listener.close()
+    assert caught.value.reason == "timed out"
+    assert time.monotonic() - started < 1.0
+
+
+def test_total_deadline_expiry_just_as_exchange_returns_raises_timed_out(monkeypatch):
+    server = Server(http(200, json.dumps({"ok": 1}).encode()))
+    timer_fired = threading.Event()
+    real_shutdown = socket.socket.shutdown
+    real_exchange = net._exchange
+
+    def spy_shutdown(self, how):
+        try:
+            return real_shutdown(self, how)
+        finally:
+            timer_fired.set()
+
+    def slow_return(*args, **kwargs):
+        data = real_exchange(*args, **kwargs)
+        assert timer_fired.wait(2)
+        return data
+
+    monkeypatch.setattr(socket.socket, "shutdown", spy_shutdown)
+    monkeypatch.setattr(net, "_exchange", slow_return)
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=server.pem, limits=Limits(total_timeout=0.05))
+    finally:
+        server.thread.join(2)
+        server.listener.close()
+    assert caught.value.reason == "timed out"
