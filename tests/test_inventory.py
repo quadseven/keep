@@ -150,6 +150,75 @@ def test_a_serial_joins_across_different_macs():
     assert len(view.healthy) == 1
 
 
+def test_machine_id_outranks_a_shared_mac():
+    shared = mac(0x01)
+    view = build(
+        [
+            record(
+                "Action1",
+                computer("a", machine_id="TEST-MACHINE-0001", macs=(shared,)),
+                computer("b", machine_id="TEST-MACHINE-0002", macs=(shared,)),
+            )
+        ],
+        NOW,
+    )
+    assert len(view.healthy) == 2
+
+
+def test_a_serial_joins_across_different_machine_ids():
+    view = build(
+        [
+            record(
+                "Action1",
+                computer("a", serial="TEST-SERIAL-0001", machine_id="TEST-MACHINE-0001"),
+            ),
+            record(
+                "UniFi",
+                network("b", serial="TEST-SERIAL-0001", machine_id="TEST-MACHINE-0002"),
+            ),
+        ],
+        NOW,
+    )
+    assert len(view.healthy) == 1
+    assert view.healthy[0].sources == ["Action1", "UniFi"]
+
+
+def test_join_keys_ignore_case_and_whitespace():
+    upper_mac = mac(0x05).upper()
+    lower_mac = f"  {mac(0x05)}  "
+    serial_obs = computer("a", serial="  TEST-SERIAL-0001 ")
+    serial_peer = network("b", serial="test-serial-0001")
+    machine_obs = computer("c", machine_id="TEST-MACHINE-0001")
+    machine_peer = network("d", machine_id="  test-machine-0001 ")
+    mac_obs = computer("e", macs=(upper_mac,))
+    mac_peer = client(lower_mac, "client-e")
+
+    view = build(
+        [
+            record("Action1", serial_obs, machine_obs, mac_obs),
+            record("UniFi", serial_peer, machine_peer, mac_peer),
+        ],
+        NOW,
+    )
+    assert len(view.healthy) == 3
+    assert not view.clients
+    assert serial_obs.serial == "  TEST-SERIAL-0001 "
+    assert machine_peer.machine_id == "  test-machine-0001 "
+    assert mac_obs.macs == (upper_mac,)
+    assert mac_peer.macs == (lower_mac,)
+
+
+def test_blank_join_keys_do_not_join_or_conflict():
+    view = build(
+        [
+            record("Action1", computer("a", serial="  ", machine_id="  ", macs=(" ",))),
+            record("UniFi", network("b", serial="  ", machine_id="  ", macs=(" ",))),
+        ],
+        NOW,
+    )
+    assert len(view.healthy) == 2
+
+
 def test_an_unjoined_client_is_never_called_healthy():
     view = build([record("UniFi", client(mac(0x30)))], NOW)
     assert len(view.clients) == 1 and not view.healthy

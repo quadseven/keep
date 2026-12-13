@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
@@ -117,8 +118,11 @@ class UnifiCollector:
 
     def collect(self) -> list[Observation]:
         now = datetime.now(UTC)
-        devices = self._get("stat/device", "devices")
-        clients = self._get("stat/sta", "clients")
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="keep-unifi") as pool:
+            devices_future = pool.submit(self._get, "stat/device", "devices")
+            clients_future = pool.submit(self._get, "stat/sta", "clients")
+            devices = devices_future.result()
+            clients = clients_future.result()
         return [self._device(item, now) for item in devices] + [
             self._client(item, now) for item in clients
         ]
