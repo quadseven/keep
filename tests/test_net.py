@@ -199,6 +199,48 @@ def test_a_header_value_with_a_control_character_fails_closed_without_the_value(
     assert not server.thread.is_alive()
 
 
+@pytest.mark.parametrize("value", ["TEST\u2014KEY", "TEST-KEY\u200b"])
+def test_a_header_value_with_a_non_latin1_character_fails_closed_without_the_value(value):
+    # A smart dash or zero-width space pasted into a credential makes
+    # http.client raise UnicodeEncodeError, which would escape fetch_json.
+    server = Server(http(200, b"{}"))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, headers={"X-API-KEY": value}, trust_pem=server.pem)
+        assert server.thread.is_alive()
+    finally:
+        server.close()
+    assert caught.value.reason == "refused: header X-API-KEY is not latin-1"
+    assert "TEST" not in caught.value.reason
+    assert server.received == b""
+    assert not server.thread.is_alive()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        "X-API-KEY\r\nX-Extra: 1",
+        "X-API-KEY\n",
+        "X API KEY",
+        "X-API-KEY:extra",
+        "X-API-\u00e9",
+    ],
+)
+def test_an_invalid_header_name_fails_closed_before_connecting(name):
+    server = Server(http(200, b"{}"))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, headers={name: "TEST-KEY"}, trust_pem=server.pem)
+        assert server.thread.is_alive()
+    finally:
+        server.close()
+    assert caught.value.reason == "refused: invalid header name"
+    assert "TEST" not in caught.value.reason
+    assert server.received == b""
+    assert not server.thread.is_alive()
+
+
 def test_a_slow_name_lookup_counts_against_the_total_deadline(monkeypatch):
     """The total deadline started only once the connection was open, so name
     resolution and every connect attempt ran outside it, and a resolver that
