@@ -125,11 +125,11 @@ def _folded(title: str, devices: list[Device]) -> str:
     )
 
 
-def _shell(body: str) -> str:
+def _shell(body: str, title: str = "Keep") -> str:
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f"<title>Keep</title><style>{CSS}</style></head><body><main>{body}</main></body></html>"
+        f"<title>{escape(title)}</title><style>{CSS}</style></head><body><main>{body}</main></body></html>"
     )
 
 
@@ -167,7 +167,7 @@ def inventory_page(
             f"<ul>{rows}</ul></details>"
         )
     parts.append(f'<p class="note">{escape(NOT_COLLECTED)} {escape(MEMORY_NOTE)}</p>')
-    return _shell("".join(parts))
+    return _shell("".join(parts), title="Devices - Keep")
 
 
 def _known(value: str | int | bool | None) -> str:
@@ -305,9 +305,15 @@ def _security_summary(data: Security, open_incidents: int) -> str:
 def security_page(data: Security | None) -> str:
     header = '<p><a href="/">Devices</a></p><h1>Security</h1>'
     if data is None:
-        return _shell(header + '<p class="locked">Security database unavailable.</p>')
+        return _shell(
+            header + '<p class="locked">Security database unavailable.</p>',
+            title="Security unavailable - Keep",
+        )
     if not data.configured:
-        return _shell(header + '<p class="sub">Security database is not configured.</p>')
+        return _shell(
+            header + '<p class="sub">Security database is not configured.</p>',
+            title="Security - Keep",
+        )
     open_incidents = [incident for incident in data.incidents if incident.state == "open"]
     closed_incidents = [incident for incident in data.incidents if incident.state != "open"]
     summary = _security_summary(data, len(open_incidents))
@@ -325,20 +331,24 @@ def security_page(data: Security | None) -> str:
         + summary
         + (people or '<p class="sub">No people recorded.</p>')
         + "<h2>Incident feed</h2>"
-        + feed
+        + feed,
+        title="Security - Keep",
     )
 
 
 def locked_page(reason: str, missing: list[str], records: list[SourceRecord], now: datetime) -> str:
     """Shown to anyone refused. Source health only, never a device."""
     if missing:
+        title = "Sign-in not configured - Keep"
         message = "Sign-in is not set up, so no device data is shown. Missing: " + ", ".join(
             missing
         )
     else:
+        title = "Access denied - Keep"
         message = f"This identity is not allowed to see device data ({reason})."
     return _shell(
         "<h1>Keep</h1>"
         f'<div class="locked">{escape(message)}</div>'
-        "<h2>Sources</h2>" + _sources(records, now)
+        "<h2>Sources</h2>" + _sources(records, now),
+        title=title,
     )
