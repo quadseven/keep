@@ -131,6 +131,14 @@ a scanner doesn't have.
 
 <!-- Everything above the next line is synced from quadseven/infra-public and replaced on every sync. Put this repo's own content below it. -->
 <!-- repo-specific below -->
+<!-- BEGIN fleet-rules v1.4.0 (managed by Pulumi): this block is replaced on every provisioning run. Edit below the END line. -->
+## Fleet rules
+
+This repo follows the fleet rules, version 1.4.0. Sessions with the fleet plugin load them; any other engine reads the fleet's `FLEET.md` at that version.
+
+When a pitfall costs a retry or a wrong turn, add one line under `## Pitfalls` below in the same PR, plus a regression test or check where code can catch it. When this file or `README.md` is wrong, stale or missing a needed step (a wrong name, a dead path, a command that fails, a status no longer true), fix it in the same PR and update its "Last checked against the code" date when it has one. File an improvement outside the task as a ticket under the repo's epic.
+<!-- END fleet-rules -->
+
 
 # Keep
 
@@ -210,3 +218,7 @@ AI brains work this repo beside the operator. No brain outranks another. **Loom 
 **Human line.** People do: permanent deletion of records, creating, rotating or entering credentials, access grants, new spending, accepting terms. People decide: another brain's role and the fleet goal text. A second brain must agree, in writing, to clear a lane demotion, lift another brain's hold, or reopen a sound close. Everything else needs nobody. Ask in a ticket comment with one exact question. A relayed yes is not a yes. Never print a credential.
 
 **When stuck.** Reusable workflows: `docs/reusables.md` in `quadseven/infra-public`. Chief's rules and every `/grug` verb: the README in `quadseven/grug`, whose `make chief-check` tests a body before posting. Fleet log: issue 30 in `quadseven/loom`. Poll `gh` at most once per 5 minutes.
+
+## Pitfalls
+
+One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
