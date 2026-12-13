@@ -1,16 +1,29 @@
+import asyncio
+import os
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
+from ipaddress import ip_network
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from fixtures import TAILNET_CLIENT, TEST_TAILNET
+from keep import web as web_module
+from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, Who
 from keep.model import Kind, Observation, SourceFailure, SourceRecord, SourceState
 from keep.page import _shell
-from keep.web import create_app
+from keep.runner import Runner
+from keep.web import (
+    DEFAULT_INTERVAL_SECONDS,
+    _SecurityHeadersMiddleware,
+    _words,
+    create_app,
+    from_env,
+)
 
 TOKEN = "TEST-PROXY-TOKEN"
 NOW = datetime(2026, 1, 2, tzinfo=UTC)
@@ -20,15 +33,19 @@ HEADERS = {
 }
 
 
-class FakeRunner:
-    class thread:
-        @staticmethod
-        def is_alive():
-            return True
+class FakeThread:
+    def __init__(self, alive: bool):
+        self._alive = alive
 
-    def __init__(self, records, failures=None):
+    def is_alive(self) -> bool:
+        return self._alive
+
+
+class FakeRunner:
+    def __init__(self, records, failures=None, *, alive: bool = True):
         self.records = records
         self.failures = list(failures or [])
+        self.thread = FakeThread(alive)
 
     def snapshot(self):
         return self.records, self.failures
@@ -53,7 +70,9 @@ def obs(name="<b>host</b>", **over):
     return Observation(**fields)
 
 
-def client(records, token=TOKEN, *, security_db=None, failures=None, whois=None):
+def client(
+    records, token=TOKEN, *, security_db=None, failures=None, alive: bool = True, whois=None
+):
     who = Who("operator@example.com", "TEST-NODE-1")
     gate = Gate(
         token,
@@ -63,7 +82,9 @@ def client(records, token=TOKEN, *, security_db=None, failures=None, whois=None)
         whois if whois is not None else lambda _: who,
         TEST_TAILNET,
     )
-    app = create_app(gate, FakeRunner(records, failures=failures), security_db=security_db)
+    app = create_app(
+        gate, FakeRunner(records, failures=failures, alive=alive), security_db=security_db
+    )
     return TestClient(app, client=("127.0.0.1", 5000))
 
 
@@ -413,6 +434,164 @@ def test_shell_escapes_title_html():
     escaped_html = _shell("<p>ok</p>", title="A <script>&\"'B")
     assert "<title>A &lt;script&gt;&amp;&quot;&#x27;B</title>" in escaped_html
     assert "<script>" not in escaped_html
+
+
+def test_readyz_reflects_collector_thread_state():
+    alive_response = client([], alive=True).get("/readyz")
+    assert alive_response.status_code == 200
+    assert alive_response.text == "ok"
+
+    stopped_response = client([], alive=False).get("/readyz")
+    assert stopped_response.status_code == 503
+    assert stopped_response.text == "collector stopped"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, []),
+        ("", []),
+        (" , \t \n , ", []),
+        ("192.0.2.1/32,198.51.100.2/32", ["192.0.2.1/32", "198.51.100.2/32"]),
+        (
+            "192.0.2.1/32   198.51.100.2/32\t203.0.113.3/32",
+            ["192.0.2.1/32", "198.51.100.2/32", "203.0.113.3/32"],
+        ),
+        (
+            " , operator@example.com,  reviewer@example.net\nadmin@example.test , ",
+            ["operator@example.com", "reviewer@example.net", "admin@example.test"],
+        ),
+    ],
+)
+def test_words_parses_comma_and_whitespace_separated_values(monkeypatch, raw, expected):
+    key = "KEEP_TEST_WORDS"
+    if raw is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, raw)
+    assert _words(key) == expected
+
+
+def _clear_keep_env(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("KEEP_"):
+            monkeypatch.delenv(key, raising=False)
+
+
+def _capture_from_env(monkeypatch):
+    captured = {}
+    started = []
+    real_create_app = web_module.create_app
+
+    def fake_start(self):
+        started.append(self)
+
+    def spy_create_app(gate, runner, *, security_db=None):
+        captured["gate"] = gate
+        captured["runner"] = runner
+        captured["security_db"] = security_db
+        return real_create_app(gate, runner, security_db=security_db)
+
+    monkeypatch.setattr(Runner, "start", fake_start)
+    monkeypatch.setattr(web_module, "create_app", spy_create_app)
+    app = from_env()
+    return app, captured, started
+
+
+def test_from_env_uses_defaults_when_optional_vars_are_unset(monkeypatch):
+    _clear_keep_env(monkeypatch)
+    app, captured, started = _capture_from_env(monkeypatch)
+
+    assert isinstance(app, FastAPI)
+    assert len(started) == 1
+    assert started[0] is captured["runner"]
+
+    gate = captured["gate"]
+    assert gate.token == b""
+    assert gate.trusted == []
+    assert gate.allowed_logins == set()
+    assert gate.allowed_nodes == set()
+
+    runner = captured["runner"]
+    assert runner.interval == DEFAULT_INTERVAL_SECONDS
+    unifi = next(c for c in runner.collectors if isinstance(c, UnifiCollector))
+    assert unifi.site == "default"
+    assert captured["security_db"] is None
+
+
+def test_from_env_parses_lists_interval_site_and_security_db(monkeypatch, tmp_path):
+    _clear_keep_env(monkeypatch)
+    db_file = tmp_path / "security.db"
+    monkeypatch.setenv("KEEP_PROXY_TOKEN", TOKEN)
+    monkeypatch.setenv(
+        "KEEP_TRUSTED_PROXY_CIDRS",
+        "192.0.2.0/24, 198.51.100.10/32\t203.0.113.0/24",
+    )
+    monkeypatch.setenv(
+        "KEEP_ALLOWED_LOGINS",
+        "Operator@Example.com,  reviewer@example.net\n",
+    )
+    monkeypatch.setenv("KEEP_ALLOWED_NODES", "TEST-NODE-1, TEST-NODE-2   TEST-NODE-3")
+    monkeypatch.setenv("KEEP_UNIFI_SITE", "TEST-SITE")
+    monkeypatch.setenv("KEEP_COLLECT_INTERVAL_SECONDS", "120")
+    monkeypatch.setenv("KEEP_SECURITY_DB", str(db_file))
+
+    app, captured, started = _capture_from_env(monkeypatch)
+
+    assert isinstance(app, FastAPI)
+    assert len(started) == 1
+    assert started[0] is captured["runner"]
+
+    gate = captured["gate"]
+    assert gate.token == TOKEN.encode()
+    assert gate.trusted == [
+        ip_network("192.0.2.0/24"),
+        ip_network("198.51.100.10/32"),
+        ip_network("203.0.113.0/24"),
+    ]
+    assert gate.allowed_logins == {"operator@example.com", "reviewer@example.net"}
+    assert gate.allowed_nodes == {"TEST-NODE-1", "TEST-NODE-2", "TEST-NODE-3"}
+
+    runner = captured["runner"]
+    assert runner.interval == 120.0
+    unifi = next(c for c in runner.collectors if isinstance(c, UnifiCollector))
+    assert unifi.site == "TEST-SITE"
+    assert captured["security_db"] == Path(db_file)
+
+
+@pytest.mark.parametrize(
+    ("scope", "message"),
+    [
+        ({"type": "lifespan"}, {"type": "lifespan.startup.complete"}),
+        (
+            {"type": "websocket", "path": "/ws"},
+            {"type": "websocket.accept", "headers": [(b"x-test", b"1")]},
+        ),
+    ],
+)
+def test_security_headers_middleware_passes_non_http_scopes_through(scope, message):
+    seen = {}
+    sent = []
+
+    async def receive():
+        return {"type": "test.receive"}
+
+    async def send(msg):
+        sent.append(msg)
+
+    async def inner_app(inner_scope, inner_receive, inner_send):
+        seen["scope"] = inner_scope
+        seen["receive"] = inner_receive
+        seen["send"] = inner_send
+        await inner_send(message)
+
+    middleware = _SecurityHeadersMiddleware(inner_app)
+    asyncio.run(middleware(scope, receive, send))
+
+    assert seen["scope"] is scope
+    assert seen["receive"] is receive
+    assert seen["send"] is send
+    assert sent == [message]
 
 
 @pytest.mark.parametrize(
