@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from fixtures import TAILNET_CLIENT, TEST_TAILNET
@@ -170,7 +171,7 @@ def _sample_records():
             detail="Switch 8-Port",
             online=True,
             firmware_pending=True,
-            firmware_target="7.1.0",
+            firmware_target="9.9.9",
         ),
         Observation(
             source="UniFi",
@@ -178,7 +179,7 @@ def _sample_records():
             observed_at=NOW,
             kind=Kind.CLIENT,
             name="TEST-PHONE",
-            detail="192.0.2.42",
+            detail="Mobile client",
             online=True,
         ),
         name="UniFi",
@@ -199,53 +200,48 @@ def test_filter_bar_renders_without_active_summary_when_unfiltered():
     assert "TEST-PHONE" in response.text
 
 
-def test_query_filter_matches_name_detail_finding_and_source_case_insensitively():
-    web = client(_sample_records())
-
-    by_name = web.get("/", params={"q": "crit-host"}, headers=HEADERS)
-    assert by_name.status_code == 200
-    assert "TEST-CRIT-HOST" in by_name.text
-    assert "TEST-HIGH-HOST" not in by_name.text
-    assert "Showing 1 of 7 devices" in by_name.text
-    assert '<a href="/">Clear filters</a>' in by_name.text
-
-    by_detail = web.get("/", params={"q": "192.0.2.42"}, headers=HEADERS)
-    assert "TEST-PHONE" in by_detail.text
-    assert "TEST-CRIT-HOST" not in by_detail.text
-    assert "Showing 1 of 7 devices" in by_detail.text
-
-    by_finding = web.get("/", params={"q": "FIRMWARE UPDATE"}, headers=HEADERS)
-    assert "TEST-SWITCH" in by_finding.text
-    assert "TEST-CRIT-HOST" not in by_finding.text
-    assert "Showing 1 of 7 devices" in by_finding.text
-
-    by_source = web.get("/", params={"q": "unifi"}, headers=HEADERS)
-    assert "TEST-SWITCH" in by_source.text
-    assert "TEST-PHONE" in by_source.text
-    assert "TEST-CRIT-HOST" not in by_source.text
-    assert "Showing 2 of 7 devices" in by_source.text
+@pytest.mark.parametrize(
+    ("query", "expected", "excluded", "summary"),
+    [
+        ("crit-host", ("TEST-CRIT-HOST",), "TEST-HIGH-HOST", "Showing 1 of 7 devices"),
+        ("mobile client", ("TEST-PHONE",), "TEST-CRIT-HOST", "Showing 1 of 7 devices"),
+        ("FIRMWARE UPDATE", ("TEST-SWITCH",), "TEST-CRIT-HOST", "Showing 1 of 7 devices"),
+        ("unifi", ("TEST-SWITCH", "TEST-PHONE"), "TEST-CRIT-HOST", "Showing 2 of 7 devices"),
+    ],
+)
+def test_query_filter_matches_fields_case_insensitively(query, expected, excluded, summary):
+    response = client(_sample_records()).get("/", params={"q": query}, headers=HEADERS)
+    assert response.status_code == 200
+    for name in expected:
+        assert name in response.text
+    assert excluded not in response.text
+    assert summary in response.text
+    assert '<a href="/">Clear filters</a>' in response.text
 
 
-def test_severity_filter_covers_all_levels_and_ignores_invalid_values():
-    web = client(_sample_records())
-    cases = [
+@pytest.mark.parametrize(
+    ("level", "expected", "excluded"),
+    [
         ("critical", "TEST-CRIT-HOST", "TEST-HIGH-HOST"),
         ("high", "TEST-HIGH-HOST", "TEST-CRIT-HOST"),
         ("medium", "TEST-SWITCH", "TEST-LOW-HOST"),
         ("low", "TEST-LOW-HOST", "TEST-SWITCH"),
-    ]
-    for level, expected, excluded in cases:
-        response = web.get("/", params={"severity": level}, headers=HEADERS)
-        assert response.status_code == 200
-        assert expected in response.text
-        assert excluded not in response.text
-        assert f'<option value="{level}" selected>' in response.text
-        assert "Showing 1 of 7 devices" in response.text
+    ],
+)
+def test_severity_filter_covers_all_levels(level, expected, excluded):
+    response = client(_sample_records()).get("/", params={"severity": level}, headers=HEADERS)
+    assert response.status_code == 200
+    assert expected in response.text
+    assert excluded not in response.text
+    assert f'<option value="{level}" selected>' in response.text
+    assert "Showing 1 of 7 devices" in response.text
 
-    invalid = web.get("/", params={"severity": "bogus"}, headers=HEADERS)
-    assert invalid.status_code == 200
-    assert "Clear filters" not in invalid.text
-    assert "TEST-CRIT-HOST" in invalid.text and "TEST-SWITCH" in invalid.text
+
+def test_severity_filter_ignores_invalid_values():
+    response = client(_sample_records()).get("/", params={"severity": "bogus"}, headers=HEADERS)
+    assert response.status_code == 200
+    assert "Clear filters" not in response.text
+    assert "TEST-CRIT-HOST" in response.text and "TEST-SWITCH" in response.text
 
 
 def test_source_filter_filters_across_buckets_and_preserves_worst_first_order():
@@ -308,6 +304,17 @@ def test_query_parameters_are_html_escaped():
     assert "<script>" not in text
     assert payload not in text
     assert "&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in text
+
+
+def test_filter_bar_escapes_source_names():
+    raw_source = 'Src"><script>alert(1)</script>'
+    escaped = "Src&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"
+    record = ok_record(obs("TEST-HOST", source=raw_source), name=raw_source)
+    response = client([record]).get("/", params={"source": raw_source}, headers=HEADERS)
+    assert response.status_code == 200
+    assert "<script>" not in response.text
+    assert f'<option value="{escaped}" selected>{escaped}</option>' in response.text
+    assert "&amp;quot;" not in response.text
 
 
 def test_filtering_preserves_csp_zero_js_and_read_only_surface():

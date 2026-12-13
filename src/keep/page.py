@@ -137,19 +137,20 @@ def _normalize_filters(
     return clean_query, target_severity, clean_severity_name, clean_source
 
 
+def _matches_query(device: Device, query: str) -> bool:
+    needle = query.lower()
+    haystacks = [device.name, *device.sources, *(f.summary for f in device.findings)]
+    if device.detail:
+        haystacks.append(device.detail)
+    return any(needle in text.lower() for text in haystacks)
+
+
 def _matches(device: Device, query: str, severity: Severity | None, source: str) -> bool:
     if severity is not None and not any(f.severity is severity for f in device.findings):
         return False
     if source and not any(s.lower() == source.lower() for s in device.sources):
         return False
-    if query:
-        needle = query.lower()
-        haystacks = [device.name, *device.sources, *(f.summary for f in device.findings)]
-        if device.detail:
-            haystacks.append(device.detail)
-        if not any(needle in text.lower() for text in haystacks):
-            return False
-    return True
+    return not query or _matches_query(device, query)
 
 
 def _filter_view(view: View, query: str, severity: Severity | None, source: str) -> View:
@@ -165,35 +166,25 @@ def _count(view: View) -> int:
     return len(view.attention) + len(view.unknown) + len(view.healthy) + len(view.clients)
 
 
-def _filter_bar(
-    records: list[SourceRecord],
-    query: str,
-    severity_name: str,
-    source: str,
-    matched: int,
-    total: int,
-    active: bool,
-) -> str:
-    severity_options = ['<option value="">All severities</option>']
+def _severity_options(severity_name: str) -> str:
+    options = ['<option value="">All severities</option>']
     for label in SEVERITY_LABELS.values():
         selected = " selected" if label == severity_name else ""
-        severity_options.append(f'<option value="{label}"{selected}>{label.capitalize()}</option>')
-    source_options = ['<option value="">All sources</option>']
-    for name in dict.fromkeys(record.name for record in records):
-        selected = " selected" if source and name.lower() == source.lower() else ""
-        escaped_name = escape(name)
-        source_options.append(f'<option value="{escaped_name}"{selected}>{escaped_name}</option>')
-    form = (
-        '<form method="get" action="/" class="filter">'
-        f'<input type="search" name="q" value="{escape(query)}" '
-        'placeholder="Search devices, findings, sources" aria-label="Search devices">'
-        f'<select name="severity" aria-label="Severity">{"".join(severity_options)}</select>'
-        f'<select name="source" aria-label="Source">{"".join(source_options)}</select>'
-        '<button type="submit">Filter</button>'
-        "</form>"
-    )
-    if not active:
-        return form
+        options.append(f'<option value="{label}"{selected}>{label.capitalize()}</option>')
+    return "".join(options)
+
+
+def _source_options(records: list[SourceRecord], source: str) -> str:
+    options = ['<option value="">All sources</option>']
+    selected_source = source.lower()
+    for raw_name in dict.fromkeys(record.name for record in records):
+        selected = " selected" if selected_source and raw_name.lower() == selected_source else ""
+        safe_name = escape(raw_name)
+        options.append(f'<option value="{safe_name}"{selected}>{safe_name}</option>')
+    return "".join(options)
+
+
+def _filter_summary(query: str, severity_name: str, source: str, matched: int, total: int) -> str:
     terms = []
     if query:
         terms.append(f'q: "{escape(query)}"')
@@ -203,13 +194,35 @@ def _filter_bar(
         terms.append(f"source: {escape(source)}")
     noun = "device" if total == 1 else "devices"
     detail = f" ({', '.join(terms)})" if terms else ""
-    summary = (
+    return (
         '<div class="filter-summary">'
         f"<span>Showing {matched} of {total} {noun}{detail}</span>"
         '<a href="/">Clear filters</a>'
         "</div>"
     )
-    return form + summary
+
+
+def _filter_bar(
+    records: list[SourceRecord],
+    query: str,
+    severity_name: str,
+    source: str,
+    matched: int,
+    total: int,
+    active: bool,
+) -> str:
+    form = (
+        '<form method="get" action="/" class="filter">'
+        f'<input type="search" name="q" value="{escape(query)}" '
+        'placeholder="Search devices, findings, sources" aria-label="Search devices">'
+        f'<select name="severity" aria-label="Severity">{_severity_options(severity_name)}</select>'
+        f'<select name="source" aria-label="Source">{_source_options(records, source)}</select>'
+        '<button type="submit">Filter</button>'
+        "</form>"
+    )
+    if not active:
+        return form
+    return form + _filter_summary(query, severity_name, source, matched, total)
 
 
 def _shell(body: str, title: str = "Keep") -> str:
@@ -217,6 +230,34 @@ def _shell(body: str, title: str = "Keep") -> str:
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f"<title>{escape(title)}</title><style>{CSS}</style></head><body><main>{body}</main></body></html>"
+    )
+
+
+def _attention_section(shown: View, *, known: bool, active: bool, matched: int) -> str:
+    if shown.attention:
+        return "".join(_device(device) for device in shown.attention)
+    if not known:
+        return '<p class="sub">No source has been read yet, so this list says nothing.</p>'
+    if active:
+        message = (
+            "No devices match the current filters."
+            if matched == 0
+            else "No devices needing attention match the current filters."
+        )
+        return f'<p class="sub">{message}</p>'
+    return '<p class="sub">Nothing flagged by the sources read so far.</p>'
+
+
+def _failures_section(failures: list[SourceFailure], now: datetime) -> str:
+    if not failures:
+        return ""
+    rows = "".join(
+        f"<li>{_age(f.at, now)}: {escape(f.source)}, {escape(f.reason)}</li>"
+        for f in reversed(failures[-20:])
+    )
+    return (
+        f"<details><summary>Recent source failures: {len(failures)}</summary>"
+        f"<ul>{rows}</ul></details>"
     )
 
 
@@ -246,39 +287,17 @@ def inventory_page(
         _sources(records, now),
         _filter_bar(records, clean_query, severity_name, clean_source, matched, total, active),
         "<h2>Needs attention, worst first</h2>",
-    ]
-    if shown.attention:
-        parts.extend(_device(device) for device in shown.attention)
-    elif not known:
-        parts.append('<p class="sub">No source has been read yet, so this list says nothing.</p>')
-    elif active:
-        message = (
-            "No devices match the current filters."
-            if matched == 0
-            else "No devices needing attention match the current filters."
-        )
-        parts.append(f'<p class="sub">{message}</p>')
-    else:
-        parts.append('<p class="sub">Nothing flagged by the sources read so far.</p>')
-    parts.append(_folded("Unknown, not enough data to call", shown.unknown, open_by_default=active))
-    parts.append(_folded("Healthy", shown.healthy, open_by_default=active))
-    parts.append(
+        _attention_section(shown, known=known, active=active, matched=matched),
+        _folded("Unknown, not enough data to call", shown.unknown, open_by_default=active),
+        _folded("Healthy", shown.healthy, open_by_default=active),
         _folded(
             "Other network clients, seen on the network only",
             shown.clients,
             open_by_default=active,
-        )
-    )
-    if failures:
-        rows = "".join(
-            f"<li>{_age(f.at, now)}: {escape(f.source)}, {escape(f.reason)}</li>"
-            for f in reversed(failures[-20:])
-        )
-        parts.append(
-            f"<details><summary>Recent source failures: {len(failures)}</summary>"
-            f"<ul>{rows}</ul></details>"
-        )
-    parts.append(f'<p class="note">{escape(NOT_COLLECTED)} {escape(MEMORY_NOTE)}</p>')
+        ),
+        _failures_section(failures, now),
+        f'<p class="note">{escape(NOT_COLLECTED)} {escape(MEMORY_NOTE)}</p>',
+    ]
     return _shell("".join(parts), title="Devices - Keep")
 
 
