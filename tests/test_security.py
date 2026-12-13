@@ -92,8 +92,13 @@ def test_security_page_shows_dated_verified_posture_and_unknowns(security_db):
     assert "TEST-SECOND" in page
     assert "Breach count: 2" in page and "Passwords involved: Yes" in page
     assert "Last checked: 2026-01-02" in page
-    assert "Equifax credit freeze: In place (checked 2026-01-03)" in page
-    assert "Experian credit freeze: Unknown (check date unknown)" in page
+    assert (
+        'Equifax credit freeze: <span class="state ok">In place</span> (checked 2026-01-03)' in page
+    )
+    assert (
+        'Experian credit freeze: <span class="state wait">Unknown</span> (check date unknown)'
+        in page
+    )
     assert "Breach count: Unknown" in page
 
 
@@ -359,9 +364,94 @@ def test_security_page_shows_custodial_control_states(security_with_custodial_ac
     web = client([], security_db=security_with_custodial_accounts)
     page = web.get("/security", headers=HEADERS).text
     assert "TEST-CUSTODY &lt;b&gt;" in page and "TEST-REGULAR" not in page
-    assert "Passkey or 2FA: In place (checked 2026-01-04)" in page
-    assert "Withdrawal controls: Not offered (checked 2026-01-05)" in page
-    assert "Withdrawal controls: Unknown (check date unknown)" in page
+    assert 'Passkey or 2FA: <span class="state ok">In place</span> (checked 2026-01-04)' in page
+    assert 'Withdrawal controls: <span class="meta">Not offered</span> (checked 2026-01-05)' in page
+    assert (
+        'Withdrawal controls: <span class="state wait">Unknown</span> (check date unknown)' in page
+    )
+
+
+def test_security_page_folds_resolved_and_dismissed_incidents(security_with_incidents):
+    web = client([], security_db=security_with_incidents)
+    page = web.get("/security", headers=HEADERS).text
+    feed_start = page.index("<h2>Incident feed</h2>")
+    details_start = page.index("<details><summary>Resolved and dismissed incidents: 3</summary>")
+    details_end = page.index("</details>", details_start)
+    open_section = page[feed_start:details_start]
+    closed_section = page[details_start:details_end]
+    assert "TEST-VENDOR" in open_section
+    assert "TEST-BREACH" not in open_section
+    assert "TEST-DISMISSED" not in open_section
+    assert "TEST-OTHER-BREACH" not in open_section
+    assert "TEST-BREACH" in closed_section
+    assert "TEST-DISMISSED" in closed_section
+    assert "TEST-OTHER-BREACH" in closed_section
+    assert "No open incidents." not in open_section
+
+
+def test_security_page_incident_feed_edge_cases(security_with_incidents):
+    with closing(sqlite3.connect(security_with_incidents)) as db, db:
+        db.execute(
+            "UPDATE incidents SET state = 'done', state_checked_on = '2026-02-04' WHERE id = 1"
+        )
+    all_closed = (
+        client([], security_db=security_with_incidents).get("/security", headers=HEADERS).text
+    )
+    assert "No open incidents." in all_closed
+    assert '<b>Open incidents</b> <span class="state ok">0</span>' in all_closed
+    assert "<details><summary>Resolved and dismissed incidents: 4</summary>" in all_closed
+
+    with closing(sqlite3.connect(security_with_incidents)) as db, db:
+        db.execute("DELETE FROM incidents WHERE id != 1")
+        db.execute(
+            "UPDATE incidents SET state = 'open', state_checked_on = '2026-02-05' WHERE id = 1"
+        )
+    only_open = (
+        client([], security_db=security_with_incidents).get("/security", headers=HEADERS).text
+    )
+    assert "TEST-VENDOR" in only_open
+    assert "<details>" not in only_open
+
+    with closing(sqlite3.connect(security_with_incidents)) as db, db:
+        db.execute("DELETE FROM incidents")
+    empty_page = (
+        client([], security_db=security_with_incidents).get("/security", headers=HEADERS).text
+    )
+    assert "No matched incidents recorded." in empty_page
+    assert "<details>" not in empty_page
+
+
+def test_security_page_shows_triage_summary_and_control_status_styles(
+    security_with_incidents, tmp_path
+):
+    with closing(sqlite3.connect(security_with_incidents)) as db, db:
+        db.executescript("""
+            INSERT INTO controls (person_id, control, status, checked_on)
+                VALUES (1, 'experian_freeze', 'missing', '2026-01-04');
+            INSERT INTO crypto_accounts (person_id, service_id, mfa_status, mfa_checked_on,
+                                         withdrawal_status, withdrawal_checked_on)
+                VALUES (1, 1, 'missing', '2026-01-05', 'not offered', '2026-01-05');
+        """)
+    page = client([], security_db=security_with_incidents).get("/security", headers=HEADERS).text
+    assert 'aria-label="Security triage summary"' in page
+    assert page.index('aria-label="Security triage summary"') < page.index("TEST-ADULT &lt;b&gt;")
+    assert '<b>Open incidents</b> <span class="state bad">1</span>' in page
+    assert '<b>Missing controls</b> <span class="state bad">2</span>' in page
+    assert '<b>Unknown controls</b> <span class="state wait">14</span>' in page
+    assert (
+        'Experian credit freeze: <span class="state bad">Missing</span> (checked 2026-01-04)'
+        in page
+    )
+    assert 'Passkey or 2FA: <span class="state bad">Missing</span> (checked 2026-01-05)' in page
+    assert 'Withdrawal controls: <span class="meta">Not offered</span> (checked 2026-01-05)' in page
+
+    unconfigured = client([]).get("/security", headers=HEADERS).text
+    assert 'aria-label="Security triage summary"' not in unconfigured
+    unavailable = client([], security_db=tmp_path / "missing.sqlite3").get(
+        "/security", headers=HEADERS
+    )
+    assert unavailable.status_code == 503
+    assert 'aria-label="Security triage summary"' not in unavailable.text
 
 
 def test_security_routes_keep_household_data_behind_sign_in(security_db):
