@@ -122,27 +122,46 @@ def test_gzip_compresses_large_responses_and_keeps_security_headers():
     assert len(web.get("/api/v1/devices", headers=headers).json()["devices"]) == 10
 
 
-def _triage_sample_response():
-    primary_items = [
-        obs("TEST-CRIT-1", ref="1", source="TEST-SOURCE-A", vulns_critical=2, updates_critical=1),
-        obs("TEST-CRIT-2", ref="2", source="TEST-SOURCE-A", vulns_critical=1),
-        obs("TEST-HIGH-1", ref="3", source="TEST-SOURCE-A", vulns_critical=0, updates_critical=3),
-        obs("TEST-MED-1", ref="4", source="TEST-SOURCE-A", vulns_critical=0, updates_other=2),
-        obs("TEST-LOW-1", ref="5", source="TEST-SOURCE-A", vulns_critical=0, reboot_required=True),
-        obs("TEST-UNKNOWN-1", ref="6", source="TEST-SOURCE-A", vulns_critical=0, online=None),
-        obs("TEST-HEALTHY-1", ref="7", source="TEST-SOURCE-A", vulns_critical=0),
-        obs("TEST-HEALTHY-2", ref="8", source="TEST-SOURCE-A", vulns_critical=0),
+TRIAGE_SOURCE_A = "TEST-SOURCE-A <b>"
+TRIAGE_SOURCE_A_ESCAPED = "TEST-SOURCE-A &lt;b&gt;"
+TRIAGE_SOURCE_B = "TEST-SOURCE-B <i>"
+TRIAGE_SOURCE_B_ESCAPED = "TEST-SOURCE-B &lt;i&gt;"
+
+
+def _triage_attention_items(source: str) -> list[Observation]:
+    # 5 attention devices: 2 critical, 1 high, 1 medium, 1 low.
+    return [
+        obs("TEST-CRIT-1", ref="1", source=source, vulns_critical=2, updates_critical=1),
+        obs("TEST-CRIT-2", ref="2", source=source, vulns_critical=1),
+        obs("TEST-HIGH-1", ref="3", source=source, vulns_critical=0, updates_critical=3),
+        obs("TEST-MED-1", ref="4", source=source, vulns_critical=0, updates_other=2),
+        obs("TEST-LOW-1", ref="5", source=source, vulns_critical=0, reboot_required=True),
     ]
+
+
+def _triage_non_attention_items(source: str) -> list[Observation]:
+    # 1 unknown (online=None) and 2 healthy devices.
+    return [
+        obs("TEST-UNKNOWN-1", ref="6", source=source, vulns_critical=0, online=None),
+        obs("TEST-HEALTHY-1", ref="7", source=source, vulns_critical=0),
+        obs("TEST-HEALTHY-2", ref="8", source=source, vulns_critical=0),
+    ]
+
+
+def _triage_sample_response():
+    primary_items = _triage_attention_items(TRIAGE_SOURCE_A) + _triage_non_attention_items(
+        TRIAGE_SOURCE_A
+    )
     client_item = Observation(
-        source="TEST-SOURCE-B", ref="9", observed_at=NOW, kind=Kind.CLIENT, name="TEST-CLIENT"
+        source=TRIAGE_SOURCE_B, ref="9", observed_at=NOW, kind=Kind.CLIENT, name="TEST-CLIENT"
     )
     source_a = SourceRecord(
-        "TEST-SOURCE-A", SourceState.OK, last_success=NOW, observations=primary_items
+        TRIAGE_SOURCE_A, SourceState.OK, last_success=NOW, observations=primary_items
     )
     source_b = SourceRecord(
-        "TEST-SOURCE-B", SourceState.OK, last_success=NOW, observations=[client_item]
+        TRIAGE_SOURCE_B, SourceState.OK, last_success=NOW, observations=[client_item]
     )
-    failures = [SourceFailure("TEST-SOURCE-B", NOW, "timed out")]
+    failures = [SourceFailure(TRIAGE_SOURCE_B, NOW, "timed out")]
     return client([source_a, source_b], failures=failures).get("/", headers=HEADERS)
 
 
@@ -154,6 +173,8 @@ def test_triage_summary_strip_shows_bucket_counts_and_links():
     # Summary strip sits between sources and the attention section.
     assert text.index('class="src"') < text.index('class="triage"') < text.index('id="attention"')
 
+    # Expected bucket counts from _triage_sample_response:
+    # 5 attention (2 crit + 1 high + 1 med + 1 low), 1 unknown, 2 healthy, 1 client, 1 failure.
     expected_chips = (
         '<a class="chip" href="#attention">Needs attention <b>5</b></a>',
         '<a class="chip" href="#unknown">Unknown <b>1</b></a>',
@@ -167,6 +188,10 @@ def test_triage_summary_strip_shows_bucket_counts_and_links():
     for anchor_id in ("attention", "unknown", "healthy", "clients", "failures"):
         assert f'id="{anchor_id}"' in text
 
+    # Source labels containing HTML markup must be escaped in rendered output.
+    assert TRIAGE_SOURCE_A_ESCAPED in text and TRIAGE_SOURCE_A not in text
+    assert TRIAGE_SOURCE_B_ESCAPED in text and TRIAGE_SOURCE_B not in text
+
 
 def test_triage_summary_strip_shows_severity_breakdown_and_keeps_csp():
     response = _triage_sample_response()
@@ -178,6 +203,7 @@ def test_triage_summary_strip_shows_severity_breakdown_and_keeps_csp():
     )
     assert "<script" not in text.lower()
 
+    # Expected worst-severity counts from _triage_attention_items: 2 crit, 1 high, 1 med, 1 low.
     expected_severities = (
         '<span class="sev critical">critical: <b>2</b></span>',
         '<span class="sev high">high: <b>1</b></span>',
@@ -189,9 +215,9 @@ def test_triage_summary_strip_shows_severity_breakdown_and_keeps_csp():
 
 
 def test_triage_summary_strip_omits_failures_and_severity_row_when_clear():
-    healthy = obs("TEST-HEALTHY-1", ref="1", source="TEST-SOURCE-A", vulns_critical=0)
+    healthy = obs("TEST-HEALTHY-1", ref="1", source=TRIAGE_SOURCE_A, vulns_critical=0)
     source_a = SourceRecord(
-        "TEST-SOURCE-A", SourceState.OK, last_success=NOW, observations=[healthy]
+        TRIAGE_SOURCE_A, SourceState.OK, last_success=NOW, observations=[healthy]
     )
     text = client([source_a]).get("/", headers=HEADERS).text
 
@@ -202,11 +228,12 @@ def test_triage_summary_strip_omits_failures_and_severity_row_when_clear():
     assert 'href="#failures"' not in text
     assert 'id="failures"' not in text
     assert "Attention by severity:" not in text
+    assert TRIAGE_SOURCE_A_ESCAPED in text and TRIAGE_SOURCE_A not in text
 
 
 def test_triage_summary_strip_fails_closed_when_no_source_has_succeeded():
-    record = SourceRecord("TEST-SOURCE-A", SourceState.FAILED, reason="timed out")
-    failures = [SourceFailure("TEST-SOURCE-A", NOW, "timed out")]
+    record = SourceRecord(TRIAGE_SOURCE_A, SourceState.FAILED, reason="timed out")
+    failures = [SourceFailure(TRIAGE_SOURCE_A, NOW, "timed out")]
     text = client([record], failures=failures).get("/", headers=HEADERS).text
 
     assert "No source has been read yet. Triage counts are unavailable" in text
@@ -215,6 +242,7 @@ def test_triage_summary_strip_fails_closed_when_no_source_has_succeeded():
     assert "Attention by severity:" not in text
     assert '<a class="chip bad" href="#failures">Failures <b>1</b></a>' in text
     assert 'id="failures"' in text
+    assert TRIAGE_SOURCE_A_ESCAPED in text and TRIAGE_SOURCE_A not in text
 
 
 def test_pages_render_descriptive_titles(tmp_path):

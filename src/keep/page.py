@@ -120,16 +120,17 @@ def _folded(title: str, devices: list[Device], section_id: str) -> str:
     if not devices:
         return ""
     return (
-        f'<details id="{section_id}"><summary>{escape(title)}: {len(devices)}</summary>'
+        f'<details id="{escape(section_id)}"><summary>{escape(title)}: {len(devices)}</summary>'
         + "".join(_device(device) for device in devices)
         + "</details>"
     )
 
 
 def _bucket_chip(label: str, count: int, section_id: str, *, always_link: bool = False) -> str:
+    safe_label = escape(label)
     if always_link or count > 0:
-        return f'<a class="chip" href="#{section_id}">{label} <b>{count}</b></a>'
-    return f'<span class="chip mute">{label} <b>{count}</b></span>'
+        return f'<a class="chip" href="#{escape(section_id)}">{safe_label} <b>{count}</b></a>'
+    return f'<span class="chip mute">{safe_label} <b>{count}</b></span>'
 
 
 def _summary(view: View, failures: list[SourceFailure], known: bool) -> str:
@@ -160,7 +161,7 @@ def _summary(view: View, failures: list[SourceFailure], known: bool) -> str:
     if view.attention:
         counts = {severity: 0 for severity in SEVERITY_LABELS}
         for device in view.attention:
-            counts[device.worst] += 1
+            counts[device.worst] = counts.get(device.worst, 0) + 1
         severities = ['<span class="meta">Attention by severity:</span>']
         for severity in (Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW):
             label = SEVERITY_LABELS[severity]
