@@ -64,12 +64,24 @@ class View:
     clients: list[Device]
 
 
+def _norm_key(value: str | None) -> str | None:
+    if not value:
+        return None
+    normalized = value.strip().casefold()
+    return normalized or None
+
+
+def _conflicts(left: set[str], right: set[str]) -> bool:
+    return bool(left and right and left.isdisjoint(right))
+
+
 class _Groups:
-    """Union-find that refuses to merge two different serials."""
+    """Union-find enforcing join-key precedence: serial > machine_id > mac."""
 
     def __init__(self, observations: list[Observation]):
         self.parent = list(range(len(observations)))
-        self.serials = [{o.serial} if o.serial else set() for o in observations]
+        self.serials = [{k} if (k := _norm_key(o.serial)) else set() for o in observations]
+        self.machine_ids = [{k} if (k := _norm_key(o.machine_id)) else set() for o in observations]
 
     def find(self, index: int) -> int:
         while self.parent[index] != index:
@@ -77,25 +89,35 @@ class _Groups:
             index = self.parent[index]
         return index
 
-    def union(self, left: int, right: int) -> None:
+    def union(self, left: int, right: int, *, check_machine_id: bool = True) -> None:
         a, b = self.find(left), self.find(right)
-        if a == b or (self.serials[a] and self.serials[b] and self.serials[a] != self.serials[b]):
+        if a == b:
+            return
+        if _conflicts(self.serials[a], self.serials[b]):
+            return
+        if check_machine_id and _conflicts(self.machine_ids[a], self.machine_ids[b]):
             return
         self.parent[b] = a
         self.serials[a] |= self.serials[b]
+        self.machine_ids[a] |= self.machine_ids[b]
 
 
 def _join(observations: list[Observation]) -> list[list[Observation]]:
     groups = _Groups(observations)
-    for keys_of in (
-        lambda o: [o.serial] if o.serial else [],
-        lambda o: [o.machine_id] if o.machine_id else [],
-        lambda o: list(o.macs),
-    ):
+    passes = (
+        (lambda o: [k] if (k := _norm_key(o.serial)) else [], False),
+        (lambda o: [k] if (k := _norm_key(o.machine_id)) else [], True),
+        (lambda o: [k for m in o.macs if (k := _norm_key(m))], True),
+    )
+    for keys_of, check_machine_id in passes:
         first_seen: dict[str, int] = {}
         for index, observation in enumerate(observations):
             for key in keys_of(observation):
-                groups.union(first_seen.setdefault(key, index), index)
+                groups.union(
+                    first_seen.setdefault(key, index),
+                    index,
+                    check_machine_id=check_machine_id,
+                )
     joined: dict[int, list[Observation]] = {}
     for index, observation in enumerate(observations):
         joined.setdefault(groups.find(index), []).append(observation)

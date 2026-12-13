@@ -1,3 +1,4 @@
+import functools
 import json
 import socket
 import ssl
@@ -11,15 +12,21 @@ from keep.model import SourceError
 from keep.net import Limits, _context, fetch_json
 
 
+@functools.cache
+def _tls_identity(name: str = "default") -> tuple[ssl.SSLContext, str]:
+    ca = trustme.CA()
+    cert = ca.issue_cert("keep.test")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    cert.configure_cert(context)
+    return context, cert.cert_chain_pems[0].bytes().decode()
+
+
 class Server:
     """One local TLS listener that records what it received."""
 
-    def __init__(self, reply=None, stall=False):
-        self.ca = trustme.CA()
-        cert = self.ca.issue_cert("keep.test")
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        cert.configure_cert(context)
-        self.pem = cert.cert_chain_pems[0].bytes().decode()
+    def __init__(self, reply=None, stall=False, cert="default"):
+        context, pem = _tls_identity(cert)
+        self.pem = pem
         self.received = b""
         self.reply = reply
         self.stall = stall
@@ -35,9 +42,10 @@ class Server:
             tls = self.context.wrap_socket(raw, server_side=True)
             self.received = tls.recv(65536)
             if self.stall:
+                tls.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
                 while True:
-                    tls.sendall(b"X-Slow: 1\r\n" if self.received else b"")
-                    time.sleep(0.05)
+                    tls.sendall(b" ")
+                    time.sleep(0.01)
             tls.sendall(self.reply)
             tls.close()
         except OSError:
@@ -69,7 +77,7 @@ def test_the_trusted_certificate_reads_json():
 
 def test_any_other_certificate_never_gets_the_credential():
     server = Server(http(200, b"{}"))
-    other = Server(http(200, b"{}"))
+    other = Server(http(200, b"{}"), cert="other")
     with pytest.raises(SourceError) as caught:
         fetch_json(server.url, headers={"X-API-KEY": "TEST-KEY"}, trust_pem=other.pem)
     assert caught.value.reason == "TLS error"
@@ -131,21 +139,28 @@ def test_an_oversized_body_is_a_failure():
 def test_a_server_that_drips_forever_hits_the_total_deadline():
     server = Server(stall=True)
     started = time.monotonic()
-    with pytest.raises(SourceError) as caught:
-        fetch_json(
-            server.url, trust_pem=server.pem, limits=Limits(read_timeout=5, total_timeout=0.4)
-        )
-    assert caught.value.reason in ("timed out", "bad HTTP response")
-    assert time.monotonic() - started < 3
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(
+                server.url, trust_pem=server.pem, limits=Limits(read_timeout=5, total_timeout=0.05)
+            )
+    finally:
+        server.close()
+    assert caught.value.reason == "timed out"
+    assert time.monotonic() - started < 1
 
 
 def test_a_silent_server_times_out():
     listener = socket.create_server(("127.0.0.1", 0))
     port = listener.getsockname()[1]
-    with pytest.raises(SourceError) as caught:
-        fetch_json(f"https://127.0.0.1:{port}/", limits=Limits(read_timeout=0.2, total_timeout=1))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(
+                f"https://127.0.0.1:{port}/", limits=Limits(read_timeout=0.05, total_timeout=1)
+            )
+    finally:
+        listener.close()
     assert caught.value.reason == "timed out"
-    listener.close()
 
 
 def test_a_refused_connection_is_a_failure():
@@ -159,7 +174,7 @@ def test_a_refused_connection_is_a_failure():
 
 def test_ssl_context_is_reused_for_the_same_trust_anchor():
     first = Server(http(200, b"{}"))
-    second = Server(http(200, b"{}"))
+    second = Server(http(200, b"{}"), cert="other")
     assert _context(None) is _context(None)
     assert _context(first.pem) is _context(first.pem)
     assert _context(first.pem) is not _context(second.pem)
@@ -184,24 +199,71 @@ def test_a_header_value_with_a_control_character_fails_closed_without_the_value(
     assert not server.thread.is_alive()
 
 
+@pytest.mark.parametrize("value", ["TEST\u2014KEY", "TEST-KEY\u200b"])
+def test_a_header_value_with_a_non_latin1_character_fails_closed_without_the_value(value):
+    # A smart dash or zero-width space pasted into a credential makes
+    # http.client raise UnicodeEncodeError, which would escape fetch_json.
+    server = Server(http(200, b"{}"))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, headers={"X-API-KEY": value}, trust_pem=server.pem)
+        assert server.thread.is_alive()
+    finally:
+        server.close()
+    assert caught.value.reason == "refused: header X-API-KEY is not latin-1"
+    assert "TEST" not in caught.value.reason
+    assert server.received == b""
+    assert not server.thread.is_alive()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        "X-API-KEY\r\nX-Extra: 1",
+        "X-API-KEY\n",
+        "X API KEY",
+        "X-API-KEY:extra",
+        "X-API-\u00e9",
+    ],
+)
+def test_an_invalid_header_name_fails_closed_before_connecting(name):
+    server = Server(http(200, b"{}"))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, headers={name: "TEST-KEY"}, trust_pem=server.pem)
+        assert server.thread.is_alive()
+    finally:
+        server.close()
+    assert caught.value.reason == "refused: invalid header name"
+    assert "TEST" not in caught.value.reason
+    assert server.received == b""
+    assert not server.thread.is_alive()
+
+
 def test_a_slow_name_lookup_counts_against_the_total_deadline(monkeypatch):
     """The total deadline started only once the connection was open, so name
     resolution and every connect attempt ran outside it, and a resolver that
     stalled held the collector past TOTAL_TIMEOUT."""
     server = Server(http(200, json.dumps({"ok": 1}).encode()))
     real = socket.getaddrinfo
+    release = threading.Event()
 
     def slow(*args, **kwargs):
-        time.sleep(1.5)
+        release.wait(2)
         return real(*args, **kwargs)
 
     monkeypatch.setattr(socket, "getaddrinfo", slow)
     started = time.monotonic()
-    with pytest.raises(SourceError) as caught:
-        fetch_json(server.url, trust_pem=server.pem, limits=Limits(total_timeout=0.3))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=server.pem, limits=Limits(total_timeout=0.05))
+    finally:
+        release.set()
+        monkeypatch.undo()
+        server.close()
     assert caught.value.reason == "timed out"
-    assert time.monotonic() - started < 1.2
-    server.close()
+    assert time.monotonic() - started < 1
 
 
 def test_a_slow_connect_counts_against_the_total_deadline(monkeypatch):
@@ -211,13 +273,16 @@ def test_a_slow_connect_counts_against_the_total_deadline(monkeypatch):
     real = socket.socket.connect
 
     def slow(self, address):
-        time.sleep(0.5)
+        time.sleep(0.08)
         return real(self, address)
 
     monkeypatch.setattr(socket.socket, "connect", slow)
     started = time.monotonic()
-    with pytest.raises(SourceError) as caught:
-        fetch_json(server.url, trust_pem=server.pem, limits=Limits(total_timeout=0.3))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=server.pem, limits=Limits(total_timeout=0.05))
+    finally:
+        monkeypatch.undo()
+        server.close()
     assert caught.value.reason == "timed out"
-    assert time.monotonic() - started < 1.2
-    server.close()
+    assert time.monotonic() - started < 1

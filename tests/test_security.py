@@ -1,3 +1,4 @@
+import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -11,10 +12,11 @@ from test_web import HEADERS, NOW, client, obs, ok_record
 SCHEMA = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
 
 
-@pytest.fixture
-def security_db(tmp_path):
-    path = tmp_path / "security.sqlite3"
+@pytest.fixture(scope="module")
+def _security_db_template(tmp_path_factory):
+    path = tmp_path_factory.mktemp("security_db") / "security.sqlite3"
     with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA synchronous = OFF")
         db.executescript(SCHEMA.read_text(encoding="ascii"))
         db.executescript("""
             INSERT INTO people (id, name) VALUES (1, 'TEST-ADULT <b>'), (2, 'TEST-SECOND');
@@ -23,6 +25,13 @@ def security_db(tmp_path):
             INSERT INTO controls (person_id, control, status, checked_on)
                 VALUES (1, 'equifax_freeze', 'in place', '2026-01-03');
         """)
+    return path
+
+
+@pytest.fixture
+def security_db(tmp_path, _security_db_template):
+    path = tmp_path / "security.sqlite3"
+    shutil.copyfile(_security_db_template, path)
     return path
 
 
@@ -128,6 +137,7 @@ def test_a_claimed_control_or_breach_status_requires_a_valid_date(security_db):
 @pytest.fixture
 def security_with_devices(security_db):
     with closing(sqlite3.connect(security_db)) as db:
+        db.execute("PRAGMA synchronous = OFF")
         db.executescript("""
             INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
                 (1, 'Action1', 'TEST-ENDPOINT-1', 'TEST-LABEL-1'),
@@ -224,6 +234,7 @@ def test_failed_source_never_reports_old_patch_or_firmware_values_as_current(sec
 @pytest.fixture
 def security_with_incidents(security_db):
     with closing(sqlite3.connect(security_db)) as db:
+        db.execute("PRAGMA synchronous = OFF")
         db.executescript("""
             PRAGMA foreign_keys = ON;
             INSERT INTO services (id, name) VALUES
@@ -298,6 +309,7 @@ def test_incident_feed_reads_updated_state_from_database(security_with_incidents
 @pytest.fixture
 def security_with_custodial_accounts(security_db):
     with closing(sqlite3.connect(security_db)) as db:
+        db.execute("PRAGMA synchronous = OFF")
         db.executescript("""
             PRAGMA foreign_keys = ON;
             INSERT INTO services (id, name) VALUES

@@ -64,6 +64,11 @@ class _SecurityHeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
+def _single_header(request: Request, name: str) -> str | None:
+    values = request.headers.getlist(name)
+    return values[0] if len(values) == 1 else None
+
+
 def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(GZipMiddleware, minimum_size=GZIP_MINIMUM_SIZE)
@@ -81,8 +86,8 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
     def who(request: Request):
         return gate.check(
             request.client.host if request.client else None,
-            request.headers.get("x-forwarded-for"),
-            request.headers.get("x-keep-proxy-token"),
+            _single_header(request, "x-forwarded-for"),
+            _single_header(request, "x-keep-proxy-token"),
         )
 
     def refused(reason: str) -> JSONResponse:
