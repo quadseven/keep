@@ -9,8 +9,11 @@ from urllib.parse import quote
 from keep.collectors import Fetch
 from keep.collectors.parse import required, text
 from keep.model import Kind, Observation, SourceError
-from keep.net import fetch_json
+from keep.net import CONNECT_TIMEOUT, TOTAL_TIMEOUT, Limits, fetch_json
 
+MAX_RESOURCES = 5000
+MAX_NODES = 100
+_LIMITS = Limits(connect_timeout=CONNECT_TIMEOUT, total_timeout=TOTAL_TIMEOUT)
 _RESOURCE_TYPES = frozenset({"node", "qemu", "lxc"})
 _STATUS_ONLINE = {
     "online": True,
@@ -48,20 +51,24 @@ class ProxmoxCollector:
         fetch: Fetch = fetch_json,
     ):
         self.base_url = (base_url or "").rstrip("/")
-        self.api_token = api_token
+        self._api_token = api_token
         self.cert_pem = cert_pem or None
         self.fetch = fetch
+
+    def __repr__(self) -> str:
+        token = "<redacted>" if self._api_token else None
+        return f"ProxmoxCollector(base_url={self.base_url!r}, api_token={token!r})"
 
     def missing(self) -> list[str]:
         needed = {
             "KEEP_PROXMOX_BASE_URL": self.base_url,
-            "KEEP_PROXMOX_API_TOKEN": self.api_token,
+            "KEEP_PROXMOX_API_TOKEN": self._api_token,
         }
         return [key for key, value in needed.items() if not value]
 
     def _headers(self) -> dict[str, str]:
         return {
-            "Authorization": f"PVEAPIToken={self.api_token}",
+            "Authorization": f"PVEAPIToken={self._api_token}",
             "Accept": "application/json",
         }
 
@@ -71,6 +78,7 @@ class ProxmoxCollector:
                 f"{self.base_url}/api2/json/{path}",
                 headers=self._headers(),
                 trust_pem=self.cert_pem,
+                limits=_LIMITS,
             ),
             what,
         )
@@ -110,6 +118,7 @@ class ProxmoxCollector:
         resources = self._get("cluster/resources", "resources")
         observations: list[Observation] = []
         seen: set[str] = set()
+        nodes_queried = 0
         for item in resources:
             resource_type = required(item, "type")
             if resource_type not in _RESOURCE_TYPES:
@@ -117,6 +126,12 @@ class ProxmoxCollector:
             ref = required(item, "id")
             if ref in seen:
                 raise SourceError("malformed payload: duplicate resource id")
+            if len(seen) >= MAX_RESOURCES:
+                raise SourceError(f"malformed payload: too many resources ({MAX_RESOURCES})")
+            if resource_type == "node" and _online(item.get("status")) is True:
+                nodes_queried += 1
+                if nodes_queried > MAX_NODES:
+                    raise SourceError(f"malformed payload: too many nodes ({MAX_NODES})")
             seen.add(ref)
             observations.append(self._observation(item, resource_type, ref, now))
         return observations

@@ -1,10 +1,12 @@
 import pytest
 
+import keep.collectors.proxmox as proxmox
 from keep.collectors.proxmox import ProxmoxCollector
 from keep.model import Kind, SourceError
+from keep.net import CONNECT_TIMEOUT, TOTAL_TIMEOUT
 
 BASE = "https://192.0.2.2:8006"
-TOKEN = "TEST-USER@pve!TEST-TOKEN=TEST-UUID-0001"
+TOKEN = "USER@pve!TEST-TOKEN-FAKE-0001"  # obviously fake placeholder
 
 
 def node_resource(**over):
@@ -46,8 +48,8 @@ def api(resources=None, apt_updates=None):
     calls = []
     updates_by_node = apt_updates if apt_updates is not None else {}
 
-    def fetch(url, headers=None, trust_pem=None):
-        calls.append((url, headers, trust_pem))
+    def fetch(url, headers=None, trust_pem=None, limits=None):
+        calls.append((url, headers, trust_pem, limits))
         if url.endswith("/api2/json/cluster/resources"):
             return {"data": resources if resources is not None else []}
         prefix = f"{BASE}/api2/json/nodes/"
@@ -85,18 +87,22 @@ def test_it_collects_an_online_node_with_apt_updates():
         },
     )
     [node] = collector(fetch).collect()
-    assert node.source == "Proxmox"
-    assert node.ref == "node/pve-1.example.com"
-    assert node.kind is Kind.COMPUTER
-    assert node.name == "pve-1.example.com"
-    assert node.detail == "node"
-    assert node.online is True
-    assert node.updates_other == 2
-    assert node.updates_critical is None
-    assert node.vulns_critical is None
-    assert node.vulns_other is None
-    assert node.reboot_required is None
-    assert node.link == BASE
+    assert (node.source, node.ref, node.kind, node.name, node.detail, node.online, node.link) == (
+        "Proxmox",
+        "node/pve-1.example.com",
+        Kind.COMPUTER,
+        "pve-1.example.com",
+        "node",
+        True,
+        BASE,
+    )
+    assert (
+        node.updates_other,
+        node.updates_critical,
+        node.vulns_critical,
+        node.vulns_other,
+        node.reboot_required,
+    ) == (2, None, None, None, None)
 
 
 def test_offline_node_skips_apt_updates():
@@ -118,18 +124,22 @@ def test_offline_node_skips_apt_updates():
 
 def test_it_collects_a_qemu_vm():
     [vm] = collector(api(resources=[qemu_resource()])).collect()
-    assert vm.source == "Proxmox"
-    assert vm.ref == "qemu/100"
-    assert vm.kind is Kind.COMPUTER
-    assert vm.name == "vm-1.example.com"
-    assert vm.detail == "qemu on pve-1.example.com"
-    assert vm.online is True
-    assert vm.updates_other is None
-    assert vm.updates_critical is None
-    assert vm.vulns_critical is None
-    assert vm.vulns_other is None
-    assert vm.reboot_required is None
-    assert vm.link == BASE
+    assert (vm.source, vm.ref, vm.kind, vm.name, vm.detail, vm.online, vm.link) == (
+        "Proxmox",
+        "qemu/100",
+        Kind.COMPUTER,
+        "vm-1.example.com",
+        "qemu on pve-1.example.com",
+        True,
+        BASE,
+    )
+    assert (
+        vm.updates_other,
+        vm.updates_critical,
+        vm.vulns_critical,
+        vm.vulns_other,
+        vm.reboot_required,
+    ) == (None, None, None, None, None)
 
 
 def test_it_collects_an_lxc_container():
@@ -175,12 +185,15 @@ def test_it_forwards_auth_headers_trust_pem_and_quotes_node_name():
     [node] = collector(fetch, cert_pem="TEST-CERT-PEM").collect()
     assert node.updates_other == 1
     assert len(fetch.calls) == 2
-    for _, headers, pem in fetch.calls:
+    for _, headers, pem, limits in fetch.calls:
         assert headers == {
             "Authorization": f"PVEAPIToken={TOKEN}",
             "Accept": "application/json",
         }
         assert pem == "TEST-CERT-PEM"
+        assert limits is not None
+        assert limits.connect_timeout == CONNECT_TIMEOUT
+        assert limits.total_timeout == TOTAL_TIMEOUT
     assert fetch.calls[1][0] == f"{BASE}/api2/json/nodes/pve%201/apt/update"
 
 
@@ -201,7 +214,7 @@ def test_a_malformed_resources_payload_fails_the_source(document):
 
 @pytest.mark.parametrize("document", [None, [], {}, {"data": "x"}, {"data": ["x"]}])
 def test_a_malformed_apt_updates_payload_fails_the_source(document):
-    def fetch(url, headers=None, trust_pem=None):
+    def fetch(url, headers=None, trust_pem=None, limits=None):
         if url.endswith("/cluster/resources"):
             return {"data": [node_resource()]}
         return document
@@ -228,4 +241,35 @@ def test_a_bad_resource_item_fails_the_source(item):
 def test_duplicate_resource_ids_fail_the_source():
     fetch = api(resources=[qemu_resource(id="qemu/100"), qemu_resource(id="qemu/100")])
     with pytest.raises(SourceError):
+        collector(fetch).collect()
+
+
+def test_repr_redacts_api_token():
+    rendered = repr(collector(api()))
+    assert TOKEN not in rendered
+    assert "<redacted>" in rendered
+
+
+def test_too_many_resources_fails_the_source(monkeypatch):
+    monkeypatch.setattr(proxmox, "MAX_RESOURCES", 2)
+    fetch = api(
+        resources=[
+            qemu_resource(id="qemu/100", name="vm-1.example.com"),
+            qemu_resource(id="qemu/101", name="vm-2.example.com"),
+            qemu_resource(id="qemu/102", name="vm-3.example.com"),
+        ]
+    )
+    with pytest.raises(SourceError, match="too many resources"):
+        collector(fetch).collect()
+
+
+def test_too_many_online_nodes_fails_the_source(monkeypatch):
+    monkeypatch.setattr(proxmox, "MAX_NODES", 1)
+    fetch = api(
+        resources=[
+            node_resource(id="node/pve-1.example.com", node="pve-1.example.com"),
+            node_resource(id="node/pve-2.example.com", node="pve-2.example.com"),
+        ]
+    )
+    with pytest.raises(SourceError, match="too many nodes"):
         collector(fetch).collect()
