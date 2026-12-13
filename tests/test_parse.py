@@ -30,12 +30,13 @@ def test_mac_normalizes_valid_unicast_addresses(raw, expected):
         "00005e005301",
         "00:00:00:00:00:00",
         "00-00-00-00-00-00",
-        # Explicitly synthetic broadcast and multicast negative test cases.
+        # Universal Ethernet broadcast and RFC 7042 section 2.1.2
+        # documentation multicast addresses.
         "ff:ff:ff:ff:ff:ff",
         "FF-FF-FF-FF-FF-FF",
-        "01:00:5e:00:53:01",
-        "01-00-5E-00-53-01",
-        "03:00:5e:00:53:01",
+        "01:00:5e:90:10:00",
+        "01-00-5E-90-10-01",
+        "01:00:5e:90:10:ff",
     ],
 )
 def test_mac_rejects_invalid_zero_broadcast_and_multicast_addresses(raw):
