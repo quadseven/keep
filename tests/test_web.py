@@ -1,10 +1,14 @@
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 from fixtures import TAILNET_CLIENT, TEST_TAILNET
 from keep.identity import Gate, Who
 from keep.model import Kind, Observation, SourceFailure, SourceRecord, SourceState
+from keep.page import _shell
 from keep.web import create_app
 
 TOKEN = "TEST-PROXY-TOKEN"
@@ -188,3 +192,45 @@ def test_triage_summary_strip_fails_closed_when_no_source_has_succeeded():
     assert "Attention by severity:" not in text
     assert '<a class="chip bad" href="#failures">Failures <b>1</b></a>' in text
     assert 'id="failures"' in text
+
+
+def test_pages_render_descriptive_titles(tmp_path):
+    schema = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
+    configured_db = tmp_path / "security.sqlite3"
+    with closing(sqlite3.connect(configured_db)) as db:
+        db.executescript(schema.read_text(encoding="ascii"))
+
+    inventory_response = client([ok_record(obs("TEST-HOST"))]).get("/", headers=HEADERS)
+    assert inventory_response.status_code == 200
+    assert "<title>Devices - Keep</title>" in inventory_response.text
+
+    security_configured = client([], security_db=configured_db).get("/security", headers=HEADERS)
+    assert security_configured.status_code == 200
+    assert "<title>Security - Keep</title>" in security_configured.text
+
+    security_unconfigured = client([], security_db=None).get("/security", headers=HEADERS)
+    assert security_unconfigured.status_code == 200
+    assert "<title>Security - Keep</title>" in security_unconfigured.text
+
+    security_unavailable = client([], security_db=tmp_path / "missing.sqlite3").get(
+        "/security", headers=HEADERS
+    )
+    assert security_unavailable.status_code == 503
+    assert "<title>Security unavailable - Keep</title>" in security_unavailable.text
+
+    locked_missing_config = client([], token="").get("/", headers=HEADERS)
+    assert locked_missing_config.status_code == 403
+    assert "<title>Sign-in not configured - Keep</title>" in locked_missing_config.text
+
+    locked_refused = client([]).get("/", headers={})
+    assert locked_refused.status_code == 403
+    assert "<title>Access denied - Keep</title>" in locked_refused.text
+
+
+def test_shell_escapes_title_html():
+    default_html = _shell("<p>ok</p>")
+    assert "<title>Keep</title>" in default_html
+
+    escaped_html = _shell("<p>ok</p>", title="A <script>&\"'B")
+    assert "<title>A &lt;script&gt;&amp;&quot;&#x27;B</title>" in escaped_html
+    assert "<script>" not in escaped_html
