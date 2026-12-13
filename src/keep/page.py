@@ -60,7 +60,7 @@ ul{margin:6px 0 0;padding:0;list-style:none}li{padding:1px 0}
 .critical{color:var(--crit)}.high{color:var(--high)}.medium{color:var(--med)}.low{color:var(--low)}
 details{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 12px;margin-bottom:8px}
 summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}a{color:inherit}
-p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;padding:2px 0}
+header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;padding:2px 0}
 a:focus-visible,summary:focus-visible{outline:2px solid currentColor;outline-offset:2px;border-radius:3px}
 """
 

@@ -273,4 +273,7 @@ def test_html_css_includes_focus_visible_and_minimum_target_sizes():
     assert "a:focus-visible,summary:focus-visible{" in style
     assert "outline:2px solid currentColor" in style
     assert "summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}" in style
-    assert "p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;" in style
+    assert (
+        "header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;"
+        in style
+    )
