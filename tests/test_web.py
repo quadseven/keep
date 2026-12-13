@@ -440,3 +440,15 @@ def test_duplicate_proxy_token_headers_are_refused(first, second):
     assert page_response.status_code == 403
     assert "TEST-DEVICE" not in page_response.text
     assert calls == []
+
+
+def test_html_css_includes_focus_visible_and_minimum_target_sizes():
+    html = client([ok_record(obs())]).get("/", headers=HEADERS).text
+    style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "a:focus-visible,summary:focus-visible{" in style
+    assert "outline:2px solid currentColor" in style
+    assert "summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}" in style
+    assert (
+        "header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;"
+        in style
+    )
