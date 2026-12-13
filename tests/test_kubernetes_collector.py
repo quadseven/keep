@@ -73,12 +73,24 @@ def test_missing_config_is_named():
     assert KubernetesCollector(BASE, "TEST-TOKEN").missing() == []
 
 
-def test_it_reads_ready_not_ready_and_unknown_nodes():
+def test_it_reads_a_ready_node():
+    fetch = api({"metadata": {}, "items": [node("node-1.example", uid="TEST-UID-0001")]})
+    (obs,) = collector(fetch).collect()
+
+    assert (obs.source, obs.kind) == ("Kubernetes", Kind.COMPUTER)
+    assert obs.ref == "TEST-UID-0001"
+    assert obs.name == "node-1.example"
+    assert obs.machine_id == "TEST-MACHINE-0001"
+    assert obs.detail == "Test Linux 24.04, 6.8.0-test, v1.31.0"
+    assert obs.online is True
+    assert obs.last_seen == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+
+def test_it_reads_a_not_ready_node_with_fallbacks():
     fetch = api(
         {
             "metadata": {},
             "items": [
-                node("node-1.example", uid="TEST-UID-0001", ready_status="True"),
                 node(
                     "node-2.example",
                     uid=None,
@@ -90,6 +102,23 @@ def test_it_reads_ready_not_ready_and_unknown_nodes():
                     ready_status="False",
                     heartbeat="2026-01-02T05:06:07+02:00",
                 ),
+            ],
+        }
+    )
+    (obs,) = collector(fetch).collect()
+
+    assert obs.ref == "node-2.example"
+    assert obs.machine_id == "TEST-SYSUUID-0002"
+    assert obs.detail == "Test Linux, v1.31.1"
+    assert obs.online is False
+    assert obs.last_seen == datetime(2026, 1, 2, 3, 6, 7, tzinfo=UTC)
+
+
+def test_it_leaves_unknown_and_absent_ready_conditions_unknown():
+    fetch = api(
+        {
+            "metadata": {},
+            "items": [
                 node(
                     "node-3.example",
                     uid="TEST-UID-0003",
@@ -107,36 +136,24 @@ def test_it_reads_ready_not_ready_and_unknown_nodes():
             ],
         }
     )
-    n1, n2, n3, n4 = collector(fetch).collect()
-
-    assert n1.source == "Kubernetes"
-    assert n1.kind is Kind.COMPUTER
-    assert n1.ref == "TEST-UID-0001"
-    assert n1.name == "node-1.example"
-    assert n1.machine_id == "TEST-MACHINE-0001"
-    assert n1.detail == "Test Linux 24.04, 6.8.0-test, v1.31.0"
-    assert n1.online is True
-    assert n1.last_seen == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
-
-    assert n2.ref == "node-2.example"
-    assert n2.machine_id == "TEST-SYSUUID-0002"
-    assert n2.detail == "Test Linux, v1.31.1"
-    assert n2.online is False
-    assert n2.last_seen == datetime(2026, 1, 2, 3, 6, 7, tzinfo=UTC)
+    n3, n4 = collector(fetch).collect()
 
     assert n3.online is None
     assert n3.last_seen is None
-
     assert n4.detail is None
     assert n4.online is None
     assert n4.last_seen is None
 
-    for obs in (n1, n2, n3, n4):
-        assert obs.updates_critical is None
-        assert obs.updates_other is None
-        assert obs.vulns_critical is None
-        assert obs.vulns_other is None
-        assert obs.reboot_required is None
+
+def test_it_leaves_unknown_counts_as_none():
+    fetch = api({"metadata": {}, "items": [node("node-1.example", uid="TEST-UID-0001")]})
+    (obs,) = collector(fetch).collect()
+
+    assert obs.updates_critical is None
+    assert obs.updates_other is None
+    assert obs.vulns_critical is None
+    assert obs.vulns_other is None
+    assert obs.reboot_required is None
 
 
 def test_it_sends_headers_and_forwards_trust_pem():
