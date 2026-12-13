@@ -30,12 +30,14 @@ def text(value: Any) -> str | None:
 
 
 def mac(value: Any) -> str | None:
-    """A lowercase colon-separated MAC, or None when it cannot identify a device."""
+    """A lowercase colon-separated unicast MAC, or None when it cannot identify a device."""
     raw = text(value)
     if raw is None or not _MAC.match(raw.lower()):
         return None
     normalized = raw.lower().replace("-", ":")
-    return None if normalized == ALL_ZERO_MAC else normalized
+    if normalized == ALL_ZERO_MAC or int(normalized[:2], 16) & 1:
+        return None
+    return normalized
 
 
 def serial(value: Any) -> str | None:
@@ -44,6 +46,18 @@ def serial(value: Any) -> str | None:
     if raw is None or raw.lower() in _NOT_A_SERIAL:
         return None
     return raw
+
+
+def machine_id(value: Any) -> str | None:
+    """A lowercase machine ID or SMBIOS UUID worth joining on."""
+    raw = text(value)
+    if raw is None:
+        return None
+    normalized = raw.lower()
+    compact = normalized.replace("-", "")
+    if normalized in _NOT_A_SERIAL or set(compact) <= {"0"} or set(compact) <= {"f"}:
+        return None
+    return normalized
 
 
 def count(value: Any, field: str) -> int | None:
