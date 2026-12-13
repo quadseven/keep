@@ -122,23 +122,54 @@ def test_gzip_compresses_large_responses_and_keeps_security_headers():
     assert len(web.get("/api/v1/devices", headers=headers).json()["devices"]) == 10
 
 
-def test_triage_summary_strip_shows_bucket_counts_links_and_severity_breakdown():
-    items = [
-        obs("TEST-CRIT-1", ref="1", vulns_critical=2, updates_critical=1),
-        obs("TEST-CRIT-2", ref="2", vulns_critical=1),
-        obs("TEST-HIGH-1", ref="3", vulns_critical=0, updates_critical=3),
-        obs("TEST-MED-1", ref="4", vulns_critical=0, updates_other=2),
-        obs("TEST-LOW-1", ref="5", vulns_critical=0, reboot_required=True),
-        obs("TEST-UNKNOWN-1", ref="6", vulns_critical=0, online=None),
-        obs("TEST-HEALTHY-1", ref="7", vulns_critical=0),
-        obs("TEST-HEALTHY-2", ref="8", vulns_critical=0),
-        Observation(source="UniFi", ref="9", observed_at=NOW, kind=Kind.CLIENT, name="TEST-CLIENT"),
+def _triage_sample_response():
+    primary_items = [
+        obs("TEST-CRIT-1", ref="1", source="TEST-SOURCE-A", vulns_critical=2, updates_critical=1),
+        obs("TEST-CRIT-2", ref="2", source="TEST-SOURCE-A", vulns_critical=1),
+        obs("TEST-HIGH-1", ref="3", source="TEST-SOURCE-A", vulns_critical=0, updates_critical=3),
+        obs("TEST-MED-1", ref="4", source="TEST-SOURCE-A", vulns_critical=0, updates_other=2),
+        obs("TEST-LOW-1", ref="5", source="TEST-SOURCE-A", vulns_critical=0, reboot_required=True),
+        obs("TEST-UNKNOWN-1", ref="6", source="TEST-SOURCE-A", vulns_critical=0, online=None),
+        obs("TEST-HEALTHY-1", ref="7", source="TEST-SOURCE-A", vulns_critical=0),
+        obs("TEST-HEALTHY-2", ref="8", source="TEST-SOURCE-A", vulns_critical=0),
     ]
-    unifi = SourceRecord("UniFi", SourceState.OK, last_success=NOW, observations=[items[-1]])
-    action1 = ok_record(*items[:-1])
-    failures = [SourceFailure("UniFi", NOW, "timed out")]
+    client_item = Observation(
+        source="TEST-SOURCE-B", ref="9", observed_at=NOW, kind=Kind.CLIENT, name="TEST-CLIENT"
+    )
+    source_a = SourceRecord(
+        "TEST-SOURCE-A", SourceState.OK, last_success=NOW, observations=primary_items
+    )
+    source_b = SourceRecord(
+        "TEST-SOURCE-B", SourceState.OK, last_success=NOW, observations=[client_item]
+    )
+    failures = [SourceFailure("TEST-SOURCE-B", NOW, "timed out")]
+    return client([source_a, source_b], failures=failures).get("/", headers=HEADERS)
 
-    response = client([action1, unifi], failures=failures).get("/", headers=HEADERS)
+
+def test_triage_summary_strip_shows_bucket_counts_and_links():
+    response = _triage_sample_response()
+    assert response.status_code == 200
+    text = response.text
+
+    # Summary strip sits between sources and the attention section.
+    assert text.index('class="src"') < text.index('class="triage"') < text.index('id="attention"')
+
+    expected_chips = (
+        '<a class="chip" href="#attention">Needs attention <b>5</b></a>',
+        '<a class="chip" href="#unknown">Unknown <b>1</b></a>',
+        '<a class="chip" href="#healthy">Healthy <b>2</b></a>',
+        '<a class="chip" href="#clients">Clients <b>1</b></a>',
+        '<a class="chip bad" href="#failures">Failures <b>1</b></a>',
+    )
+    for chip in expected_chips:
+        assert chip in text
+
+    for anchor_id in ("attention", "unknown", "healthy", "clients", "failures"):
+        assert f'id="{anchor_id}"' in text
+
+
+def test_triage_summary_strip_shows_severity_breakdown_and_keeps_csp():
+    response = _triage_sample_response()
     assert response.status_code == 200
     text = response.text
 
@@ -147,30 +178,22 @@ def test_triage_summary_strip_shows_bucket_counts_links_and_severity_breakdown()
     )
     assert "<script" not in text.lower()
 
-    # Summary strip sits between sources and the attention section.
-    assert text.index('class="src"') < text.index('class="triage"') < text.index('id="attention"')
-
-    # Bucket counts and jump links.
-    assert '<a class="chip" href="#attention">Needs attention <b>5</b></a>' in text
-    assert '<a class="chip" href="#unknown">Unknown <b>1</b></a>' in text
-    assert '<a class="chip" href="#healthy">Healthy <b>2</b></a>' in text
-    assert '<a class="chip" href="#clients">Clients <b>1</b></a>' in text
-    assert '<a class="chip bad" href="#failures">Failures <b>1</b></a>' in text
-
-    # Matching section and details anchor IDs.
-    for anchor_id in ("attention", "unknown", "healthy", "clients", "failures"):
-        assert f'id="{anchor_id}"' in text
-
-    # Severity breakdown counts devices by worst severity.
-    assert '<span class="sev critical">critical: <b>2</b></span>' in text
-    assert '<span class="sev high">high: <b>1</b></span>' in text
-    assert '<span class="sev medium">medium: <b>1</b></span>' in text
-    assert '<span class="sev low">low: <b>1</b></span>' in text
+    expected_severities = (
+        '<span class="sev critical">critical: <b>2</b></span>',
+        '<span class="sev high">high: <b>1</b></span>',
+        '<span class="sev medium">medium: <b>1</b></span>',
+        '<span class="sev low">low: <b>1</b></span>',
+    )
+    for badge in expected_severities:
+        assert badge in text
 
 
 def test_triage_summary_strip_omits_failures_and_severity_row_when_clear():
-    healthy = obs("TEST-HEALTHY-1", ref="1", vulns_critical=0)
-    text = client([ok_record(healthy)]).get("/", headers=HEADERS).text
+    healthy = obs("TEST-HEALTHY-1", ref="1", source="TEST-SOURCE-A", vulns_critical=0)
+    source_a = SourceRecord(
+        "TEST-SOURCE-A", SourceState.OK, last_success=NOW, observations=[healthy]
+    )
+    text = client([source_a]).get("/", headers=HEADERS).text
 
     assert '<a class="chip" href="#attention">Needs attention <b>0</b></a>' in text
     assert '<span class="chip mute">Unknown <b>0</b></span>' in text
@@ -182,8 +205,8 @@ def test_triage_summary_strip_omits_failures_and_severity_row_when_clear():
 
 
 def test_triage_summary_strip_fails_closed_when_no_source_has_succeeded():
-    record = SourceRecord("Action1", SourceState.FAILED, reason="timed out")
-    failures = [SourceFailure("Action1", NOW, "timed out")]
+    record = SourceRecord("TEST-SOURCE-A", SourceState.FAILED, reason="timed out")
+    failures = [SourceFailure("TEST-SOURCE-A", NOW, "timed out")]
     text = client([record], failures=failures).get("/", headers=HEADERS).text
 
     assert "No source has been read yet. Triage counts are unavailable" in text
