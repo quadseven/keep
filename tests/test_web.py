@@ -127,6 +127,42 @@ def test_gzip_compresses_large_responses_and_keeps_security_headers():
     assert len(web.get("/api/v1/devices", headers=headers).json()["devices"]) == 10
 
 
+def test_inventory_page_exposes_landmarks_skip_link_and_primary_nav():
+    html = client([ok_record(obs("TEST-DEVICE"))]).get("/", headers=HEADERS).text
+    assert '<body><a class="skip-link" href="#main-content">Skip to main content</a>' in html
+    assert '<main id="main-content">' in html
+    assert (
+        '<header><nav aria-label="Primary">'
+        '<a href="/" aria-current="page">Devices</a>'
+        '<a href="/security">Security</a>'
+        "</nav></header>"
+    ) in html
+    assert '<section class="src" aria-label="Sources">' in html
+
+
+def test_security_page_exposes_landmarks_skip_link_and_active_nav():
+    html = client([]).get("/security", headers=HEADERS).text
+    assert '<body><a class="skip-link" href="#main-content">Skip to main content</a>' in html
+    assert '<main id="main-content">' in html
+    assert (
+        '<header><nav aria-label="Primary">'
+        '<a href="/">Devices</a>'
+        '<a href="/security" aria-current="page">Security</a>'
+        "</nav></header>"
+    ) in html
+
+
+def test_locked_page_keeps_skip_link_and_sources_label_without_primary_nav():
+    response = client([ok_record(obs("TEST-DEVICE"))]).get("/", headers={})
+    assert response.status_code == 403
+    html = response.text
+    assert '<body><a class="skip-link" href="#main-content">Skip to main content</a>' in html
+    assert '<main id="main-content">' in html
+    assert '<section class="src" aria-label="Sources">' in html
+    assert '<nav aria-label="Primary">' not in html
+    assert "<header>" not in html
+
+
 def test_pages_render_descriptive_titles(tmp_path):
     schema = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
     configured_db = tmp_path / "security.sqlite3"
