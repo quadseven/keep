@@ -69,6 +69,48 @@ def test_it_reads_an_endpoint():
     assert o.last_seen.year == 2026
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        f"{mac(1).upper()}, {mac(2).upper()}",
+        f"{mac(1).upper()};{mac(2).replace(':', '-')}",
+        f"{mac(1).upper()} {mac(2).upper()} {mac(1)}",
+    ],
+)
+def test_it_reads_delimited_multiple_macs(raw):
+    [o] = collector(FakeApi(pages=[([endpoint(MAC=raw)], None)])).collect()
+    assert o.macs == (mac(1), mac(2))
+
+
+@pytest.mark.parametrize("seq", [list, tuple])
+def test_it_reads_a_sequence_of_macs_deduplicated_and_filtered(seq):
+    raw = seq(
+        [
+            mac(1).upper(),
+            "00:00:00:00:00:00",
+            "not-a-mac",
+            None,
+            mac(1).replace(":", "-"),
+            mac(2).upper(),
+        ]
+    )
+    [o] = collector(FakeApi(pages=[([endpoint(MAC=raw)], None)])).collect()
+    assert o.macs == (mac(1), mac(2))
+
+
+@pytest.mark.parametrize("raw", [None, "", "not-a-mac", "00:00:00:00:00:00", 123])
+def test_missing_or_invalid_mac_produces_empty_tuple(raw):
+    [o] = collector(FakeApi(pages=[([endpoint(MAC=raw)], None)])).collect()
+    assert o.macs == ()
+
+
+def test_absent_mac_key_produces_empty_tuple():
+    item = endpoint()
+    del item["MAC"]
+    [o] = collector(FakeApi(pages=[([item], None)])).collect()
+    assert o.macs == ()
+
+
 def test_it_keeps_only_the_fields_it_uses():
     [o] = collector(FakeApi(pages=[([endpoint(user="TEST-USER")], None)])).collect()
     assert "TEST-USER" not in repr(o)

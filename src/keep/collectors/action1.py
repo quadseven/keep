@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
@@ -16,6 +17,17 @@ PAGE_SIZE = 100
 MAX_PAGES = 100
 MAX_ORG_WORKERS = 4
 LAST_SEEN_FORMAT = "%Y-%m-%d_%H-%M-%S"
+_MAC_SPLIT = re.compile(r"[,;\s]+")
+
+
+def _macs(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        candidates: Any = _MAC_SPLIT.split(value)
+    elif isinstance(value, list | tuple):
+        candidates = value
+    else:
+        return ()
+    return tuple(dict.fromkeys(addr for part in candidates if (addr := mac(part)) is not None))
 
 
 def _items(document: Any, what: str) -> list[dict[str, Any]]:
@@ -130,7 +142,6 @@ class Action1Collector:
     def _observation(self, item: dict[str, Any], now: datetime) -> Observation:
         updates = _pair(item.get("missing_updates"), "missing_updates")
         vulns = _pair(item.get("vulnerabilities"), "vulnerabilities")
-        address = mac(item.get("MAC"))
         return Observation(
             source=self.name,
             ref=required(item, "id"),
@@ -139,7 +150,7 @@ class Action1Collector:
             name=text(item.get("name")) or text(item.get("device_name")) or required(item, "id"),
             detail=text(item.get("OS")) or text(item.get("platform")),
             serial=serial(item.get("serial")),
-            macs=(address,) if address else (),
+            macs=_macs(item.get("MAC")),
             online=_online(item.get("status")),
             last_seen=_last_seen(item.get("last_seen")),
             updates_critical=updates[0],
