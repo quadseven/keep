@@ -11,6 +11,16 @@ from typing import Any
 
 from keep.inventory import Device, View
 from keep.model import Observation, SourceRecord
+from keep.security import (
+    Breach,
+    Control,
+    CryptoAccount,
+    DeviceReading,
+    DeviceSecurity,
+    Incident,
+    Person,
+    Security,
+)
 
 SEVERITY_NAMES = {1: "low", 2: "medium", 3: "high", 4: "critical"}
 # Page order: what needs attention first, then what cannot be called, then
@@ -91,4 +101,84 @@ def sources(records: list[SourceRecord]) -> dict[str, Any]:
             }
             for r in records
         ]
+    }
+
+
+def _breach(b: Breach) -> dict[str, Any]:
+    return {
+        "count": b.count,
+        "latest_breach_name": b.latest_breach_name,
+        "latest_breach_on": b.latest_breach_on,
+        "passwords_involved": b.passwords_involved,
+        "checked_on": b.checked_on,
+    }
+
+
+def _control(c: Control) -> dict[str, Any]:
+    return {
+        "key": c.key,
+        "label": c.label,
+        "status": c.status,
+        "checked_on": c.checked_on,
+    }
+
+
+def _security_reading(r: DeviceReading) -> dict[str, Any]:
+    return {
+        "source": r.source,
+        "source_state": r.source_state.value,
+        "kind": r.kind.value,
+        "observed_at": _when(r.observed_at),
+        "updates_critical": r.updates_critical,
+        "updates_other": r.updates_other,
+        "firmware_pending": r.firmware_pending,
+    }
+
+
+def _security_device(d: DeviceSecurity) -> dict[str, Any]:
+    return {
+        "name": d.name,
+        "readings": [_security_reading(r) for r in d.readings],
+        "av_status": d.av_status,
+        "os_support": d.os_support,
+    }
+
+
+def _crypto_account(a: CryptoAccount) -> dict[str, Any]:
+    return {
+        "service": a.service,
+        "controls": [_control(c) for c in a.controls],
+    }
+
+
+def _person(p: Person) -> dict[str, Any]:
+    return {
+        "name": p.name,
+        "breach": _breach(p.breach),
+        "controls": [_control(c) for c in p.controls],
+        "devices": [_security_device(d) for d in p.devices],
+        "crypto_accounts": [_crypto_account(a) for a in p.crypto_accounts],
+    }
+
+
+def _incident(i: Incident) -> dict[str, Any]:
+    return {
+        "id": i.id,
+        "kind": i.kind,
+        "service": i.service,
+        "title": i.title,
+        "severity": i.severity,
+        "action": i.action,
+        "reported_on": i.reported_on,
+        "state": i.state,
+        "state_checked_on": i.state_checked_on,
+        "affected_people": list(i.affected_people),
+    }
+
+
+def security(data: Security) -> dict[str, Any]:
+    return {
+        "configured": data.configured,
+        "people": [_person(p) for p in data.people],
+        "incidents": [_incident(i) for i in data.incidents],
     }

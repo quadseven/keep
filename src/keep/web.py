@@ -9,13 +9,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from keep import api, security
 from keep.collectors.action1 import Action1Collector
+from keep.collectors.proxmox import ProxmoxCollector
 from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, localapi_whois
 from keep.inventory import build
@@ -126,7 +126,7 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
         data = security_data()
         if data is None:
             return JSONResponse({"error": "Security database unavailable"}, 503)
-        return JSONResponse(jsonable_encoder(data))
+        return JSONResponse(api.security(data))
 
     @app.get("/security", response_class=HTMLResponse)
     def security_index(request: Request) -> HTMLResponse:
@@ -140,7 +140,12 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
         return HTMLResponse(security_page(data), 503 if data is None else 200)
 
     @app.get("/", response_class=HTMLResponse)
-    def index(request: Request) -> HTMLResponse:
+    def index(
+        request: Request,
+        q: str = "",
+        severity: str = "",
+        source: str = "",
+    ) -> HTMLResponse:
         now = datetime.now(UTC)
         records, failures = runner.snapshot()
         verdict = who(request)
@@ -148,7 +153,16 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
             log.info("refused reason=%s", verdict.reason)
             return HTMLResponse(locked_page(verdict.reason, gate.missing, records, now), 403)
         return HTMLResponse(
-            inventory_page(build(records, now), records, failures, verdict.identity, now)
+            inventory_page(
+                build(records, now),
+                records,
+                failures,
+                verdict.identity,
+                now,
+                query=q,
+                severity=severity,
+                source=source,
+            )
         )
 
     return app
@@ -179,6 +193,11 @@ def from_env() -> FastAPI:
             env("KEEP_UNIFI_API_KEY"),
             env("KEEP_UNIFI_CERT_PEM"),
             env("KEEP_UNIFI_SITE") or "default",
+        ),
+        ProxmoxCollector(
+            env("KEEP_PROXMOX_BASE_URL"),
+            env("KEEP_PROXMOX_API_TOKEN"),
+            env("KEEP_PROXMOX_CERT_PEM"),
         ),
     ]
     interval = float(env("KEEP_COLLECT_INTERVAL_SECONDS") or DEFAULT_INTERVAL_SECONDS)
