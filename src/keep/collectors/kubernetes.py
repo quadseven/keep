@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlencode
@@ -28,9 +29,14 @@ def _continue_token(document: dict[str, Any]) -> str | None:
     if not isinstance(meta, dict):
         raise SourceError("malformed payload: metadata")
     token = meta.get("continue")
-    if token is not None and not isinstance(token, str):
+    if token is None or token == "":
+        return None
+    if not isinstance(token, str):
         raise SourceError("malformed payload: continue")
-    return text(token)
+    cleaned = token.strip()
+    if not cleaned:
+        raise SourceError("malformed payload: continue")
+    return cleaned
 
 
 def _iso_datetime(value: Any) -> datetime | None:
@@ -117,7 +123,14 @@ class KubernetesCollector:
         for _ in range(MAX_PAGES):
             url = f"{self.base_url}/api/v1/nodes"
             if token is not None:
-                url = f"{url}?{urlencode({'continue': token})}"
+                try:
+                    query = urlencode({"continue": token})
+                except (TypeError, ValueError) as exc:
+                    logging.getLogger(__name__).exception(
+                        "Failed to encode Kubernetes continue token"
+                    )
+                    raise SourceError("malformed payload: continue") from exc
+                url = f"{url}?{query}"
             document = self.fetch(url, headers=headers, trust_pem=self.cert_pem)
             collected.extend(_items(document))
             token = _continue_token(document)

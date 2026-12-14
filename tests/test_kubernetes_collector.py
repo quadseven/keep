@@ -191,6 +191,28 @@ def test_it_follows_continue_pagination():
     assert fetch.calls[1][0] == f"{BASE}/api/v1/nodes?continue=page%2B2%2Ftoken%3D"
 
 
+@pytest.mark.parametrize("bad_token", ["   ", 123])
+def test_invalid_continue_token_fails_closed(bad_token):
+    fetch = api(
+        {"metadata": {"continue": bad_token}, "items": [node("node-1.example")]},
+        {"metadata": {}, "items": [node("node-2.example", uid="TEST-UID-0002")]},
+    )
+    with pytest.raises(SourceError, match="^malformed payload: continue$"):
+        collector(fetch).collect()
+    assert len(fetch.calls) == 1
+
+
+@pytest.mark.parametrize("metadata", [{}, {"continue": ""}, {"continue": None}])
+def test_empty_or_omitted_continue_terminates_pagination(metadata):
+    fetch = api(
+        {"metadata": metadata, "items": [node("node-1.example")]},
+        {"metadata": {}, "items": [node("node-2.example", uid="TEST-UID-0002")]},
+    )
+    observations = collector(fetch).collect()
+    assert [o.name for o in observations] == ["node-1.example"]
+    assert len(fetch.calls) == 1
+
+
 def test_duplicate_node_names_fail_the_source():
     fetch = api(
         {"metadata": {"continue": "next"}, "items": [node("node-1.example")]},
