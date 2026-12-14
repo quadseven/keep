@@ -106,6 +106,18 @@ def test_missing_or_invalid_mac_produces_empty_tuple(raw):
     assert o.macs == ()
 
 
+def test_locally_administered_macs_are_dropped_while_global_macs_are_preserved():
+    # Sets the IEEE 802 locally administered bit (0x02) on the RFC 7042
+    # documentation prefix (00:00:5E:00:53:xx) for testing.
+    local_mac = "02:00:5e:00:53:01"
+    raw = [local_mac, mac(1).upper(), "06-00-5E-00-53-02", mac(2).upper()]
+    [o] = collector(FakeApi(pages=[([endpoint(MAC=raw)], None)])).collect()
+    assert o.macs == (mac(1), mac(2))
+
+    [local_only] = collector(FakeApi(pages=[([endpoint(MAC=local_mac)], None)])).collect()
+    assert local_only.macs == ()
+
+
 def test_absent_mac_key_produces_empty_tuple():
     item = endpoint()
     del item["MAC"]

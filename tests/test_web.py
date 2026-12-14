@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import shutil
 import sqlite3
@@ -18,8 +19,9 @@ from keep import security as security_module
 from keep import web as web_module
 from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, Who
+from keep.inventory import build
 from keep.model import Kind, Observation, SourceFailure, SourceRecord, SourceState
-from keep.page import _shell
+from keep.page import _shell, _time_age, _time_date, _time_moment, inventory_page
 from keep.runner import Runner
 from keep.web import (
     DEFAULT_INTERVAL_SECONDS,
@@ -873,11 +875,34 @@ def test_duplicate_proxy_token_headers_are_refused(first, second):
 def test_html_css_includes_focus_visible_and_minimum_target_sizes():
     html = client([ok_record(obs())]).get("/", headers=HEADERS).text
     style = html.split("<style>", 1)[1].split("</style>", 1)[0]
-    assert "a:focus-visible,summary:focus-visible{" in style
+    assert "a:focus-visible,summary:focus-visible,.filter button:focus-visible{" in style
     assert "outline:2px solid currentColor" in style
     assert "summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}" in style
     assert (
         "header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;"
+        in style
+    )
+
+
+def test_finding_and_filter_summary_links_enforce_minimum_target_size():
+    web = client([ok_record(obs())])
+    for path in ("/", "/security"):
+        html = web.get(path, headers=HEADERS).text
+        style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+        assert (
+            ".dev li a,.filter-summary a{display:inline-block;"
+            "min-height:24px;min-width:24px;padding:2px 0;overflow-wrap:anywhere}"
+        ) in style
+        assert ".filter button{cursor:pointer;font-weight:600;min-height:24px}" in style
+
+
+def test_finding_rows_preserve_list_spacing_and_pill_flex_alignment():
+    html = client([ok_record(obs())]).get("/", headers=HEADERS).text
+    style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "li{padding:2px 0}" in style
+    assert "li:has(> .pill){display:flex;align-items:baseline;gap:4px}" in style
+    assert (
+        ".pill{font-size:12px;font-weight:600;min-width:58px;display:inline-block;flex-shrink:0}"
         in style
     )
 
@@ -1006,16 +1031,25 @@ def test_offline_last_seen_rollover_rebuilds_view_but_keeps_security_device_inde
     counts = _install_build_spies(monkeypatch)
     web = _client_with_runner(runner, security_db=db_path)
 
-    assert "Offline, last seen 12 hours ago" in web.get("/", headers=HEADERS).text
+    assert (
+        'Offline, last seen <time datetime="2026-01-02T12:00:00Z">12 hours ago</time>'
+        in web.get("/", headers=HEADERS).text
+    )
     assert web.get("/api/v1/security", headers=HEADERS).status_code == 200
     assert counts == {"web_builds": 1, "security_builds": 0, "index_calls": 1}
 
     FakeDatetime.current = last_seen + timedelta(hours=13) - timedelta(seconds=1)
-    assert "Offline, last seen 12 hours ago" in web.get("/", headers=HEADERS).text
+    assert (
+        'Offline, last seen <time datetime="2026-01-02T12:00:00Z">12 hours ago</time>'
+        in web.get("/", headers=HEADERS).text
+    )
     assert counts["web_builds"] == 1
 
     FakeDatetime.current = last_seen + timedelta(hours=13)
-    assert "Offline, last seen 13 hours ago" in web.get("/", headers=HEADERS).text
+    assert (
+        'Offline, last seen <time datetime="2026-01-02T12:00:00Z">13 hours ago</time>'
+        in web.get("/", headers=HEADERS).text
+    )
     api_devices_hour13 = web.get("/api/v1/devices", headers=HEADERS).json()
     sec_payload = web.get("/api/v1/security", headers=HEADERS).json()
     assert (
@@ -1145,6 +1179,26 @@ def test_inventory_cache_ignores_stale_generation_writes():
     assert cache.get_device_index(records_gen2, 2, NOW) is index2
 
 
+def test_inventory_cache_get_device_index_builds_when_same_generation_lacks_view_and_index(
+    monkeypatch,
+):
+    cache = web_module._InventoryCache()
+    cache._generation = 1
+    assert cache._view is None
+    assert cache._device_index is None
+
+    counts = _install_build_spies(monkeypatch)
+    records = [ok_record(obs("TEST-FALLTHROUGH", ref="TEST-REF-1"))]
+
+    index = cache.get_device_index(records, 1, NOW)
+
+    assert counts == {"web_builds": 1, "security_builds": 0, "index_calls": 1}
+    assert ("action1", "test-ref-1") in index
+    rank, device = index[("action1", "test-ref-1")]
+    assert rank == 0
+    assert device.name == "TEST-FALLTHROUGH"
+
+
 class _HeadingParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
@@ -1238,7 +1292,12 @@ def test_fallback_pages_use_semantic_heading_hierarchy(tmp_path):
     assert _assert_no_skipped_heading_levels(unavailable_html) == [(1, "Security")]
 
     locked_html = client(records).get("/", headers={}).text
-    assert _assert_no_skipped_heading_levels(locked_html) == [(1, "Keep"), (2, "Sources")]
+    assert _assert_no_skipped_heading_levels(locked_html) == [
+        (1, "Keep"),
+        (2, "Sources"),
+        (3, "Action1"),
+        (3, "UniFi"),
+    ]
 
 
 def test_refusal_and_unavailable_pages_use_alert_role_exclusively(tmp_path, populated_security_db):
@@ -1324,8 +1383,9 @@ def test_source_card_css_uses_direct_child_selector_on_inventory_and_locked_page
     ]
     for response in responses:
         style = response.text.split("<style>", 1)[1].split("</style>", 1)[0]
-        assert ".src > div,.dev{" in style
+        assert ".src > div,.src > article,.dev{" in style
         assert ".src div,.dev{" not in style
+        assert ".src article,.dev{" not in style
 
 
 def test_inventory_page_renders_sub_day_offline_age_and_joined_details():
@@ -1358,6 +1418,249 @@ def test_inventory_page_renders_sub_day_offline_age_and_joined_details():
     )
     response = client([rec_a, rec_b]).get("/", headers=HEADERS)
     assert response.status_code == 200
-    assert "Offline, last seen 3 hours ago" in response.text
+    expected_dt = (
+        recent_offline.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    )
+    assert f'Offline, last seen <time datetime="{expected_dt}">3 hours ago</time>' in response.text
     assert "Workstation OS 14, wired &lt;b&gt;192.0.2.10&lt;/b&gt;" in response.text
     assert "wired <b>192.0.2.10</b>" not in response.text
+
+
+def test_inventory_page_wraps_source_failure_and_offline_ages_in_time_elements():
+    now = datetime(2026, 1, 2, 2, 0, tzinfo=UTC)
+    offline_at = datetime(2026, 1, 2, 0, 0, tzinfo=UTC)
+    record = SourceRecord(
+        "Action1",
+        SourceState.OK,
+        last_success=datetime(2026, 1, 2, 1, 55, tzinfo=UTC),
+        observations=[
+            obs("TEST-OFFLINE", ref="off-1", online=False, last_seen=offline_at, vulns_critical=0)
+        ],
+    )
+    failures = [SourceFailure("Action1", datetime(2026, 1, 2, 1, 30, tzinfo=UTC), "timed out")]
+
+    html = inventory_page(build([record], now), [record], failures, "operator@example.com", now)
+
+    assert 'read <time datetime="2026-01-02T01:55:00Z">5 minutes ago</time>' in html
+    assert (
+        '<li><time datetime="2026-01-02T01:30:00Z">30 minutes ago</time>: Action1, timed out</li>'
+        in html
+    )
+    assert 'Offline, last seen <time datetime="2026-01-02T00:00:00Z">2 hours ago</time>' in html
+
+
+def test_security_page_wraps_dates_and_timestamps_in_semantic_time_elements(tmp_path):
+    db_path = _populated_security_db(tmp_path)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript("""
+            UPDATE people SET breach_count = 1, latest_breach_name = 'TEST-BREACH',
+                latest_breach_on = '2026-01-15', passwords_involved = 1,
+                breach_checked_on = '2026-01-20' WHERE id = 1;
+            INSERT INTO controls (person_id, control, status, checked_on)
+                VALUES (1, 'equifax_freeze', 'in place', '2026-01-21');
+        """)
+
+    html = client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
+
+    assert '<time datetime="2026-01-02T00:00:00Z">2026-01-02T00:00:00+00:00</time>' in html
+    assert '<time datetime="2026-01-15">2026-01-15</time>' in html
+    assert '<time datetime="2026-01-20">2026-01-20</time>' in html
+    assert '<time datetime="2026-01-21">2026-01-21</time>' in html
+    assert '<time datetime="2026-02-01">2026-02-01</time>' in html
+    assert '<time datetime="2026-02-02">2026-02-02</time>' in html
+    assert '<time datetime="2026-02-03">2026-02-03</time>' in html
+
+
+def test_time_helpers_fall_back_safely_for_missing_or_non_iso_values(caplog):
+    assert _time_age(None, NOW) == "never"
+    assert _time_moment(None, "unknown") == "unknown"
+    assert _time_date(None) == "Unknown"
+
+    with caplog.at_level(logging.WARNING, logger="keep.page"):
+        invalid_calendar = _time_date("2026-02-30")
+    assert invalid_calendar == "2026-02-30"
+    assert "<time datetime=" not in invalid_calendar
+    assert any("2026-02-30" in record.getMessage() for record in caplog.records)
+
+    assert _time_date("not-a-date") == "not-a-date"
+    assert "<time" not in _time_date("not-a-date")
+    assert _time_date("<b>2026-01-02</b>") == "&lt;b&gt;2026-01-02&lt;/b&gt;"
+    assert _time_date("2026-01-02") == '<time datetime="2026-01-02">2026-01-02</time>'
+
+
+def test_decorative_metadata_separators_are_aria_hidden_on_inventory_and_security(tmp_path):
+    db_path = _populated_security_db(tmp_path)
+    inventory_html = client(_sample_records()).get("/", headers=HEADERS).text
+    security_html = (
+        client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
+    )
+
+    assert (
+        'computer <span aria-hidden="true">|</span> Workstation OS 14 '
+        '<span aria-hidden="true">|</span> Action1' in inventory_html
+    )
+    assert (
+        'Vendor incident <span aria-hidden="true">|</span> TEST-SERVICE '
+        '<span aria-hidden="true">|</span> Reported '
+        '<time datetime="2026-02-01">2026-02-01</time>' in security_html
+    )
+    assert " | " not in inventory_html
+    assert " | " not in security_html
+
+
+def test_finding_links_include_device_context_in_aria_label():
+    host_a = obs(
+        "TEST-HOST-A",
+        ref="a",
+        vulns_critical=0,
+        reboot_required=True,
+        link="https://console.example.com/devices/a",
+    )
+    host_b = obs(
+        "TEST-HOST-B",
+        ref="b",
+        vulns_critical=0,
+        reboot_required=True,
+        link="https://console.example.com/devices/b",
+    )
+    html = client([ok_record(host_a, host_b)]).get("/", headers=HEADERS).text
+
+    assert (
+        '<a href="https://console.example.com/devices/a" rel="noreferrer" '
+        'aria-label="Reboot required for TEST-HOST-A">Reboot required</a>'
+    ) in html
+    assert (
+        '<a href="https://console.example.com/devices/b" rel="noreferrer" '
+        'aria-label="Reboot required for TEST-HOST-B">Reboot required</a>'
+    ) in html
+
+
+def test_finding_link_aria_label_escapes_html_special_characters():
+    device = Observation(
+        source="UniFi",
+        ref="fw-1",
+        observed_at=NOW,
+        kind=Kind.NETWORK_DEVICE,
+        name="TEST \"A\" & <B> 'C'",
+        online=True,
+        firmware_pending=True,
+        firmware_target="1.2 \"beta\" & <v2> 'rc'",
+        link="https://console.example.com/devices/fw-1",
+    )
+    html = client([ok_record(device, name="UniFi")]).get("/", headers=HEADERS).text
+
+    assert (
+        '<a href="https://console.example.com/devices/fw-1" rel="noreferrer" '
+        'aria-label="Firmware update available: '
+        "1.2 &quot;beta&quot; &amp; &lt;v2&gt; &#x27;rc&#x27; "
+        'for TEST &quot;A&quot; &amp; &lt;B&gt; &#x27;C&#x27;">'
+        "Firmware update available: 1.2 &quot;beta&quot; &amp; &lt;v2&gt; &#x27;rc&#x27;</a>"
+    ) in html
+    assert "<v2>" not in html
+    assert "<B>" not in html
+
+
+def test_finding_link_omits_aria_label_for_blank_name_and_skips_non_https():
+    blank_name = obs(
+        "",
+        ref="blank",
+        vulns_critical=0,
+        reboot_required=True,
+        link="https://console.example.com/devices/blank",
+    )
+    whitespace_name = obs(
+        "   ",
+        ref="spaces",
+        vulns_critical=0,
+        reboot_required=True,
+        link="https://console.example.com/devices/spaces",
+    )
+    http_link = obs(
+        "TEST-HTTP-HOST",
+        ref="http",
+        vulns_critical=0,
+        reboot_required=True,
+        link="http://console.example.com/devices/http",
+    )
+    js_link = obs(
+        "TEST-JS-HOST",
+        ref="js",
+        vulns_critical=0,
+        reboot_required=True,
+        link="javascript:alert(1)",
+    )
+    html = (
+        client([ok_record(blank_name, whitespace_name, http_link, js_link)])
+        .get("/", headers=HEADERS)
+        .text
+    )
+
+    assert (
+        '<a href="https://console.example.com/devices/blank" rel="noreferrer">Reboot required</a>'
+    ) in html
+    assert (
+        '<a href="https://console.example.com/devices/spaces" rel="noreferrer">Reboot required</a>'
+    ) in html
+    assert 'aria-label="Reboot required for "' not in html
+    assert "http://console.example.com/devices/http" not in html
+    assert "javascript:alert(1)" not in html
+
+
+def test_offline_finding_link_keeps_time_markup_and_uses_plain_text_aria_label():
+    now = datetime(2026, 1, 2, 2, 0, tzinfo=UTC)
+    offline_at = datetime(2026, 1, 2, 0, 0, tzinfo=UTC)
+    record = SourceRecord(
+        "Action1",
+        SourceState.OK,
+        last_success=now,
+        observations=[
+            obs(
+                "TEST-OFFLINE",
+                ref="off-1",
+                online=False,
+                last_seen=offline_at,
+                vulns_critical=0,
+                link="https://console.example.com/devices/off-1",
+            )
+        ],
+    )
+    html = inventory_page(build([record], now), [record], [], "operator@example.com", now)
+
+    assert (
+        '<a href="https://console.example.com/devices/off-1" rel="noreferrer" '
+        'aria-label="Offline, last seen 2 hours ago for TEST-OFFLINE">'
+        'Offline, last seen <time datetime="2026-01-02T00:00:00Z">2 hours ago</time></a>'
+    ) in html
+
+
+def test_inventory_and_locked_routes_add_list_role_and_sources_heading():
+    failures = [SourceFailure("TEST-SOURCE-A", NOW, "timed out")]
+    web = client(_sample_records(), failures=failures)
+
+    inventory_html = web.get("/", headers=HEADERS).text
+    assert "<ul>" not in inventory_html
+    assert '<ul role="list">' in inventory_html
+    assert inventory_html.count("<h2>Sources</h2>") == 1
+    assert '<span class="pill critical">critical</span> <a href=' in inventory_html
+
+    locked_html = web.get("/", headers={}).text
+    assert "<ul>" not in locked_html
+    assert locked_html.count("<h2>Sources</h2>") == 1
+
+
+def test_security_route_adds_list_role_and_incident_pill_spacing(tmp_path):
+    db_path = _populated_security_db(tmp_path)
+    security_html = (
+        client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
+    )
+
+    assert "<ul>" not in security_html
+    assert '<ul role="list">' in security_html
+    assert (
+        '<span class="pill high">high</span> <h3 class="name">TEST-OPEN-INCIDENT</h3>'
+        in security_html
+    )
+    assert (
+        '<span class="pill low">low</span> <h3 class="name">TEST-CLOSED-INCIDENT</h3>'
+        in security_html
+    )

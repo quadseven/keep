@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import logging
+import re
+from collections.abc import Iterable
+from datetime import UTC, date, datetime
 from html import escape
 
-from keep.inventory import Device, Severity, View, relative_age
+from keep.inventory import Device, Finding, Severity, View, relative_age
 from keep.model import Kind, SourceFailure, SourceRecord, SourceState
 from keep.security import (
+    Breach,
     Control,
     CryptoAccount,
     DeviceReading,
@@ -58,18 +62,20 @@ main{max-width:880px;margin:0 auto;padding:20px 16px 48px}
 h1{font-size:22px;margin:0}h2{font-size:15px;margin:28px 0 8px}
 .sub,.note{color:var(--mute);font-size:13px}.note{margin:8px 0 0}
 .src{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin:14px 0}
-.src > div,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.src > div,.src > article,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .state{font-weight:600}.ok{color:var(--ok)}.bad{color:var(--crit)}.wait{color:var(--med)}
 .locked{border:1px solid var(--crit);border-radius:8px;padding:12px;margin-top:14px;background:var(--panel)}
 .dev{margin-bottom:8px}.top{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
 .name{margin:0;font-size:inherit;font-weight:600;overflow-wrap:anywhere}.meta{color:var(--mute);font-size:13px}
-ul{margin:6px 0 0;padding:0;list-style:none}li{padding:1px 0}
-.pill{font-size:12px;font-weight:600;min-width:58px;display:inline-block}
+ul{margin:6px 0 0;padding:0;list-style:none}li{padding:2px 0}
+li:has(> .pill){display:flex;align-items:baseline;gap:4px}
+.pill{font-size:12px;font-weight:600;min-width:58px;display:inline-block;flex-shrink:0}
 .critical{color:var(--crit)}.high{color:var(--high)}.medium{color:var(--med)}.low{color:var(--low)}
 details{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 12px;margin-bottom:8px}
 summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}a{color:inherit}
 header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;padding:2px 0}
-a:focus-visible,summary:focus-visible{outline:2px solid currentColor;outline-offset:2px;border-radius:3px}
+.dev li a,.filter-summary a{display:inline-block;min-height:24px;min-width:24px;padding:2px 0;overflow-wrap:anywhere}
+a:focus-visible,summary:focus-visible,.filter button:focus-visible{outline:2px solid currentColor;outline-offset:2px;border-radius:3px}
 .triage{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-top:12px}
 .triage-row,.sev-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .sev-row{gap:12px;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:13px}
@@ -81,9 +87,14 @@ section[id],details[id]{scroll-margin-top:12px}
 .filter{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .filter input,.filter select,.filter button{font:inherit;font-size:14px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
 .filter input{flex:1 1 200px;min-width:0}
-.filter button{cursor:pointer;font-weight:600}
+.filter button{cursor:pointer;font-weight:600;min-height:24px}
 .filter-summary{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;margin-top:8px;font-size:13px;color:var(--mute)}
 """
+
+
+logger = logging.getLogger(__name__)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_META_SEPARATOR = ' <span aria-hidden="true">|</span> '
 
 
 def _age(moment: datetime | None, now: datetime) -> str:
@@ -92,22 +103,65 @@ def _age(moment: datetime | None, now: datetime) -> str:
     return relative_age(moment, now)
 
 
+def _iso_datetime(moment: datetime) -> str:
+    utc = moment.astimezone(UTC) if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+    return utc.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _time_moment(moment: datetime | None, label: str) -> str:
+    escaped = escape(label)
+    if moment is None:
+        return escaped
+    return f'<time datetime="{escape(_iso_datetime(moment))}">{escaped}</time>'
+
+
+def _time_age(moment: datetime | None, now: datetime) -> str:
+    if moment is None:
+        return "never"
+    return _time_moment(moment, relative_age(moment, now))
+
+
+def _is_iso_date(value: str) -> bool:
+    if not _ISO_DATE_RE.match(value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        logger.warning("Ignoring invalid ISO date value %r when rendering <time>", value)
+        return False
+    return True
+
+
+def _time_date(value: str | None) -> str:
+    if value is None:
+        return "Unknown"
+    escaped = escape(value)
+    if _is_iso_date(value):
+        return f'<time datetime="{escaped}">{escaped}</time>'
+    return escaped
+
+
+def _join_meta(parts: Iterable[str]) -> str:
+    return _META_SEPARATOR.join(part for part in parts if part)
+
+
 def _source(record: SourceRecord, now: datetime) -> str:
     style = {SourceState.OK: "ok", SourceState.PENDING: "wait"}.get(record.state, "bad")
     devices = len(record.observations)
     parts = [
-        f"<div><b>{escape(record.name)}</b> "
-        f'<span class="state {style}">{escape(record.state.value)}</span>'
+        '<article><div class="top">'
+        f'<h3 class="name">{escape(record.name)}</h3> '
+        f'<span class="state {style}">{escape(record.state.value)}</span></div>'
     ]
     if record.reason:
         parts.append(f'<div class="meta">{escape(record.reason)}</div>')
     if record.last_success:
         parts.append(
-            f'<div class="meta">{devices} records, read {_age(record.last_success, now)}</div>'
+            f'<div class="meta">{devices} records, read {_time_age(record.last_success, now)}</div>'
         )
     else:
         parts.append('<div class="meta">No successful read yet, so nothing is known here</div>')
-    parts.append("</div>")
+    parts.append("</article>")
     return "".join(parts)
 
 
@@ -119,21 +173,58 @@ def _sources(records: list[SourceRecord], now: datetime) -> str:
     )
 
 
-def _device(device: Device) -> str:
+def _offline_last_seen_map(
+    device: Device, now: datetime
+) -> dict[tuple[str, str | None], list[datetime]]:
+    seen: dict[tuple[str, str | None], list[datetime]] = {}
+    for observation in device.observations:
+        if observation.online is False and observation.last_seen is not None:
+            key = (
+                f"Offline, last seen {relative_age(observation.last_seen, now)}",
+                observation.link,
+            )
+            seen.setdefault(key, []).append(observation.last_seen)
+    return seen
+
+
+def _finding_summary(
+    finding: Finding, offline_seen: dict[tuple[str, str | None], list[datetime]]
+) -> str:
+    prefix = "Offline, last seen "
+    if finding.kind == "offline" and finding.summary.startswith(prefix):
+        matches = offline_seen.get((finding.summary, finding.link))
+        if matches:
+            moment = matches.pop(0)
+            return f"{prefix}{_time_moment(moment, finding.summary[len(prefix) :])}"
+    return escape(finding.summary)
+
+
+def _finding_link(finding: Finding, summary_html: str, device_name: str) -> str:
+    if not (finding.link and finding.link.startswith("https://")):
+        return summary_html
+    clean_name = device_name.strip()
+    aria_attr = (
+        f' aria-label="{escape(f"{finding.summary} for {clean_name}")}"' if clean_name else ""
+    )
+    return f'<a href="{escape(finding.link)}" rel="noreferrer"{aria_attr}>{summary_html}</a>'
+
+
+def _device(device: Device, now: datetime) -> str:
     kinds = ", ".join(sorted(kind.value for kind in device.kinds if kind is not Kind.CLIENT))
-    meta = " | ".join(part for part in (kinds, device.detail, ", ".join(device.sources)) if part)
+    meta = _join_meta(
+        escape(part) for part in (kinds, device.detail, ", ".join(device.sources)) if part
+    )
+    offline_seen = _offline_last_seen_map(device, now)
     rows = []
     for finding in device.findings:
         label = SEVERITY_LABELS[finding.severity]
-        summary = escape(finding.summary)
-        if finding.link and finding.link.startswith("https://"):
-            summary = f'<a href="{escape(finding.link)}" rel="noreferrer">{summary}</a>'
-        rows.append(f'<li><span class="pill {label}">{label}</span>{summary}</li>')
+        summary = _finding_link(finding, _finding_summary(finding, offline_seen), device.name)
+        rows.append(f'<li><span class="pill {label}">{label}</span> {summary}</li>')
     rows.extend(f'<li class="meta">Unknown: {escape(gap)}</li>' for gap in device.gaps)
-    body = f"<ul>{''.join(rows)}</ul>" if rows else ""
+    body = f'<ul role="list">{"".join(rows)}</ul>' if rows else ""
     return (
         f'<article class="dev"><div class="top"><h3 class="name">{escape(device.name)}</h3>'
-        f'<span class="meta">{escape(meta)}</span></div>{body}</article>'
+        f'<span class="meta">{meta}</span></div>{body}</article>'
     )
 
 
@@ -141,6 +232,7 @@ def _folded(
     title: str,
     devices: list[Device],
     section_id: str,
+    now: datetime,
     *,
     open_by_default: bool = False,
 ) -> str:
@@ -150,7 +242,7 @@ def _folded(
     return (
         f'<details id="{escape(section_id)}"{open_attr}>'
         f"<summary>{escape(title)}: {len(devices)}</summary>"
-        + "".join(_device(device) for device in devices)
+        + "".join(_device(device, now) for device in devices)
         + "</details>"
     )
 
@@ -321,9 +413,11 @@ def _shell(body: str, title: str = "Keep", header: str = "") -> str:
     )
 
 
-def _attention_section(shown: View, *, known: bool, active: bool, matched: int) -> str:
+def _attention_section(
+    shown: View, now: datetime, *, known: bool, active: bool, matched: int
+) -> str:
     if shown.attention:
-        return "".join(_device(device) for device in shown.attention)
+        return "".join(_device(device, now) for device in shown.attention)
     if not known:
         return (
             '<p class="sub" role="status">'
@@ -343,12 +437,12 @@ def _failures_section(failures: list[SourceFailure], now: datetime) -> str:
     if not failures:
         return ""
     rows = "".join(
-        f"<li>{_age(f.at, now)}: {escape(f.source)}, {escape(f.reason)}</li>"
+        f"<li>{_time_age(f.at, now)}: {escape(f.source)}, {escape(f.reason)}</li>"
         for f in reversed(failures[-20:])
     )
     return (
         f'<details id="failures"><summary>Recent source failures: {len(failures)}</summary>'
-        f"<ul>{rows}</ul></details>"
+        f'<ul role="list">{rows}</ul></details>'
     )
 
 
@@ -374,23 +468,26 @@ def inventory_page(
     parts = [
         "<h1>Keep</h1>",
         f'<div class="sub">Signed in as {escape(identity)}</div>',
+        "<h2>Sources</h2>",
         _sources(records, now),
         _summary(shown, failures, known),
         _filter_bar(records, clean_query, severity_name, clean_source, matched, total, active),
         '<section id="attention"><h2>Needs attention, worst first</h2>'
-        + _attention_section(shown, known=known, active=active, matched=matched)
+        + _attention_section(shown, now, known=known, active=active, matched=matched)
         + "</section>",
         _folded(
             "Unknown, not enough data to call",
             shown.unknown,
             "unknown",
+            now,
             open_by_default=active,
         ),
-        _folded("Healthy", shown.healthy, "healthy", open_by_default=active),
+        _folded("Healthy", shown.healthy, "healthy", now, open_by_default=active),
         _folded(
             "Other network clients, seen on the network only",
             shown.clients,
             "clients",
+            now,
             open_by_default=active,
         ),
         _failures_section(failures, now),
@@ -410,7 +507,7 @@ def _known(value: str | int | bool | None) -> str:
 def _control(control: Control) -> str:
     style = CONTROL_STATUS_STYLES.get(control.status, "state wait")
     checked = (
-        f"checked {escape(control.checked_on)}" if control.checked_on else "check date unknown"
+        f"checked {_time_date(control.checked_on)}" if control.checked_on else "check date unknown"
     )
     return (
         f"<li>{escape(control.label)}: "
@@ -421,8 +518,8 @@ def _control(control: Control) -> str:
 def _device_reading(reading: DeviceReading) -> str:
     source = escape(reading.source)
     state = escape(reading.source_state.value)
-    observed = reading.observed_at.isoformat()
-    parts = [f'<li><span class="meta">{source} ({state}), read {observed}</span><ul>']
+    observed = _time_moment(reading.observed_at, reading.observed_at.isoformat())
+    parts = [f'<li><span class="meta">{source} ({state}), read {observed}</span><ul role="list">']
     if reading.kind is Kind.COMPUTER:
         parts.extend(
             (
@@ -440,7 +537,7 @@ def _device_reading(reading: DeviceReading) -> str:
 def _device_security(device: DeviceSecurity) -> str:
     readings = "".join(_device_reading(reading) for reading in device.readings)
     return (
-        f'<li><h4 class="name">{escape(device.name)}</h4><ul>'
+        f'<li><h4 class="name">{escape(device.name)}</h4><ul role="list">'
         f"{readings or '<li>No device reading available.</li>'}"
         f"<li>Antivirus: {_known(device.av_status)}</li>"
         f"<li>OS support: {_known(device.os_support)}</li></ul></li>"
@@ -449,32 +546,47 @@ def _device_security(device: DeviceSecurity) -> str:
 
 def _crypto_account(account: CryptoAccount) -> str:
     controls = "".join(_control(control) for control in account.controls)
-    return f'<li><h4 class="name">{escape(account.service)}</h4><ul>{controls}</ul></li>'
+    return (
+        f'<li><h4 class="name">{escape(account.service)}</h4><ul role="list">{controls}</ul></li>'
+    )
+
+
+def _latest_breach(breach: Breach) -> str:
+    if breach.count == 0:
+        return "None reported"
+    if breach.latest_breach_name and breach.latest_breach_on:
+        return f"{escape(breach.latest_breach_name)} ({_time_date(breach.latest_breach_on)})"
+    if breach.latest_breach_name:
+        return escape(breach.latest_breach_name)
+    if breach.latest_breach_on:
+        return _time_date(breach.latest_breach_on)
+    return "Unknown"
 
 
 def _posture(person: Person) -> str:
     breach = person.breach
-    latest = _known(breach.latest_breach_name or breach.latest_breach_on)
-    if breach.count == 0:
-        latest = "None reported"
-    elif breach.latest_breach_name and breach.latest_breach_on:
-        latest += f" ({escape(breach.latest_breach_on)})"
+    latest = _latest_breach(breach)
+    last_checked = _time_date(breach.checked_on) if breach.checked_on else "Unknown"
     controls = "".join(_control(control) for control in person.controls)
     devices = "".join(_device_security(device) for device in person.devices)
     accounts = "".join(_crypto_account(account) for account in person.crypto_accounts)
     return (
         f'<article class="dev"><h2>{escape(person.name)}</h2>'
-        "<h3>Breach exposure</h3><ul>"
+        '<h3>Breach exposure</h3><ul role="list">'
         f"<li>Breach count: {_known(breach.count)}</li>"
         f"<li>Most recent breach: {latest}</li>"
         f"<li>Passwords involved: {_known(breach.passwords_involved)}</li>"
-        f"<li>Last checked: {_known(breach.checked_on)}</li></ul>"
-        f"<h3>Protective controls</h3><ul>{controls}</ul>"
+        f"<li>Last checked: {last_checked}</li></ul>"
+        f'<h3>Protective controls</h3><ul role="list">{controls}</ul>'
         "<h3>Device security, worst first</h3>"
-        + (f"<ul>{devices}</ul>" if devices else '<p class="sub">No devices linked.</p>')
+        + (
+            f'<ul role="list">{devices}</ul>'
+            if devices
+            else '<p class="sub">No devices linked.</p>'
+        )
         + "<h3>Custodial crypto account protections</h3>"
         + (
-            f"<ul>{accounts}</ul>"
+            f'<ul role="list">{accounts}</ul>'
             if accounts
             else '<p class="sub">No custodial accounts recorded.</p>'
         )
@@ -486,15 +598,18 @@ def _incident(incident: Incident) -> str:
     severity = escape(incident.severity)
     affected = ", ".join(escape(name) for name in incident.affected_people)
     kind = "Breach notice" if incident.kind == "breach" else "Vendor incident"
-    service = f" | {escape(incident.service)}" if incident.service else ""
+    meta_parts = [kind]
+    if incident.service:
+        meta_parts.append(escape(incident.service))
+    meta_parts.append(f"Reported {_time_date(incident.reported_on)}")
     return (
         '<article class="dev"><div class="top">'
-        f'<span class="pill {severity}">{severity}</span>'
+        f'<span class="pill {severity}">{severity}</span> '
         f'<h3 class="name">{escape(incident.title)}</h3></div>'
-        f'<div class="meta">{kind}{service} | Reported {escape(incident.reported_on)}</div>'
-        f"<ul><li>Affected: {affected}</li><li>Action: {escape(incident.action)}</li>"
+        f'<div class="meta">{_join_meta(meta_parts)}</div>'
+        f'<ul role="list"><li>Affected: {affected}</li><li>Action: {escape(incident.action)}</li>'
         f"<li>State: {escape(incident.state.capitalize())} "
-        f"(checked {escape(incident.state_checked_on)})</li></ul></article>"
+        f"(checked {_time_date(incident.state_checked_on)})</li></ul></article>"
     )
 
 
