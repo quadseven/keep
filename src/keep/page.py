@@ -24,6 +24,13 @@ SEVERITY_LABELS = {
     Severity.LOW: "low",
 }
 
+CONTROL_STATUS_STYLES = {
+    "in place": "state ok",
+    "missing": "state bad",
+    "unknown": "state wait",
+    "not offered": "meta",
+}
+
 NOT_COLLECTED = (
     "Not collected yet: antivirus, Proxmox, Kubernetes, SSH hosts, image SBOM matching. "
     "A device here has been checked only for what its listed sources report."
@@ -37,10 +44,19 @@ CSS = """
 --line:#2e3136;--crit:#ff8a80;--high:#ffb26b;--med:#e3cc6a;--low:#8fc1e3;--ok:#86d3a0}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
+.skip-link{position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden}
+.skip-link:focus{position:fixed;left:12px;top:12px;width:auto;height:auto;overflow:visible;
+padding:8px 12px;background:var(--panel);color:var(--ink);border:2px solid var(--ink);
+border-radius:6px;font-weight:600;z-index:100}
+header{max-width:880px;margin:0 auto;padding:16px 16px 0}
+header nav{display:flex;gap:16px;padding-bottom:12px;border-bottom:1px solid var(--line)}
+header nav a{text-decoration:none}
+header nav a:hover,header nav a:focus-visible{text-decoration:underline}
+header nav a[aria-current="page"]{font-weight:600;text-decoration:underline;text-underline-offset:4px}
 main{max-width:880px;margin:0 auto;padding:20px 16px 48px}
 h1{font-size:22px;margin:0}h2{font-size:15px;margin:28px 0 8px}
 .sub,.note{color:var(--mute);font-size:13px}.note{margin:8px 0 0}
-.src{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-top:14px}
+.src{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin:14px 0}
 .src div,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .state{font-weight:600}.ok{color:var(--ok)}.bad{color:var(--crit)}.wait{color:var(--med)}
 .locked{border:1px solid var(--crit);border-radius:8px;padding:12px;margin-top:14px;background:var(--panel)}
@@ -49,8 +65,10 @@ h1{font-size:22px;margin:0}h2{font-size:15px;margin:28px 0 8px}
 ul{margin:6px 0 0;padding:0;list-style:none}li{padding:1px 0}
 .pill{font-size:12px;font-weight:600;min-width:58px;display:inline-block}
 .critical{color:var(--crit)}.high{color:var(--high)}.medium{color:var(--med)}.low{color:var(--low)}
-details{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:8px}
-summary{cursor:pointer;font-weight:600}a{color:inherit}
+details{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 12px;margin-bottom:8px}
+summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}a{color:inherit}
+header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;padding:2px 0}
+a:focus-visible,summary:focus-visible{outline:2px solid currentColor;outline-offset:2px;border-radius:3px}
 """
 
 
@@ -87,7 +105,11 @@ def _source(record: SourceRecord, now: datetime) -> str:
 
 
 def _sources(records: list[SourceRecord], now: datetime) -> str:
-    return '<section class="src">' + "".join(_source(r, now) for r in records) + "</section>"
+    return (
+        '<section class="src" aria-label="Sources">'
+        + "".join(_source(r, now) for r in records)
+        + "</section>"
+    )
 
 
 def _device(device: Device) -> str:
@@ -118,11 +140,22 @@ def _folded(title: str, devices: list[Device]) -> str:
     )
 
 
-def _shell(body: str) -> str:
+def _header(current: str) -> str:
+    links = (("/", "Devices"), ("/security", "Security"))
+    items = "".join(
+        f'<a href="{href}"' + (' aria-current="page"' if href == current else "") + f">{label}</a>"
+        for href, label in links
+    )
+    return f'<header><nav aria-label="Primary">{items}</nav></header>'
+
+
+def _shell(body: str, title: str = "Keep", header: str = "") -> str:
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f"<title>Keep</title><style>{CSS}</style></head><body><main>{body}</main></body></html>"
+        f"<title>{escape(title)}</title><style>{CSS}</style></head><body>"
+        '<a class="skip-link" href="#main-content">Skip to main content</a>'
+        f'{header}<main id="main-content">{body}</main></body></html>'
     )
 
 
@@ -137,7 +170,6 @@ def inventory_page(
     parts = [
         "<h1>Keep</h1>",
         f'<div class="sub">Signed in as {escape(identity)}</div>',
-        '<p><a href="/security">Security</a></p>',
         _sources(records, now),
         "<h2>Needs attention, worst first</h2>",
     ]
@@ -160,7 +192,7 @@ def inventory_page(
             f"<ul>{rows}</ul></details>"
         )
     parts.append(f'<p class="note">{escape(NOT_COLLECTED)} {escape(MEMORY_NOTE)}</p>')
-    return _shell("".join(parts))
+    return _shell("".join(parts), title="Devices - Keep", header=_header("/"))
 
 
 def _known(value: str | int | bool | None) -> str:
@@ -172,10 +204,14 @@ def _known(value: str | int | bool | None) -> str:
 
 
 def _control(control: Control) -> str:
+    style = CONTROL_STATUS_STYLES.get(control.status, "state wait")
     checked = (
         f"checked {escape(control.checked_on)}" if control.checked_on else "check date unknown"
     )
-    return f"<li>{escape(control.label)}: {escape(control.status.capitalize())} ({checked})</li>"
+    return (
+        f"<li>{escape(control.label)}: "
+        f'<span class="{style}">{escape(control.status.capitalize())}</span> ({checked})</li>'
+    )
 
 
 def _device_reading(reading: DeviceReading) -> str:
@@ -258,32 +294,90 @@ def _incident(incident: Incident) -> str:
     )
 
 
+def _folded_incidents(title: str, incidents: list[Incident]) -> str:
+    if not incidents:
+        return ""
+    return (
+        f"<details><summary>{escape(title)}: {len(incidents)}</summary>"
+        + "".join(_incident(incident) for incident in incidents)
+        + "</details>"
+    )
+
+
+def _security_summary(data: Security, open_incidents: int) -> str:
+    all_controls = [
+        control
+        for person in data.people
+        for control in (
+            *person.controls,
+            *(item for account in person.crypto_accounts for item in account.controls),
+        )
+    ]
+    missing_controls = sum(1 for control in all_controls if control.status == "missing")
+    unknown_controls = sum(1 for control in all_controls if control.status == "unknown")
+    items = (
+        ("Open incidents", open_incidents, "bad" if open_incidents else "ok"),
+        ("Missing controls", missing_controls, "bad" if missing_controls else "ok"),
+        ("Unknown controls", unknown_controls, "wait" if unknown_controls else "ok"),
+    )
+    cards = "".join(
+        f'<div><b>{label}</b> <span class="state {style}">{count}</span></div>'
+        for label, count, style in items
+    )
+    return f'<section class="src" aria-label="Security triage summary">{cards}</section>'
+
+
 def security_page(data: Security | None) -> str:
-    header = '<p><a href="/">Devices</a></p><h1>Security</h1>'
+    nav = _header("/security")
+    heading = "<h1>Security</h1>"
     if data is None:
-        return _shell(header + '<p class="locked">Security database unavailable.</p>')
+        return _shell(
+            heading + '<p class="locked">Security database unavailable.</p>',
+            title="Security unavailable - Keep",
+            header=nav,
+        )
     if not data.configured:
-        return _shell(header + '<p class="sub">Security database is not configured.</p>')
+        return _shell(
+            heading + '<p class="sub">Security database is not configured.</p>',
+            title="Security - Keep",
+            header=nav,
+        )
+    open_incidents = [incident for incident in data.incidents if incident.state == "open"]
+    closed_incidents = [incident for incident in data.incidents if incident.state != "open"]
+    summary = _security_summary(data, len(open_incidents))
     people = "".join(_posture(person) for person in data.people)
-    feed = "".join(_incident(incident) for incident in data.incidents)
+    if not data.incidents:
+        feed = '<p class="sub">No matched incidents recorded.</p>'
+    else:
+        open_html = (
+            "".join(_incident(incident) for incident in open_incidents)
+            or '<p class="sub">No open incidents.</p>'
+        )
+        feed = open_html + _folded_incidents("Resolved and dismissed incidents", closed_incidents)
     return _shell(
-        header
+        heading
+        + summary
         + (people or '<p class="sub">No people recorded.</p>')
         + "<h2>Incident feed</h2>"
-        + (feed or '<p class="sub">No matched incidents recorded.</p>')
+        + feed,
+        title="Security - Keep",
+        header=nav,
     )
 
 
 def locked_page(reason: str, missing: list[str], records: list[SourceRecord], now: datetime) -> str:
     """Shown to anyone refused. Source health only, never a device."""
     if missing:
+        title = "Sign-in not configured - Keep"
         message = "Sign-in is not set up, so no device data is shown. Missing: " + ", ".join(
             missing
         )
     else:
+        title = "Access denied - Keep"
         message = f"This identity is not allowed to see device data ({reason})."
     return _shell(
         "<h1>Keep</h1>"
         f'<div class="locked">{escape(message)}</div>'
-        "<h2>Sources</h2>" + _sources(records, now)
+        "<h2>Sources</h2>" + _sources(records, now),
+        title=title,
     )

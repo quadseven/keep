@@ -1,11 +1,29 @@
+import asyncio
+import os
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
+from ipaddress import ip_network
+from pathlib import Path
 
+import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from fixtures import TAILNET_CLIENT, TEST_TAILNET
+from keep import web as web_module
+from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, Who
 from keep.model import Kind, Observation, SourceRecord, SourceState
-from keep.web import create_app
+from keep.page import _shell
+from keep.runner import Runner
+from keep.web import (
+    DEFAULT_INTERVAL_SECONDS,
+    _SecurityHeadersMiddleware,
+    _words,
+    create_app,
+    from_env,
+)
 
 TOKEN = "TEST-PROXY-TOKEN"
 NOW = datetime(2026, 1, 2, tzinfo=UTC)
@@ -15,14 +33,18 @@ HEADERS = {
 }
 
 
-class FakeRunner:
-    class thread:
-        @staticmethod
-        def is_alive():
-            return True
+class FakeThread:
+    def __init__(self, alive: bool):
+        self._alive = alive
 
-    def __init__(self, records):
+    def is_alive(self) -> bool:
+        return self._alive
+
+
+class FakeRunner:
+    def __init__(self, records, *, alive: bool = True):
         self.records = records
+        self.thread = FakeThread(alive)
 
     def snapshot(self):
         return self.records, []
@@ -47,12 +69,17 @@ def obs(name="<b>host</b>", **over):
     return Observation(**fields)
 
 
-def client(records, token=TOKEN, *, security_db=None):
+def client(records, token=TOKEN, *, security_db=None, alive: bool = True, whois=None):
     who = Who("operator@example.com", "TEST-NODE-1")
     gate = Gate(
-        token, ["127.0.0.1/32"], {"operator@example.com"}, set(), lambda _: who, TEST_TAILNET
+        token,
+        ["127.0.0.1/32"],
+        {"operator@example.com"},
+        set(),
+        whois if whois is not None else lambda _: who,
+        TEST_TAILNET,
     )
-    app = create_app(gate, FakeRunner(records), security_db=security_db)
+    app = create_app(gate, FakeRunner(records, alive=alive), security_db=security_db)
     return TestClient(app, client=("127.0.0.1", 5000))
 
 
@@ -115,3 +142,313 @@ def test_gzip_compresses_large_responses_and_keeps_security_headers():
         assert response.headers["x-frame-options"] == "DENY"
         assert response.headers["x-content-type-options"] == "nosniff"
     assert len(web.get("/api/v1/devices", headers=headers).json()["devices"]) == 10
+
+
+def test_inventory_page_exposes_landmarks_skip_link_and_primary_nav():
+    html = client([ok_record(obs("TEST-DEVICE"))]).get("/", headers=HEADERS).text
+    assert '<body><a class="skip-link" href="#main-content">Skip to main content</a>' in html
+    assert '<main id="main-content">' in html
+    assert (
+        '<header><nav aria-label="Primary">'
+        '<a href="/" aria-current="page">Devices</a>'
+        '<a href="/security">Security</a>'
+        "</nav></header>"
+    ) in html
+    assert '<section class="src" aria-label="Sources">' in html
+
+
+def test_security_page_exposes_landmarks_skip_link_and_active_nav():
+    html = client([]).get("/security", headers=HEADERS).text
+    assert '<body><a class="skip-link" href="#main-content">Skip to main content</a>' in html
+    assert '<main id="main-content">' in html
+    assert (
+        '<header><nav aria-label="Primary">'
+        '<a href="/">Devices</a>'
+        '<a href="/security" aria-current="page">Security</a>'
+        "</nav></header>"
+    ) in html
+
+
+def test_locked_page_keeps_skip_link_and_sources_label_without_primary_nav():
+    response = client([ok_record(obs("TEST-DEVICE"))]).get("/", headers={})
+    assert response.status_code == 403
+    html = response.text
+    assert '<body><a class="skip-link" href="#main-content">Skip to main content</a>' in html
+    assert '<main id="main-content">' in html
+    assert '<section class="src" aria-label="Sources">' in html
+    assert '<nav aria-label="Primary">' not in html
+    assert "<header>" not in html
+
+
+def test_pages_render_descriptive_titles(tmp_path):
+    schema = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
+    configured_db = tmp_path / "security.sqlite3"
+    with closing(sqlite3.connect(configured_db)) as db:
+        db.executescript(schema.read_text(encoding="ascii"))
+
+    inventory_response = client([ok_record(obs("TEST-HOST"))]).get("/", headers=HEADERS)
+    assert inventory_response.status_code == 200
+    assert "<title>Devices - Keep</title>" in inventory_response.text
+
+    security_configured = client([], security_db=configured_db).get("/security", headers=HEADERS)
+    assert security_configured.status_code == 200
+    assert "<title>Security - Keep</title>" in security_configured.text
+
+    security_unconfigured = client([], security_db=None).get("/security", headers=HEADERS)
+    assert security_unconfigured.status_code == 200
+    assert "<title>Security - Keep</title>" in security_unconfigured.text
+
+    security_unavailable = client([], security_db=tmp_path / "missing.sqlite3").get(
+        "/security", headers=HEADERS
+    )
+    assert security_unavailable.status_code == 503
+    assert "<title>Security unavailable - Keep</title>" in security_unavailable.text
+
+    locked_missing_config = client([], token="").get("/", headers=HEADERS)
+    assert locked_missing_config.status_code == 403
+    assert "<title>Sign-in not configured - Keep</title>" in locked_missing_config.text
+
+    locked_refused = client([]).get("/", headers={})
+    assert locked_refused.status_code == 403
+    assert "<title>Access denied - Keep</title>" in locked_refused.text
+
+
+def test_shell_escapes_title_html():
+    default_html = _shell("<p>ok</p>")
+    assert "<title>Keep</title>" in default_html
+
+    escaped_html = _shell("<p>ok</p>", title="A <script>&\"'B")
+    assert "<title>A &lt;script&gt;&amp;&quot;&#x27;B</title>" in escaped_html
+    assert "<script>" not in escaped_html
+
+
+def test_readyz_reflects_collector_thread_state():
+    alive_response = client([], alive=True).get("/readyz")
+    assert alive_response.status_code == 200
+    assert alive_response.text == "ok"
+
+    stopped_response = client([], alive=False).get("/readyz")
+    assert stopped_response.status_code == 503
+    assert stopped_response.text == "collector stopped"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, []),
+        ("", []),
+        (" , \t \n , ", []),
+        ("192.0.2.1/32,198.51.100.2/32", ["192.0.2.1/32", "198.51.100.2/32"]),
+        (
+            "192.0.2.1/32   198.51.100.2/32\t203.0.113.3/32",
+            ["192.0.2.1/32", "198.51.100.2/32", "203.0.113.3/32"],
+        ),
+        (
+            " , operator@example.com,  reviewer@example.net\nadmin@example.test , ",
+            ["operator@example.com", "reviewer@example.net", "admin@example.test"],
+        ),
+    ],
+)
+def test_words_parses_comma_and_whitespace_separated_values(monkeypatch, raw, expected):
+    key = "KEEP_TEST_WORDS"
+    if raw is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, raw)
+    assert _words(key) == expected
+
+
+def _clear_keep_env(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("KEEP_"):
+            monkeypatch.delenv(key, raising=False)
+
+
+def _capture_from_env(monkeypatch):
+    captured = {}
+    started = []
+    real_create_app = web_module.create_app
+
+    def fake_start(self):
+        started.append(self)
+
+    def spy_create_app(gate, runner, *, security_db=None):
+        captured["gate"] = gate
+        captured["runner"] = runner
+        captured["security_db"] = security_db
+        return real_create_app(gate, runner, security_db=security_db)
+
+    monkeypatch.setattr(Runner, "start", fake_start)
+    monkeypatch.setattr(web_module, "create_app", spy_create_app)
+    app = from_env()
+    return app, captured, started
+
+
+def test_from_env_uses_defaults_when_optional_vars_are_unset(monkeypatch):
+    _clear_keep_env(monkeypatch)
+    app, captured, started = _capture_from_env(monkeypatch)
+
+    assert isinstance(app, FastAPI)
+    assert len(started) == 1
+    assert started[0] is captured["runner"]
+
+    gate = captured["gate"]
+    assert gate.token == b""
+    assert gate.trusted == []
+    assert gate.allowed_logins == set()
+    assert gate.allowed_nodes == set()
+
+    runner = captured["runner"]
+    assert runner.interval == DEFAULT_INTERVAL_SECONDS
+    unifi = next(c for c in runner.collectors if isinstance(c, UnifiCollector))
+    assert unifi.site == "default"
+    assert captured["security_db"] is None
+
+
+def test_from_env_parses_lists_interval_site_and_security_db(monkeypatch, tmp_path):
+    _clear_keep_env(monkeypatch)
+    db_file = tmp_path / "security.db"
+    monkeypatch.setenv("KEEP_PROXY_TOKEN", TOKEN)
+    monkeypatch.setenv(
+        "KEEP_TRUSTED_PROXY_CIDRS",
+        "192.0.2.0/24, 198.51.100.10/32\t203.0.113.0/24",
+    )
+    monkeypatch.setenv(
+        "KEEP_ALLOWED_LOGINS",
+        "Operator@Example.com,  reviewer@example.net\n",
+    )
+    monkeypatch.setenv("KEEP_ALLOWED_NODES", "TEST-NODE-1, TEST-NODE-2   TEST-NODE-3")
+    monkeypatch.setenv("KEEP_UNIFI_SITE", "TEST-SITE")
+    monkeypatch.setenv("KEEP_COLLECT_INTERVAL_SECONDS", "120")
+    monkeypatch.setenv("KEEP_SECURITY_DB", str(db_file))
+
+    app, captured, started = _capture_from_env(monkeypatch)
+
+    assert isinstance(app, FastAPI)
+    assert len(started) == 1
+    assert started[0] is captured["runner"]
+
+    gate = captured["gate"]
+    assert gate.token == TOKEN.encode()
+    assert gate.trusted == [
+        ip_network("192.0.2.0/24"),
+        ip_network("198.51.100.10/32"),
+        ip_network("203.0.113.0/24"),
+    ]
+    assert gate.allowed_logins == {"operator@example.com", "reviewer@example.net"}
+    assert gate.allowed_nodes == {"TEST-NODE-1", "TEST-NODE-2", "TEST-NODE-3"}
+
+    runner = captured["runner"]
+    assert runner.interval == 120.0
+    unifi = next(c for c in runner.collectors if isinstance(c, UnifiCollector))
+    assert unifi.site == "TEST-SITE"
+    assert captured["security_db"] == Path(db_file)
+
+
+@pytest.mark.parametrize(
+    ("scope", "message"),
+    [
+        ({"type": "lifespan"}, {"type": "lifespan.startup.complete"}),
+        (
+            {"type": "websocket", "path": "/ws"},
+            {"type": "websocket.accept", "headers": [(b"x-test", b"1")]},
+        ),
+    ],
+)
+def test_security_headers_middleware_passes_non_http_scopes_through(scope, message):
+    seen = {}
+    sent = []
+
+    async def receive():
+        return {"type": "test.receive"}
+
+    async def send(msg):
+        sent.append(msg)
+
+    async def inner_app(inner_scope, inner_receive, inner_send):
+        seen["scope"] = inner_scope
+        seen["receive"] = inner_receive
+        seen["send"] = inner_send
+        await inner_send(message)
+
+    middleware = _SecurityHeadersMiddleware(inner_app)
+    asyncio.run(middleware(scope, receive, send))
+
+    assert seen["scope"] is scope
+    assert seen["receive"] is receive
+    assert seen["send"] is send
+    assert sent == [message]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (TAILNET_CLIENT, "203.0.113.9"),
+        ("203.0.113.9", TAILNET_CLIENT),
+        (TAILNET_CLIENT, "198.51.100.6"),
+    ],
+)
+def test_duplicate_forwarded_for_headers_are_refused(first, second):
+    calls = []
+
+    def whois(ip):
+        calls.append(ip)
+        return Who("operator@example.com", "TEST-NODE-1")
+
+    web = client([ok_record(obs("TEST-DEVICE"))], whois=whois)
+    headers = [
+        ("X-Forwarded-For", first),
+        ("X-Forwarded-For", second),
+        ("X-Keep-Proxy-Token", TOKEN),
+    ]
+    api_response = web.get("/api/v1/devices", headers=headers)
+    assert api_response.status_code == 403
+    assert api_response.json()["reason"] == "no_client"
+
+    page_response = web.get("/", headers=headers)
+    assert page_response.status_code == 403
+    assert "TEST-DEVICE" not in page_response.text
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (TOKEN, "WRONG-PROXY-TOKEN"),
+        ("WRONG-PROXY-TOKEN", TOKEN),
+        (TOKEN, TOKEN),
+    ],
+)
+def test_duplicate_proxy_token_headers_are_refused(first, second):
+    calls = []
+
+    def whois(ip):
+        calls.append(ip)
+        return Who("operator@example.com", "TEST-NODE-1")
+
+    web = client([ok_record(obs("TEST-DEVICE"))], whois=whois)
+    headers = [
+        ("X-Forwarded-For", TAILNET_CLIENT),
+        ("X-Keep-Proxy-Token", first),
+        ("X-Keep-Proxy-Token", second),
+    ]
+    api_response = web.get("/api/v1/devices", headers=headers)
+    assert api_response.status_code == 403
+    assert api_response.json()["reason"] == "bad_proxy_token"
+
+    page_response = web.get("/", headers=headers)
+    assert page_response.status_code == 403
+    assert "TEST-DEVICE" not in page_response.text
+    assert calls == []
+
+
+def test_html_css_includes_focus_visible_and_minimum_target_sizes():
+    html = client([ok_record(obs())]).get("/", headers=HEADERS).text
+    style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "a:focus-visible,summary:focus-visible{" in style
+    assert "outline:2px solid currentColor" in style
+    assert "summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}" in style
+    assert (
+        "header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;"
+        in style
+    )

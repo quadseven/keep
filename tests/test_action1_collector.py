@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from fixtures import mac
@@ -35,20 +37,22 @@ class FakeApi:
         self.token = token or {"access_token": "TEST-TOKEN"}
         self.seen = []
         self.page = 0
+        self.lock = threading.Lock()
 
     def __call__(self, url, headers=None, body=None, **_):
-        self.seen.append((url, headers))
-        if url.endswith("/oauth2/token"):
-            assert body
-            return self.token
-        if "/organizations" in url:
-            if isinstance(self.organizations, dict) and "pages" in self.organizations:
-                return self.organizations["pages"][url]
-            return self.organizations
-        items, next_page = self.pages[self.page]
-        self.page += 1
-        total = self.total if self.total is not None else sum(len(p[0]) for p in self.pages)
-        return {"items": items, "next_page": next_page, "total_items": str(total)}
+        with self.lock:
+            self.seen.append((url, headers))
+            if url.endswith("/oauth2/token"):
+                assert body
+                return self.token
+            if "/organizations" in url:
+                if isinstance(self.organizations, dict) and "pages" in self.organizations:
+                    return self.organizations["pages"][url]
+                return self.organizations
+            items, next_page = self.pages[self.page]
+            self.page += 1
+            total = self.total if self.total is not None else sum(len(p[0]) for p in self.pages)
+            return {"items": items, "next_page": next_page, "total_items": str(total)}
 
 
 def collector(api):
@@ -63,6 +67,48 @@ def test_it_reads_an_endpoint():
     assert (o.updates_critical, o.updates_other, o.vulns_critical, o.vulns_other) == (1, 2, 3, 4)
     assert o.online is True and o.reboot_required is False
     assert o.last_seen.year == 2026
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        f"{mac(1).upper()}, {mac(2).upper()}",
+        f"{mac(1).upper()};{mac(2).replace(':', '-')}",
+        f"{mac(1).upper()} {mac(2).upper()} {mac(1)}",
+    ],
+)
+def test_it_reads_delimited_multiple_macs(raw):
+    [o] = collector(FakeApi(pages=[([endpoint(MAC=raw)], None)])).collect()
+    assert o.macs == (mac(1), mac(2))
+
+
+@pytest.mark.parametrize("seq", [list, tuple])
+def test_it_reads_a_sequence_of_macs_deduplicated_and_filtered(seq):
+    raw = seq(
+        [
+            mac(1).upper(),
+            "00:00:00:00:00:00",
+            "not-a-mac",
+            None,
+            mac(1).replace(":", "-"),
+            mac(2).upper(),
+        ]
+    )
+    [o] = collector(FakeApi(pages=[([endpoint(MAC=raw)], None)])).collect()
+    assert o.macs == (mac(1), mac(2))
+
+
+@pytest.mark.parametrize("raw", [None, "", "not-a-mac", "00:00:00:00:00:00", 123])
+def test_missing_or_invalid_mac_produces_empty_tuple(raw):
+    [o] = collector(FakeApi(pages=[([endpoint(MAC=raw)], None)])).collect()
+    assert o.macs == ()
+
+
+def test_absent_mac_key_produces_empty_tuple():
+    item = endpoint()
+    del item["MAC"]
+    [o] = collector(FakeApi(pages=[([item], None)])).collect()
+    assert o.macs == ()
 
 
 def test_it_keeps_only_the_fields_it_uses():
@@ -207,3 +253,101 @@ def test_missing_config_is_named():
         "KEEP_ACTION1_CLIENT_ID",
         "KEEP_ACTION1_CLIENT_SECRET",
     ]
+
+
+def test_multiple_organizations_are_fetched_concurrently():
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def fetch(url, headers=None, body=None, **_):
+        if url.endswith("/oauth2/token"):
+            return {"access_token": "TEST-TOKEN"}
+        if url == f"{BASE}/organizations":
+            return {
+                "items": [{"id": "TEST-ORG-0001"}, {"id": "TEST-ORG-0002"}],
+                "total_items": 2,
+            }
+        if "/endpoints/managed/TEST-ORG-0001" in url:
+            barrier.wait()
+            return {"items": [endpoint(id="TEST-ENDPOINT-0001")], "total_items": 1}
+        if "/endpoints/managed/TEST-ORG-0002" in url:
+            barrier.wait()
+            return {"items": [endpoint(id="TEST-ENDPOINT-0002")], "total_items": 1}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    observations = collector(fetch).collect()
+    assert [o.ref for o in observations] == ["TEST-ENDPOINT-0001", "TEST-ENDPOINT-0002"]
+
+
+def test_multiple_organizations_preserve_organization_order():
+    later_done = threading.Event()
+
+    def fetch(url, headers=None, body=None, **_):
+        if url.endswith("/oauth2/token"):
+            return {"access_token": "TEST-TOKEN"}
+        if url == f"{BASE}/organizations":
+            return {
+                "items": [
+                    {"id": "TEST-ORG-0001"},
+                    {"id": "TEST-ORG-0002"},
+                    {"id": "TEST-ORG-0003"},
+                ],
+                "total_items": 3,
+            }
+        if "/endpoints/managed/TEST-ORG-0001" in url:
+            assert later_done.wait(timeout=2.0)
+            return {
+                "items": [endpoint(id="TEST-ENDPOINT-0001"), endpoint(id="TEST-ENDPOINT-0002")],
+                "total_items": 2,
+            }
+        if "/endpoints/managed/TEST-ORG-0002" in url:
+            return {"items": [endpoint(id="TEST-ENDPOINT-0003")], "total_items": 1}
+        if "/endpoints/managed/TEST-ORG-0003" in url:
+            later_done.set()
+            return {"items": [endpoint(id="TEST-ENDPOINT-0004")], "total_items": 1}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    observations = collector(fetch).collect()
+    assert [o.ref for o in observations] == [
+        "TEST-ENDPOINT-0001",
+        "TEST-ENDPOINT-0002",
+        "TEST-ENDPOINT-0003",
+        "TEST-ENDPOINT-0004",
+    ]
+
+
+def test_a_failing_organization_fails_closed():
+    def fetch(url, headers=None, body=None, **_):
+        if url.endswith("/oauth2/token"):
+            return {"access_token": "TEST-TOKEN"}
+        if url == f"{BASE}/organizations":
+            return {
+                "items": [{"id": "TEST-ORG-0001"}, {"id": "TEST-ORG-0002"}],
+                "total_items": 2,
+            }
+        if "/endpoints/managed/TEST-ORG-0001" in url:
+            return {"items": [endpoint(id="TEST-ENDPOINT-0001")], "total_items": 1}
+        if "/endpoints/managed/TEST-ORG-0002" in url:
+            raise SourceError("timed out")
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with pytest.raises(SourceError, match="timed out"):
+        collector(fetch).collect()
+
+
+def test_missing_organization_id_fails_before_fetching_endpoints():
+    seen_urls = []
+
+    def fetch(url, headers=None, body=None, **_):
+        seen_urls.append(url)
+        if url.endswith("/oauth2/token"):
+            return {"access_token": "TEST-TOKEN"}
+        if url == f"{BASE}/organizations":
+            return {
+                "items": [{"id": "TEST-ORG-0001"}, {"name": "missing-id"}],
+                "total_items": 2,
+            }
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with pytest.raises(SourceError, match="malformed payload: id"):
+        collector(fetch).collect()
+    assert not any("/endpoints/managed/" in url for url in seen_urls)
