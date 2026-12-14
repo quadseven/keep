@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
@@ -13,6 +15,7 @@ from keep.net import CONNECT_TIMEOUT, TOTAL_TIMEOUT, Limits, fetch_json
 
 MAX_RESOURCES = 5000
 MAX_NODES = 100
+MAX_NODE_WORKERS = 4
 _LIMITS = Limits(connect_timeout=CONNECT_TIMEOUT, total_timeout=TOTAL_TIMEOUT)
 _RESOURCE_TYPES = frozenset({"node", "qemu", "lxc"})
 _STATUS_ONLINE = {
@@ -21,6 +24,15 @@ _STATUS_ONLINE = {
     "offline": False,
     "stopped": False,
 }
+
+
+@dataclass(frozen=True)
+class _ParsedResource:
+    ref: str
+    name: str
+    detail: str
+    online: bool | None
+    apt_node: str | None
 
 
 def _data(document: Any, what: str) -> list[dict[str, Any]]:
@@ -88,27 +100,52 @@ class ProxmoxCollector:
         updates = self._get(f"nodes/{encoded}/apt/update", "apt updates")
         return len(updates)
 
-    def _observation(
-        self, item: dict[str, Any], resource_type: str, ref: str, now: datetime
-    ) -> Observation:
-        online = _online(item.get("status"))
+    def _fetch_apt_updates(self, nodes: list[str]) -> list[int]:
+        if len(nodes) <= 1:
+            return [self._apt_updates(node) for node in nodes]
+        with ThreadPoolExecutor(
+            max_workers=min(MAX_NODE_WORKERS, len(nodes)),
+            thread_name_prefix="keep-proxmox",
+        ) as pool:
+            futures = [pool.submit(self._apt_updates, node) for node in nodes]
+            try:
+                return [future.result() for future in futures]
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
+
+    def _parse_resource(
+        self, item: dict[str, Any], resource_type: str, ref: str, online: bool | None
+    ) -> _ParsedResource:
         if resource_type == "node":
             node = required(item, "node")
             name = text(item.get("name")) or node
             detail = "node"
-            updates_other = self._apt_updates(node) if online is True else None
+            apt_node = node if online is True else None
         else:
             name = required(item, "name")
             detail = _guest_detail(resource_type, text(item.get("node")))
-            updates_other = None
-        return Observation(
-            source=self.name,
+            apt_node = None
+        return _ParsedResource(
             ref=ref,
-            observed_at=now,
-            kind=Kind.COMPUTER,
             name=name,
             detail=detail,
             online=online,
+            apt_node=apt_node,
+        )
+
+    def _observation(
+        self, resource: _ParsedResource, updates_other: int | None, now: datetime
+    ) -> Observation:
+        return Observation(
+            source=self.name,
+            ref=resource.ref,
+            observed_at=now,
+            kind=Kind.COMPUTER,
+            name=resource.name,
+            detail=resource.detail,
+            online=resource.online,
             updates_other=updates_other,
             link=self.base_url,
         )
@@ -116,9 +153,9 @@ class ProxmoxCollector:
     def collect(self) -> list[Observation]:
         now = datetime.now(UTC)
         resources = self._get("cluster/resources", "resources")
-        observations: list[Observation] = []
+        parsed: list[_ParsedResource] = []
+        online_nodes: list[str] = []
         seen: set[str] = set()
-        nodes_queried = 0
         for item in resources:
             resource_type = required(item, "type")
             if resource_type not in _RESOURCE_TYPES:
@@ -128,10 +165,20 @@ class ProxmoxCollector:
                 raise SourceError("malformed payload: duplicate resource id")
             if len(seen) >= MAX_RESOURCES:
                 raise SourceError(f"malformed payload: too many resources ({MAX_RESOURCES})")
-            if resource_type == "node" and _online(item.get("status")) is True:
-                nodes_queried += 1
-                if nodes_queried > MAX_NODES:
-                    raise SourceError(f"malformed payload: too many nodes ({MAX_NODES})")
+            online = _online(item.get("status"))
+            if resource_type == "node" and online is True and len(online_nodes) >= MAX_NODES:
+                raise SourceError(f"malformed payload: too many nodes ({MAX_NODES})")
             seen.add(ref)
-            observations.append(self._observation(item, resource_type, ref, now))
-        return observations
+            entry = self._parse_resource(item, resource_type, ref, online)
+            if entry.apt_node is not None:
+                online_nodes.append(entry.apt_node)
+            parsed.append(entry)
+        updates = iter(self._fetch_apt_updates(online_nodes))
+        return [
+            self._observation(
+                entry,
+                next(updates) if entry.apt_node is not None else None,
+                now,
+            )
+            for entry in parsed
+        ]
