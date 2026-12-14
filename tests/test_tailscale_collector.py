@@ -240,3 +240,146 @@ def test_absent_or_zero_last_seen_stays_unknown(stamp):
 def test_invalid_or_out_of_range_last_seen_fails_the_source(stamp):
     with pytest.raises(SourceError):
         collector(api([device(lastSeen=stamp)])).collect()
+
+
+@pytest.mark.parametrize(
+    "posture",
+    [
+        None,
+        "TEST-SERIAL-0001",
+        ["TEST-SERIAL-0001"],
+        123,
+    ],
+)
+def test_non_dict_posture_identity_keeps_serial_none(posture):
+    [obs] = collector(api([device(postureIdentity=posture)])).collect()
+    assert obs.serial is None
+
+
+@pytest.mark.parametrize(
+    "posture",
+    [
+        {},
+        {"serialNumbers": None},
+        {"serialNumbers": "TEST-SERIAL-0001"},
+        {"serialNumbers": {"0": "TEST-SERIAL-0001"}},
+        {"serialNumbers": 123},
+    ],
+)
+def test_non_list_serial_numbers_keeps_serial_none(posture):
+    [obs] = collector(api([device(postureIdentity=posture)])).collect()
+    assert obs.serial is None
+
+
+@pytest.mark.parametrize(
+    "serial_numbers,expected",
+    [
+        ([], None),
+        (
+            [
+                None,
+                123,
+                "",
+                "   ",
+                "0",
+                "none",
+                "N/A",
+                "na",
+                "unknown",
+                "Default String",
+                "To Be Filled By O.E.M.",
+                "System Serial Number",
+            ],
+            None,
+        ),
+        (
+            [None, "", "N/A", "Default String", "  TEST-SERIAL-0005  ", "TEST-SERIAL-0006"],
+            "TEST-SERIAL-0005",
+        ),
+    ],
+)
+def test_serial_numbers_skips_empty_non_string_and_placeholder_values(serial_numbers, expected):
+    [obs] = collector(api([device(postureIdentity={"serialNumbers": serial_numbers})])).collect()
+    assert obs.serial == expected
+
+
+@pytest.mark.parametrize(
+    "os_name,distro,client_version,expected",
+    [
+        ("Linux", "linux", "1.76.1", "Linux / 1.76.1"),
+        ("linux", {"name": "LINUX", "version": ""}, "1.76.1", "linux / 1.76.1"),
+        ("linux", {"name": "ExampleOS", "version": None}, "1.76.1", "linux / ExampleOS / 1.76.1"),
+        ("linux", {"name": "  ", "version": "24.04"}, "1.76.1", "linux / 24.04 / 1.76.1"),
+        ("linux", {"name": " ", "version": " "}, "1.76.1", "linux / 1.76.1"),
+        ("linux", "  ExampleOS 24.04  ", "ExampleOS 24.04", "linux / ExampleOS 24.04"),
+        ("linux", 123, "1.76.1", "linux / 1.76.1"),
+        (None, "ExampleOS", "1.76.1", "ExampleOS / 1.76.1"),
+        ("  ", None, "  ", None),
+    ],
+)
+def test_detail_deduplicates_case_insensitively_and_preserves_order(
+    os_name, distro, client_version, expected
+):
+    item = device(os=os_name, distro=distro, clientVersion=client_version)
+    [obs] = collector(api([item])).collect()
+    assert obs.detail == expected
+
+
+@pytest.mark.parametrize(
+    "stamp,expected",
+    [
+        ("2026-01-02T03:04:05", datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)),
+        ("  2026-01-02T03:04:05  ", datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)),
+        ("  2026-01-01T22:04:05-05:00  ", datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)),
+        ("0001-01-01T00:00:00", None),
+    ],
+)
+def test_last_seen_handles_naive_whitespace_negative_offset_and_naive_zero(stamp, expected):
+    [obs] = collector(api([device(lastSeen=stamp)])).collect()
+    assert obs.last_seen == expected
+
+
+@pytest.mark.parametrize("stamp", [True, ["2026-01-02T03:04:05Z"], {"ts": "2026-01-02T03:04:05Z"}])
+def test_non_string_last_seen_reports_malformed_payload(stamp):
+    with pytest.raises(SourceError, match="malformed payload: lastSeen"):
+        collector(api([device(lastSeen=stamp)])).collect()
+
+
+def test_whitespace_config_values_and_base_url_normalization():
+    assert TailscaleCollector("   ", "example.com").missing() == ["KEEP_TAILSCALE_API_KEY"]
+
+    fetch = api([])
+    TailscaleCollector("TEST-API-KEY", "  example.com  ", base_url="   ", fetch=fetch).collect()
+    assert fetch.calls[0][0] == f"{DEFAULT_BASE_URL}/api/v2/tailnet/example.com/devices?fields=all"
+
+    fetch_custom = api([])
+    TailscaleCollector(
+        "TEST-API-KEY",
+        "example.com",
+        base_url=f"  {BASE}///  ",
+        fetch=fetch_custom,
+    ).collect()
+    assert fetch_custom.calls[0][0] == f"{BASE}/api/v2/tailnet/example.com/devices?fields=all"
+
+
+@pytest.mark.parametrize("connected", [None, 0, 1, "true"])
+def test_non_bool_connected_to_control_stays_none(connected):
+    [obs] = collector(api([device(connectedToControl=connected)])).collect()
+    assert obs.online is None
+
+
+def test_non_string_node_id_falls_back_to_id_and_rejects_non_string_both():
+    [obs] = collector(api([{"nodeId": 123, "id": "TEST-ID-0011"}])).collect()
+    assert obs.ref == "TEST-ID-0011"
+    assert obs.name == "TEST-ID-0011"
+
+    with pytest.raises(SourceError, match="malformed payload: device id"):
+        collector(api([{"nodeId": 123, "id": 456}])).collect()
+
+
+def test_malformed_payload_error_reasons():
+    with pytest.raises(SourceError, match="malformed payload: devices"):
+        collector(lambda *_, **__: {"devices": [device(), "not-a-dict"]}).collect()
+
+    with pytest.raises(SourceError, match="malformed payload: duplicate device id"):
+        collector(api([device(nodeId="TEST-NODE-0001"), device(nodeId="TEST-NODE-0001")])).collect()
