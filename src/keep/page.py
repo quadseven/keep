@@ -196,6 +196,16 @@ def _finding_summary(
     return escape(finding.summary)
 
 
+def _finding_link(finding: Finding, summary_html: str, device_name: str) -> str:
+    if not (finding.link and finding.link.startswith("https://")):
+        return summary_html
+    clean_name = device_name.strip()
+    aria_attr = (
+        f' aria-label="{escape(f"{finding.summary} for {clean_name}")}"' if clean_name else ""
+    )
+    return f'<a href="{escape(finding.link)}" rel="noreferrer"{aria_attr}>{summary_html}</a>'
+
+
 def _device(device: Device, now: datetime) -> str:
     kinds = ", ".join(sorted(kind.value for kind in device.kinds if kind is not Kind.CLIENT))
     meta = _join_meta(
@@ -205,9 +215,7 @@ def _device(device: Device, now: datetime) -> str:
     rows = []
     for finding in device.findings:
         label = SEVERITY_LABELS[finding.severity]
-        summary = _finding_summary(finding, offline_seen)
-        if finding.link and finding.link.startswith("https://"):
-            summary = f'<a href="{escape(finding.link)}" rel="noreferrer">{summary}</a>'
+        summary = _finding_link(finding, _finding_summary(finding, offline_seen), device.name)
         rows.append(f'<li><span class="pill {label}">{label}</span>{summary}</li>')
     rows.extend(f'<li class="meta">Unknown: {escape(gap)}</li>' for gap in device.gaps)
     body = f"<ul>{''.join(rows)}</ul>" if rows else ""
