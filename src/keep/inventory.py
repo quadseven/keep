@@ -7,7 +7,7 @@ successfully; anything less lands in the unknown bucket.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import IntEnum
@@ -106,24 +106,77 @@ class _Groups:
         self.machine_ids[a] |= self.machine_ids[b]
 
 
-def _join(observations: list[Observation]) -> list[list[Observation]]:
-    groups = _Groups(observations)
-    passes = (
-        (lambda o: [k] if (k := _norm_key(o.serial)) else [], False),
-        (lambda o: [k] if (k := _norm_key(o.machine_id)) else [], True),
-        (lambda o: [k for m in o.macs if (k := mac(m))], True),
-    )
-    for keys_of, check_machine_id in passes:
-        first_seen: dict[str, int] = {}
-        for index, observation in enumerate(observations):
-            for key in keys_of(observation):
+def _serial_keys(observation: Observation) -> tuple[str, ...]:
+    key = _norm_key(observation.serial)
+    return (key,) if key else ()
+
+
+def _machine_id_keys(observation: Observation) -> tuple[str, ...]:
+    key = _norm_key(observation.machine_id)
+    return (key,) if key else ()
+
+
+def _union_by_key(
+    observations: list[Observation],
+    groups: _Groups,
+    keys_of: Callable[[Observation], Iterable[str]],
+    *,
+    check_machine_id: bool = True,
+) -> None:
+    first_seen: dict[str, int] = {}
+    for index, observation in enumerate(observations):
+        for key in keys_of(observation):
+            groups.union(
+                first_seen.setdefault(key, index),
+                index,
+                check_machine_id=check_machine_id,
+            )
+
+
+def _mac_conflicts(roots: set[int], groups: _Groups) -> bool:
+    if len(roots) < 2:
+        return False
+    serial_roots = sum(1 for root in roots if groups.serials[root])
+    machine_roots = sum(1 for root in roots if groups.machine_ids[root])
+    return serial_roots >= 2 or machine_roots >= 2
+
+
+def _quarantined_macs(observations: list[Observation], groups: _Groups) -> set[str]:
+    roots_by_mac: dict[str, set[int]] = {}
+    for index, observation in enumerate(observations):
+        root = groups.find(index)
+        for raw in observation.macs:
+            if key := mac(raw):
+                roots_by_mac.setdefault(key, set()).add(root)
+    return {key for key, roots in roots_by_mac.items() if _mac_conflicts(roots, groups)}
+
+
+def _union_macs(
+    observations: list[Observation],
+    groups: _Groups,
+    quarantined: set[str],
+) -> None:
+    first_seen: dict[str, int] = {}
+    for index, observation in enumerate(observations):
+        for raw in observation.macs:
+            key = mac(raw)
+            if key and key not in quarantined:
                 groups.union(
                     first_seen.setdefault(key, index),
                     index,
-                    check_machine_id=check_machine_id,
+                    check_machine_id=True,
                 )
+
+
+def _join(observations: list[Observation]) -> list[list[Observation]]:
+    ordered = sorted(observations, key=_observation_key)
+    groups = _Groups(ordered)
+    _union_by_key(ordered, groups, _serial_keys, check_machine_id=False)
+    _union_by_key(ordered, groups, _machine_id_keys, check_machine_id=True)
+    quarantined = _quarantined_macs(ordered, groups)
+    _union_macs(ordered, groups, quarantined)
     joined: dict[int, list[Observation]] = {}
-    for index, observation in enumerate(observations):
+    for index, observation in enumerate(ordered):
         joined.setdefault(groups.find(index), []).append(observation)
     return list(joined.values())
 
@@ -228,9 +281,26 @@ _KIND_PRIORITY = {
 
 def _observation_key(
     observation: Observation,
-) -> tuple[bool, int, str, str, str, str, str, str, str]:
+) -> tuple[
+    bool,
+    int,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    tuple[str, ...],
+    tuple[str, ...],
+]:
     name = observation.name.strip()
     detail = observation.detail or ""
+    serial = _norm_key(observation.serial) or ""
+    machine_id = _norm_key(observation.machine_id) or ""
+    normalized_macs = tuple(sorted(k for m in observation.macs if (k := mac(m))))
     return (
         not name,
         _KIND_PRIORITY.get(observation.kind, len(_KIND_PRIORITY)),
@@ -241,7 +311,15 @@ def _observation_key(
         str(observation.ref),
         detail.casefold(),
         detail,
+        serial,
+        machine_id,
+        normalized_macs,
+        observation.macs,
     )
+
+
+def _finding_key(finding: Finding) -> tuple[int, str, str, str]:
+    return (-int(finding.severity), finding.kind, finding.summary, finding.link or "")
 
 
 def _device(group: list[Observation], by_source: dict[str, SourceRecord], now: datetime) -> Device:
@@ -251,7 +329,7 @@ def _device(group: list[Observation], by_source: dict[str, SourceRecord], now: d
     for observation in ordered:
         device.findings.extend(_findings(observation, now))
         device.gaps.extend(_gaps(observation, by_source[observation.source]))
-    device.findings.sort(key=lambda finding: -int(finding.severity))
+    device.findings.sort(key=_finding_key)
     return device
 
 

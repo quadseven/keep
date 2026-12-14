@@ -196,8 +196,19 @@ def _finding_summary(
     return escape(finding.summary)
 
 
+def _finding_link(finding: Finding, summary_html: str, device_name: str) -> str:
+    if not (finding.link and finding.link.startswith("https://")):
+        return summary_html
+    clean_name = device_name.strip()
+    aria_attr = (
+        f' aria-label="{escape(f"{finding.summary} for {clean_name}")}"' if clean_name else ""
+    )
+    return f'<a href="{escape(finding.link)}" rel="noreferrer"{aria_attr}>{summary_html}</a>'
+
+
 def _finding_row(
     finding: Finding,
+    device_name: str,
     offline_seen: dict[tuple[str, str | None], list[datetime]] | None = None,
 ) -> str:
     label = SEVERITY_LABELS[finding.severity]
@@ -206,8 +217,7 @@ def _finding_row(
         if offline_seen is not None
         else escape(finding.summary)
     )
-    if finding.link and finding.link.startswith("https://"):
-        summary = f'<a href="{escape(finding.link)}" rel="noreferrer">{summary}</a>'
+    summary = _finding_link(finding, summary, device_name)
     return f'<li><span class="pill {label}">{label}</span>{summary}</li>'
 
 
@@ -221,7 +231,7 @@ def _device(device: Device, now: datetime) -> str:
         escape(part) for part in (kinds, device.detail, ", ".join(device.sources)) if part
     )
     offline_seen = _offline_last_seen_map(device, now)
-    rows = [_finding_row(finding, offline_seen) for finding in device.findings]
+    rows = [_finding_row(finding, device.name, offline_seen) for finding in device.findings]
     rows.extend(_gap_row(gap) for gap in device.gaps)
     body = f"<ul>{''.join(rows)}</ul>" if rows else ""
     return (
@@ -536,7 +546,7 @@ def _device_reading(reading: DeviceReading, now: datetime) -> str:
 
 
 def _device_security(device: DeviceSecurity, now: datetime) -> str:
-    findings = "".join(_finding_row(finding) for finding in device.findings)
+    findings = "".join(_finding_row(finding, device.name) for finding in device.findings)
     readings = "".join(_device_reading(reading, now) for reading in device.readings)
     gaps = "".join(_gap_row(gap) for gap in device.unknown)
     return (
