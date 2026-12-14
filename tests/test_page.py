@@ -194,7 +194,8 @@ def test_inventory_page_failures_reverse_chronological_capped_at_20_and_escaped(
 
     # Most recent entry appears first and is HTML-escaped.
     assert rows[0] == (
-        "just now: Action1&lt;script&gt;, &lt;img src=x onerror=alert(1)&gt; &amp; &quot;bad&quot;"
+        '<time datetime="2026-01-10T11:59:50Z">just now</time>: '
+        "Action1&lt;script&gt;, &lt;img src=x onerror=alert(1)&gt; &amp; &quot;bad&quot;"
     )
     assert "<script>" not in html
     assert "<img src=x" not in html
