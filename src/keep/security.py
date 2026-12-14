@@ -11,7 +11,7 @@ from itertools import chain
 from pathlib import Path
 
 from keep.collectors.parse import mac
-from keep.inventory import Device, View, build
+from keep.inventory import Device, Finding, View, build, device_status
 from keep.model import Kind, Observation, SourceRecord, SourceState
 
 CONTROLS = (
@@ -61,6 +61,10 @@ class DeviceSecurity:
     # Neither collector currently reports these signals.
     av_status: str | None = None
     os_support: str | None = None
+    status: str = "unknown"
+    worst: str | None = None
+    findings: list[Finding] = field(default_factory=list)
+    unknown: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -143,6 +147,17 @@ def index_devices(view: View) -> DeviceIndex:
     return index
 
 
+def _device_security(device: Device, states: dict[str, SourceState]) -> DeviceSecurity:
+    return DeviceSecurity(
+        name=device.name,
+        readings=[_reading(item, states[item.source]) for item in device.observations],
+        status=device_status(device),
+        worst=device.worst.name.lower() if device.findings else None,
+        findings=list(device.findings),
+        unknown=list(device.gaps),
+    )
+
+
 def _devices(
     owners: list[tuple[DeviceKey | None, str]],
     device_index: DeviceIndex,
@@ -164,12 +179,7 @@ def _devices(
             matched_by_rank[rank] = device
         else:
             unmatched.append(DeviceSecurity(label))
-    result = [
-        DeviceSecurity(
-            device.name, [_reading(item, states[item.source]) for item in device.observations]
-        )
-        for _, device in sorted(matched_by_rank.items())
-    ]
+    result = [_device_security(device, states) for _, device in sorted(matched_by_rank.items())]
     result.extend(unmatched)
     return result
 

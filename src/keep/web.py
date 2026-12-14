@@ -164,11 +164,10 @@ def _inventory_view(
 
 
 def _load_security(
-    security_db: Path | None, runner: Runner, cache: _InventoryCache
+    security_db: Path | None, runner: Runner, cache: _InventoryCache, now: datetime
 ) -> security.Security | None:
     if security_db is None:
         return security.Security(configured=False)
-    now = datetime.now(UTC)
     records, _, generation = _snapshot_runner(runner)
     device_index = None if generation is None else cache.get_device_index(records, generation, now)
     try:
@@ -234,7 +233,7 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
         verdict = _check_gate(gate, request)
         if verdict.identity is None:
             return _refused_json(verdict.reason)
-        data = _load_security(security_db, runner, cache)
+        data = _load_security(security_db, runner, cache, datetime.now(UTC))
         if data is None:
             return JSONResponse({"error": "Security database unavailable"}, 503)
         return JSONResponse(api.security(data))
@@ -247,8 +246,9 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
             return HTMLResponse(
                 locked_page(verdict.reason, gate.missing, [], datetime.now(UTC)), 403
             )
-        data = _load_security(security_db, runner, cache)
-        return HTMLResponse(security_page(data), 503 if data is None else 200)
+        now = datetime.now(UTC)
+        data = _load_security(security_db, runner, cache, now)
+        return HTMLResponse(security_page(data, now), 503 if data is None else 200)
 
     @app.get("/", response_class=HTMLResponse)
     def index(

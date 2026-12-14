@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from html import escape
 
-from keep.inventory import Device, Severity, View, relative_age
+from keep.inventory import Device, Finding, Severity, View, relative_age
 from keep.model import Kind, SourceFailure, SourceRecord, SourceState
 from keep.security import (
     Control,
@@ -119,17 +119,23 @@ def _sources(records: list[SourceRecord], now: datetime) -> str:
     )
 
 
+def _finding_row(finding: Finding) -> str:
+    label = SEVERITY_LABELS[finding.severity]
+    summary = escape(finding.summary)
+    if finding.link and finding.link.startswith("https://"):
+        summary = f'<a href="{escape(finding.link)}" rel="noreferrer">{summary}</a>'
+    return f'<li><span class="pill {label}">{label}</span>{summary}</li>'
+
+
+def _gap_row(gap: str) -> str:
+    return f'<li class="meta">Unknown: {escape(gap)}</li>'
+
+
 def _device(device: Device) -> str:
     kinds = ", ".join(sorted(kind.value for kind in device.kinds if kind is not Kind.CLIENT))
     meta = " | ".join(part for part in (kinds, device.detail, ", ".join(device.sources)) if part)
-    rows = []
-    for finding in device.findings:
-        label = SEVERITY_LABELS[finding.severity]
-        summary = escape(finding.summary)
-        if finding.link and finding.link.startswith("https://"):
-            summary = f'<a href="{escape(finding.link)}" rel="noreferrer">{summary}</a>'
-        rows.append(f'<li><span class="pill {label}">{label}</span>{summary}</li>')
-    rows.extend(f'<li class="meta">Unknown: {escape(gap)}</li>' for gap in device.gaps)
+    rows = [_finding_row(finding) for finding in device.findings]
+    rows.extend(_gap_row(gap) for gap in device.gaps)
     body = f"<ul>{''.join(rows)}</ul>" if rows else ""
     return (
         f'<article class="dev"><div class="top"><h3 class="name">{escape(device.name)}</h3>'
@@ -418,10 +424,10 @@ def _control(control: Control) -> str:
     )
 
 
-def _device_reading(reading: DeviceReading) -> str:
+def _device_reading(reading: DeviceReading, now: datetime) -> str:
     source = escape(reading.source)
     state = escape(reading.source_state.value)
-    observed = reading.observed_at.isoformat()
+    observed = _age(reading.observed_at, now)
     parts = [f'<li><span class="meta">{source} ({state}), read {observed}</span><ul>']
     if reading.kind is Kind.COMPUTER:
         parts.extend(
@@ -437,11 +443,16 @@ def _device_reading(reading: DeviceReading) -> str:
     return "".join(parts) + "</ul></li>"
 
 
-def _device_security(device: DeviceSecurity) -> str:
-    readings = "".join(_device_reading(reading) for reading in device.readings)
+def _device_security(device: DeviceSecurity, now: datetime) -> str:
+    findings = "".join(_finding_row(finding) for finding in device.findings)
+    readings = "".join(_device_reading(reading, now) for reading in device.readings)
+    gaps = "".join(_gap_row(gap) for gap in device.unknown)
     return (
-        f'<li><h4 class="name">{escape(device.name)}</h4><ul>'
+        f'<li><div class="top"><h4 class="name">{escape(device.name)}</h4>'
+        f'<span class="meta">{escape(device.status)}</span></div><ul>'
+        f"{findings}"
         f"{readings or '<li>No device reading available.</li>'}"
+        f"{gaps}"
         f"<li>Antivirus: {_known(device.av_status)}</li>"
         f"<li>OS support: {_known(device.os_support)}</li></ul></li>"
     )
@@ -452,7 +463,7 @@ def _crypto_account(account: CryptoAccount) -> str:
     return f'<li><h4 class="name">{escape(account.service)}</h4><ul>{controls}</ul></li>'
 
 
-def _posture(person: Person) -> str:
+def _posture(person: Person, now: datetime) -> str:
     breach = person.breach
     latest = _known(breach.latest_breach_name or breach.latest_breach_on)
     if breach.count == 0:
@@ -460,7 +471,7 @@ def _posture(person: Person) -> str:
     elif breach.latest_breach_name and breach.latest_breach_on:
         latest += f" ({escape(breach.latest_breach_on)})"
     controls = "".join(_control(control) for control in person.controls)
-    devices = "".join(_device_security(device) for device in person.devices)
+    devices = "".join(_device_security(device, now) for device in person.devices)
     accounts = "".join(_crypto_account(account) for account in person.crypto_accounts)
     return (
         f'<article class="dev"><h2>{escape(person.name)}</h2>'
@@ -531,7 +542,7 @@ def _security_summary(data: Security, open_incidents: int) -> str:
     return f'<section class="src" aria-label="Security triage summary">{cards}</section>'
 
 
-def security_page(data: Security | None) -> str:
+def security_page(data: Security | None, now: datetime) -> str:
     nav = _header("/security")
     heading = "<h1>Security</h1>"
     if data is None:
@@ -549,7 +560,7 @@ def security_page(data: Security | None) -> str:
     open_incidents = [incident for incident in data.incidents if incident.state == "open"]
     closed_incidents = [incident for incident in data.incidents if incident.state != "open"]
     summary = _security_summary(data, len(open_incidents))
-    people = "".join(_posture(person) for person in data.people)
+    people = "".join(_posture(person, now) for person in data.people)
     if not data.incidents:
         feed = '<p class="sub" role="status">No matched incidents recorded.</p>'
     else:

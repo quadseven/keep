@@ -255,12 +255,21 @@ def _device(group: list[Observation], by_source: dict[str, SourceRecord], now: d
     return device
 
 
-def _bucket(device: Device, view: View) -> list[Device]:
+def device_status(device: Device) -> str:
     if device.kinds == {Kind.CLIENT}:
-        return view.clients
+        return "client"
     if device.findings:
-        return view.attention
-    return view.unknown if device.gaps else view.healthy
+        return "attention"
+    return "unknown" if device.gaps else "healthy"
+
+
+def _bucket(device: Device, view: View) -> list[Device]:
+    return {
+        "client": view.clients,
+        "attention": view.attention,
+        "unknown": view.unknown,
+        "healthy": view.healthy,
+    }[device_status(device)]
 
 
 def build(records: Iterable[SourceRecord], now: datetime) -> View:
