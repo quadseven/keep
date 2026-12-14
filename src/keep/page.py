@@ -62,7 +62,7 @@ h1{font-size:22px;margin:0}h2{font-size:15px;margin:28px 0 8px}
 .state{font-weight:600}.ok{color:var(--ok)}.bad{color:var(--crit)}.wait{color:var(--med)}
 .locked{border:1px solid var(--crit);border-radius:8px;padding:12px;margin-top:14px;background:var(--panel)}
 .dev{margin-bottom:8px}.top{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
-.name{font-weight:600;overflow-wrap:anywhere}.meta{color:var(--mute);font-size:13px}
+.name{margin:0;font-size:inherit;font-weight:600;overflow-wrap:anywhere}.meta{color:var(--mute);font-size:13px}
 ul{margin:6px 0 0;padding:0;list-style:none}li{padding:1px 0}
 .pill{font-size:12px;font-weight:600;min-width:58px;display:inline-block}
 .critical{color:var(--crit)}.high{color:var(--high)}.medium{color:var(--med)}.low{color:var(--low)}
@@ -131,7 +131,7 @@ def _device(device: Device) -> str:
     rows.extend(f'<li class="meta">Unknown: {escape(gap)}</li>' for gap in device.gaps)
     body = f"<ul>{''.join(rows)}</ul>" if rows else ""
     return (
-        f'<article class="dev"><div class="top"><span class="name">{escape(device.name)}</span>'
+        f'<article class="dev"><div class="top"><h3 class="name">{escape(device.name)}</h3>'
         f'<span class="meta">{escape(meta)}</span></div>{body}</article>'
     )
 
@@ -218,7 +218,7 @@ def _filter_summary(query: str, severity_name: str, source: str, matched: int, t
     detail = f" ({', '.join(terms)})" if terms else ""
     return (
         '<div class="filter-summary">'
-        f"<span>Showing {matched} of {total} {noun}{detail}</span>"
+        f'<span role="status">Showing {matched} of {total} {noun}{detail}</span>'
         '<a href="/">Clear filters</a>'
         "</div>"
     )
@@ -270,15 +270,18 @@ def _attention_section(shown: View, *, known: bool, active: bool, matched: int) 
     if shown.attention:
         return "".join(_device(device) for device in shown.attention)
     if not known:
-        return '<p class="sub">No source has been read yet, so this list says nothing.</p>'
+        return (
+            '<p class="sub" role="status">'
+            "No source has been read yet, so this list says nothing.</p>"
+        )
     if active:
         message = (
             "No devices match the current filters."
             if matched == 0
             else "No devices needing attention match the current filters."
         )
-        return f'<p class="sub">{message}</p>'
-    return '<p class="sub">Nothing flagged by the sources read so far.</p>'
+        return f'<p class="sub" role="status">{message}</p>'
+    return '<p class="sub" role="status">Nothing flagged by the sources read so far.</p>'
 
 
 def _failures_section(failures: list[SourceFailure], now: datetime) -> str:
@@ -374,7 +377,7 @@ def _device_reading(reading: DeviceReading) -> str:
 def _device_security(device: DeviceSecurity) -> str:
     readings = "".join(_device_reading(reading) for reading in device.readings)
     return (
-        f'<li><span class="name">{escape(device.name)}</span><ul>'
+        f'<li><h4 class="name">{escape(device.name)}</h4><ul>'
         f"{readings or '<li>No device reading available.</li>'}"
         f"<li>Antivirus: {_known(device.av_status)}</li>"
         f"<li>OS support: {_known(device.os_support)}</li></ul></li>"
@@ -383,7 +386,7 @@ def _device_security(device: DeviceSecurity) -> str:
 
 def _crypto_account(account: CryptoAccount) -> str:
     controls = "".join(_control(control) for control in account.controls)
-    return f'<li><span class="name">{escape(account.service)}</span><ul>{controls}</ul></li>'
+    return f'<li><h4 class="name">{escape(account.service)}</h4><ul>{controls}</ul></li>'
 
 
 def _posture(person: Person) -> str:
@@ -422,9 +425,9 @@ def _incident(incident: Incident) -> str:
     kind = "Breach notice" if incident.kind == "breach" else "Vendor incident"
     service = f" | {escape(incident.service)}" if incident.service else ""
     return (
-        '<article class="dev">'
+        '<article class="dev"><div class="top">'
         f'<span class="pill {severity}">{severity}</span>'
-        f'<span class="name">{escape(incident.title)}</span>'
+        f'<h3 class="name">{escape(incident.title)}</h3></div>'
         f'<div class="meta">{kind}{service} | Reported {escape(incident.reported_on)}</div>'
         f"<ul><li>Affected: {affected}</li><li>Action: {escape(incident.action)}</li>"
         f"<li>State: {escape(incident.state.capitalize())} "
@@ -470,13 +473,13 @@ def security_page(data: Security | None) -> str:
     heading = "<h1>Security</h1>"
     if data is None:
         return _shell(
-            heading + '<p class="locked">Security database unavailable.</p>',
+            heading + '<p class="locked" role="alert">Security database unavailable.</p>',
             title="Security unavailable - Keep",
             header=nav,
         )
     if not data.configured:
         return _shell(
-            heading + '<p class="sub">Security database is not configured.</p>',
+            heading + '<p class="sub" role="status">Security database is not configured.</p>',
             title="Security - Keep",
             header=nav,
         )
@@ -485,17 +488,17 @@ def security_page(data: Security | None) -> str:
     summary = _security_summary(data, len(open_incidents))
     people = "".join(_posture(person) for person in data.people)
     if not data.incidents:
-        feed = '<p class="sub">No matched incidents recorded.</p>'
+        feed = '<p class="sub" role="status">No matched incidents recorded.</p>'
     else:
         open_html = (
             "".join(_incident(incident) for incident in open_incidents)
-            or '<p class="sub">No open incidents.</p>'
+            or '<p class="sub" role="status">No open incidents.</p>'
         )
         feed = open_html + _folded_incidents("Resolved and dismissed incidents", closed_incidents)
     return _shell(
         heading
         + summary
-        + (people or '<p class="sub">No people recorded.</p>')
+        + (people or '<p class="sub" role="status">No people recorded.</p>')
         + "<h2>Incident feed</h2>"
         + feed,
         title="Security - Keep",
@@ -515,7 +518,7 @@ def locked_page(reason: str, missing: list[str], records: list[SourceRecord], no
         message = f"This identity is not allowed to see device data ({reason})."
     return _shell(
         "<h1>Keep</h1>"
-        f'<div class="locked">{escape(message)}</div>'
+        f'<div class="locked" role="alert">{escape(message)}</div>'
         "<h2>Sources</h2>" + _sources(records, now),
         title=title,
     )

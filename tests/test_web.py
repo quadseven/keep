@@ -3,6 +3,7 @@ import os
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 from ipaddress import ip_network
 from pathlib import Path
 
@@ -666,3 +667,177 @@ def test_html_css_includes_focus_visible_and_minimum_target_sizes():
         "header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;"
         in style
     )
+
+
+class _HeadingParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.headings: list[tuple[int, str]] = []
+        self._level: int | None = None
+        self._buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if len(tag) == 2 and tag[0] == "h" and tag[1] in "123456":
+            self._level = int(tag[1])
+            self._buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._level is not None:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._level is not None and tag == f"h{self._level}":
+            self.headings.append((self._level, "".join(self._buf).strip()))
+            self._level = None
+            self._buf = []
+
+
+def _headings(html: str) -> list[tuple[int, str]]:
+    parser = _HeadingParser()
+    parser.feed(html)
+    return parser.headings
+
+
+def _assert_no_skipped_heading_levels(html: str) -> list[tuple[int, str]]:
+    headings = _headings(html)
+    assert headings and headings[0][0] == 1
+    for (prev, _), (curr, _) in zip(headings, headings[1:], strict=False):
+        assert curr <= prev + 1, f"Skipped heading level: h{prev} -> h{curr} in {headings}"
+    return headings
+
+
+def _populated_security_db(tmp_path: Path) -> Path:
+    schema = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
+    db_path = tmp_path / "security.sqlite3"
+    with closing(sqlite3.connect(db_path)) as db:
+        db.executescript(schema.read_text(encoding="ascii"))
+        db.executescript("""
+            PRAGMA foreign_keys = ON;
+            INSERT INTO people (id, name) VALUES (1, 'TEST-PERSON');
+            INSERT INTO device_owners (person_id, source, source_ref, label)
+                VALUES (1, 'Action1', '1', 'TEST-CRIT-HOST');
+            INSERT INTO services (id, name) VALUES (1, 'TEST-SERVICE');
+            INSERT INTO service_accounts (person_id, service_id) VALUES (1, 1);
+            INSERT INTO crypto_accounts (person_id, service_id) VALUES (1, 1);
+            INSERT INTO incidents (id, kind, service_id, person_id, title, severity, action,
+                                   reported_on, state, state_checked_on) VALUES
+                (1, 'vendor', 1, NULL, 'TEST-OPEN-INCIDENT', 'high', 'Update client',
+                 '2026-02-01', 'open', '2026-02-01'),
+                (2, 'breach', 1, 1, 'TEST-CLOSED-INCIDENT', 'low', 'Review sign-ins',
+                 '2026-02-02', 'done', '2026-02-03');
+        """)
+    return db_path
+
+
+def test_pages_use_semantic_heading_hierarchy_without_skipped_levels(tmp_path):
+    records = _sample_records()
+    db_path = _populated_security_db(tmp_path)
+
+    inventory_html = client(records).get("/", headers=HEADERS).text
+    inventory_headings = _assert_no_skipped_heading_levels(inventory_html)
+    assert '<span class="name">' not in inventory_html
+    assert '<h3 class="name">TEST-CRIT-HOST</h3>' in inventory_html
+    assert '<h3 class="name">TEST-HEALTHY-HOST</h3>' in inventory_html
+    assert (3, "TEST-CRIT-HOST") in inventory_headings
+    assert (3, "TEST-PHONE") in inventory_headings
+
+    style = inventory_html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert ".name{margin:0;font-size:inherit;font-weight:600;overflow-wrap:anywhere}" in style
+
+    security_html = client(records, security_db=db_path).get("/security", headers=HEADERS).text
+    security_headings = _assert_no_skipped_heading_levels(security_html)
+    assert '<span class="name">' not in security_html
+    assert (2, "TEST-PERSON") in security_headings
+    assert (4, "TEST-CRIT-HOST") in security_headings
+    assert (4, "TEST-SERVICE") in security_headings
+    assert (2, "Incident feed") in security_headings
+    assert (3, "TEST-OPEN-INCIDENT") in security_headings
+    assert (3, "TEST-CLOSED-INCIDENT") in security_headings
+    assert '<h4 class="name">TEST-CRIT-HOST</h4>' in security_html
+    assert '<h4 class="name">TEST-SERVICE</h4>' in security_html
+    assert '<h3 class="name">TEST-OPEN-INCIDENT</h3>' in security_html
+    assert '<h3 class="name">TEST-CLOSED-INCIDENT</h3>' in security_html
+
+    unconfigured_html = client([], security_db=None).get("/security", headers=HEADERS).text
+    assert _assert_no_skipped_heading_levels(unconfigured_html) == [(1, "Security")]
+
+    unavailable_html = (
+        client([], security_db=tmp_path / "missing.sqlite3").get("/security", headers=HEADERS).text
+    )
+    assert _assert_no_skipped_heading_levels(unavailable_html) == [(1, "Security")]
+
+    locked_html = client(records).get("/", headers={}).text
+    assert _assert_no_skipped_heading_levels(locked_html) == [(1, "Keep"), (2, "Sources")]
+
+
+def test_refusal_and_unavailable_pages_use_alert_role_exclusively(tmp_path):
+    records = _sample_records()
+    db_path = _populated_security_db(tmp_path)
+
+    refused = client(records).get("/", headers={})
+    assert refused.status_code == 403
+    assert '<div class="locked" role="alert">' in refused.text
+
+    unconfigured_auth = client(records, token="").get("/", headers=HEADERS)
+    assert unconfigured_auth.status_code == 403
+    assert '<div class="locked" role="alert">' in unconfigured_auth.text
+
+    unavailable = client([], security_db=tmp_path / "missing.sqlite3").get(
+        "/security", headers=HEADERS
+    )
+    assert unavailable.status_code == 503
+    assert '<p class="locked" role="alert">Security database unavailable.</p>' in unavailable.text
+
+    normal_inventory = client(records).get("/", headers=HEADERS).text
+    normal_security = client(records, security_db=db_path).get("/security", headers=HEADERS).text
+    assert 'role="alert"' not in normal_inventory
+    assert 'role="alert"' not in normal_security
+
+
+def test_status_and_empty_state_messages_use_status_role(tmp_path):
+    records = _sample_records()
+
+    filtered = client(records).get("/", params={"q": "no-such-device"}, headers=HEADERS).text
+    assert '<span role="status">Showing 0 of 7 devices (q: "no-such-device")</span>' in filtered
+    assert '<p class="sub" role="status">No devices match the current filters.</p>' in filtered
+
+    healthy_only = client(records).get("/", params={"q": "TEST-HEALTHY-HOST"}, headers=HEADERS).text
+    assert (
+        '<p class="sub" role="status">No devices needing attention match the current filters.</p>'
+        in healthy_only
+    )
+
+    unread = client([SourceRecord("Action1", SourceState.PENDING)]).get("/", headers=HEADERS).text
+    assert (
+        '<p class="sub" role="status">'
+        "No source has been read yet, so this list says nothing.</p>" in unread
+    )
+
+    nothing_flagged = (
+        client([ok_record(obs("TEST-CLEAN", vulns_critical=0))]).get("/", headers=HEADERS).text
+    )
+    assert (
+        '<p class="sub" role="status">Nothing flagged by the sources read so far.</p>'
+        in nothing_flagged
+    )
+
+    unconfigured_sec = client([], security_db=None).get("/security", headers=HEADERS).text
+    assert (
+        '<p class="sub" role="status">Security database is not configured.</p>' in unconfigured_sec
+    )
+
+    schema = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
+    empty_db = tmp_path / "empty.sqlite3"
+    with closing(sqlite3.connect(empty_db)) as db:
+        db.executescript(schema.read_text(encoding="ascii"))
+    empty_sec = client([], security_db=empty_db).get("/security", headers=HEADERS).text
+    assert '<p class="sub" role="status">No people recorded.</p>' in empty_sec
+    assert '<p class="sub" role="status">No matched incidents recorded.</p>' in empty_sec
+
+    closed_db = _populated_security_db(tmp_path)
+    with closing(sqlite3.connect(closed_db)) as db, db:
+        db.execute(
+            "UPDATE incidents SET state = 'done', state_checked_on = '2026-02-04' WHERE id = 1"
+        )
+    no_open_sec = client([], security_db=closed_db).get("/security", headers=HEADERS).text
+    assert '<p class="sub" role="status">No open incidents.</p>' in no_open_sec
