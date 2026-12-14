@@ -94,65 +94,140 @@ class _InventoryCache:
         self._valid_until: datetime | None = None
         self._device_index: security.DeviceIndex | None = None
 
-    def get_view(self, records: list[SourceRecord], generation: int, now: datetime) -> View:
-        with self._lock:
-            if (
-                self._generation == generation
-                and self._view is not None
-                and (self._valid_until is None or now < self._valid_until)
-            ):
-                return self._view
+    def _is_view_fresh(self, generation: int, now: datetime) -> bool:
+        if self._generation != generation or self._view is None:
+            return False
+        return self._valid_until is None or now < self._valid_until
 
-        view = build(records, now)
-        valid_until = _view_valid_until(records, now)
+    def _is_newer_generation(self, generation: int) -> bool:
+        return self._generation is None or generation > self._generation
 
+    def _cached_view(self, generation: int, now: datetime) -> View | None:
         with self._lock:
-            if self._generation is None or generation > self._generation:
+            return self._view if self._is_view_fresh(generation, now) else None
+
+    def _store_view(
+        self, generation: int, view: View, valid_until: datetime | None, now: datetime
+    ) -> None:
+        with self._lock:
+            if self._is_newer_generation(generation):
                 self._generation = generation
                 self._view = view
                 self._valid_until = valid_until
                 self._device_index = None
-            elif generation == self._generation and (
-                self._view is None or (self._valid_until is not None and now >= self._valid_until)
-            ):
+                return
+            if generation == self._generation and not self._is_view_fresh(generation, now):
                 self._view = view
                 self._valid_until = valid_until
+
+    def _cached_index_or_view(
+        self, generation: int
+    ) -> tuple[security.DeviceIndex | None, View | None]:
+        with self._lock:
+            if self._generation != generation:
+                return None, None
+            return self._device_index, self._view
+
+    def _store_index(
+        self,
+        generation: int,
+        index: security.DeviceIndex,
+        view: View | None = None,
+        valid_until: datetime | None = None,
+    ) -> None:
+        with self._lock:
+            if self._is_newer_generation(generation):
+                self._generation = generation
+                self._view = view
+                self._valid_until = valid_until
+                self._device_index = index
+                return
+            if generation != self._generation:
+                return
+            if view is not None and self._view is None:
+                self._view = view
+                self._valid_until = valid_until
+            if self._device_index is None:
+                self._device_index = index
+
+    def get_view(self, records: list[SourceRecord], generation: int, now: datetime) -> View:
+        cached = self._cached_view(generation, now)
+        if cached is not None:
+            return cached
+        view = build(records, now)
+        self._store_view(generation, view, _view_valid_until(records, now), now)
         return view
 
     def get_device_index(
         self, records: list[SourceRecord], generation: int, now: datetime
     ) -> security.DeviceIndex:
-        with self._lock:
-            if self._generation == generation:
-                if self._device_index is not None:
-                    return self._device_index
-                cached_view = self._view
-            else:
-                cached_view = None
-
-        if cached_view is None:
-            view = build(records, now)
-            valid_until = _view_valid_until(records, now)
-            index = security.index_devices(view)
-            with self._lock:
-                if self._generation is None or generation > self._generation:
-                    self._generation = generation
-                    self._view = view
-                    self._valid_until = valid_until
-                    self._device_index = index
-                elif generation == self._generation:
-                    if self._view is None:
-                        self._view = view
-                        self._valid_until = valid_until
-                    if self._device_index is None:
-                        self._device_index = index
+        cached_index, cached_view = self._cached_index_or_view(generation)
+        if cached_index is not None:
+            return cached_index
+        if cached_view is not None:
+            index = security.index_devices(cached_view)
+            self._store_index(generation, index)
             return index
-
-        index = security.index_devices(cached_view)
-        with self._lock:
-            if self._generation == generation and self._device_index is None:
-                self._device_index = index
+        view = build(records, now)
+        valid_until = _view_valid_until(records, now)
+        index = security.index_devices(view)
+        self._store_index(generation, index, view, valid_until)
         return index
+
+
+def _snapshot_runner(
+    runner: Runner,
+) -> tuple[list[SourceRecord], list[SourceFailure], int | None]:
+    snapshot_with_generation = getattr(runner, "snapshot_with_generation", None)
+    if callable(snapshot_with_generation):
+        return snapshot_with_generation()
+    records, failures = runner.snapshot()
+    return records, failures, None
+
+
+def _inventory_view(
+    cache: _InventoryCache,
+    records: list[SourceRecord],
+    generation: int | None,
+    now: datetime,
+) -> View:
+    if generation is None:
+        return build(records, now)
+    return cache.get_view(records, generation, now)
+
+
+def _load_security(
+    security_db: Path | None, runner: Runner, cache: _InventoryCache
+) -> security.Security | None:
+    if security_db is None:
+        return security.Security(configured=False)
+    now = datetime.now(UTC)
+    records, _, generation = _snapshot_runner(runner)
+    device_index = None if generation is None else cache.get_device_index(records, generation, now)
+    try:
+        return security.load(security_db, records, now, device_index=device_index)
+    except sqlite3.Error:
+        log.warning("Security database unavailable")
+        return None
+
+
+def _check_gate(gate: Gate, request: Request):
+    return gate.check(
+        request.client.host if request.client else None,
+        _single_header(request, "x-forwarded-for"),
+        _single_header(request, "x-keep-proxy-token"),
+    )
+
+
+def _refused_json(reason: str) -> JSONResponse:
+    log.info("refused reason=%s", reason)
+    return JSONResponse({"error": "not allowed", "reason": reason}, 403)
+
+
+def _readyz_response(runner: Runner) -> PlainTextResponse:
+    if runner.thread.is_alive():
+        return PlainTextResponse("ok")
+    return PlainTextResponse("collector stopped", 503)
 
 
 def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -> FastAPI:
@@ -160,19 +235,6 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
     app.add_middleware(GZipMiddleware, minimum_size=GZIP_MINIMUM_SIZE)
     app.add_middleware(_SecurityHeadersMiddleware)
     cache = _InventoryCache()
-    snapshot_with_generation = getattr(runner, "snapshot_with_generation", None)
-    has_generation = callable(snapshot_with_generation)
-
-    def snapshot() -> tuple[list[SourceRecord], list[SourceFailure], int | None]:
-        if has_generation:
-            return snapshot_with_generation()
-        records, failures = runner.snapshot()
-        return records, failures, None
-
-    def inventory_view(records: list[SourceRecord], generation: int | None, now: datetime) -> View:
-        if generation is None:
-            return build(records, now)
-        return cache.get_view(records, generation, now)
 
     @app.get("/livez")
     def livez() -> PlainTextResponse:
@@ -180,70 +242,44 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
 
     @app.get("/readyz")
     def readyz() -> PlainTextResponse:
-        alive = runner.thread.is_alive()
-        return PlainTextResponse("ok" if alive else "collector stopped", 200 if alive else 503)
-
-    def who(request: Request):
-        return gate.check(
-            request.client.host if request.client else None,
-            _single_header(request, "x-forwarded-for"),
-            _single_header(request, "x-keep-proxy-token"),
-        )
-
-    def refused(reason: str) -> JSONResponse:
-        log.info("refused reason=%s", reason)
-        return JSONResponse({"error": "not allowed", "reason": reason}, 403)
-
-    def security_data() -> security.Security | None:
-        if security_db is None:
-            return security.Security(configured=False)
-        now = datetime.now(UTC)
-        records, _, generation = snapshot()
-        device_index = (
-            None if generation is None else cache.get_device_index(records, generation, now)
-        )
-        try:
-            return security.load(security_db, records, now, device_index=device_index)
-        except sqlite3.Error:
-            log.warning("Security database unavailable")
-            return None
+        return _readyz_response(runner)
 
     @app.get("/api/v1/devices")
     def api_devices(request: Request) -> JSONResponse:
-        verdict = who(request)
+        verdict = _check_gate(gate, request)
         if verdict.identity is None:
-            return refused(verdict.reason)
+            return _refused_json(verdict.reason)
         now = datetime.now(UTC)
-        records, _, generation = snapshot()
-        return JSONResponse(api.devices(inventory_view(records, generation, now)))
+        records, _, generation = _snapshot_runner(runner)
+        return JSONResponse(api.devices(_inventory_view(cache, records, generation, now)))
 
     @app.get("/api/v1/sources")
     def api_sources(request: Request) -> JSONResponse:
-        verdict = who(request)
+        verdict = _check_gate(gate, request)
         if verdict.identity is None:
-            return refused(verdict.reason)
+            return _refused_json(verdict.reason)
         records, _ = runner.snapshot()
         return JSONResponse(api.sources(records))
 
     @app.get("/api/v1/security")
     def api_security(request: Request) -> JSONResponse:
-        verdict = who(request)
+        verdict = _check_gate(gate, request)
         if verdict.identity is None:
-            return refused(verdict.reason)
-        data = security_data()
+            return _refused_json(verdict.reason)
+        data = _load_security(security_db, runner, cache)
         if data is None:
             return JSONResponse({"error": "Security database unavailable"}, 503)
         return JSONResponse(api.security(data))
 
     @app.get("/security", response_class=HTMLResponse)
     def security_index(request: Request) -> HTMLResponse:
-        verdict = who(request)
+        verdict = _check_gate(gate, request)
         if verdict.identity is None:
             log.info("refused reason=%s", verdict.reason)
             return HTMLResponse(
                 locked_page(verdict.reason, gate.missing, [], datetime.now(UTC)), 403
             )
-        data = security_data()
+        data = _load_security(security_db, runner, cache)
         return HTMLResponse(security_page(data), 503 if data is None else 200)
 
     @app.get("/", response_class=HTMLResponse)
@@ -254,14 +290,14 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
         source: str = "",
     ) -> HTMLResponse:
         now = datetime.now(UTC)
-        records, failures, generation = snapshot()
-        verdict = who(request)
+        records, failures, generation = _snapshot_runner(runner)
+        verdict = _check_gate(gate, request)
         if verdict.identity is None:
             log.info("refused reason=%s", verdict.reason)
             return HTMLResponse(locked_page(verdict.reason, gate.missing, records, now), 403)
         return HTMLResponse(
             inventory_page(
-                inventory_view(records, generation, now),
+                _inventory_view(cache, records, generation, now),
                 records,
                 failures,
                 verdict.identity,

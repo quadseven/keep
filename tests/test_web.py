@@ -709,6 +709,48 @@ def _client_with_runner(runner, *, security_db: Path | None = None) -> TestClien
     return TestClient(app, client=("127.0.0.1", 5000))
 
 
+def _install_build_spies(monkeypatch) -> dict[str, int]:
+    counts = {"web_builds": 0, "security_builds": 0, "index_calls": 0}
+    real_web_build = web_module.build
+    real_security_build = security_module.build
+    real_index_devices = security_module.index_devices
+
+    def spy_web_build(records, now):
+        counts["web_builds"] += 1
+        return real_web_build(records, now)
+
+    def spy_security_build(records, now):
+        counts["security_builds"] += 1
+        return real_security_build(records, now)
+
+    def spy_index_devices(view):
+        counts["index_calls"] += 1
+        return real_index_devices(view)
+
+    monkeypatch.setattr(web_module, "build", spy_web_build)
+    monkeypatch.setattr(security_module, "build", spy_security_build)
+    monkeypatch.setattr(security_module, "index_devices", spy_index_devices)
+    return counts
+
+
+def _assert_generation_endpoints(
+    web: TestClient, expected_name: str, expected_critical: int
+) -> None:
+    for _ in range(2):
+        assert expected_name in web.get("/", headers=HEADERS).text
+        assert (
+            web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]["name"]
+            == expected_name
+        )
+        assert expected_name in web.get("/security", headers=HEADERS).text
+        sec_payload = web.get("/api/v1/security", headers=HEADERS).json()
+        device = sec_payload["people"][0]["devices"][0]
+        assert (device["name"], device["readings"][0]["updates_critical"]) == (
+            expected_name,
+            expected_critical,
+        )
+
+
 def test_real_runner_caches_inventory_view_and_device_index_per_generation(monkeypatch, tmp_path):
     db_path = _security_db_with_owner(tmp_path)
     collector = _SequenceCollector(
@@ -719,64 +761,15 @@ def test_real_runner_caches_inventory_view_and_device_index_per_generation(monke
     )
     runner = Runner([collector], 60)
     runner.collect_once()
-
-    web_builds = 0
-    security_builds = 0
-    index_calls = 0
-    real_web_build = web_module.build
-    real_security_build = security_module.build
-    real_index_devices = security_module.index_devices
-
-    def spy_web_build(records, now):
-        nonlocal web_builds
-        web_builds += 1
-        return real_web_build(records, now)
-
-    def spy_security_build(records, now):
-        nonlocal security_builds
-        security_builds += 1
-        return real_security_build(records, now)
-
-    def spy_index_devices(view):
-        nonlocal index_calls
-        index_calls += 1
-        return real_index_devices(view)
-
-    monkeypatch.setattr(web_module, "build", spy_web_build)
-    monkeypatch.setattr(security_module, "build", spy_security_build)
-    monkeypatch.setattr(security_module, "index_devices", spy_index_devices)
-
+    counts = _install_build_spies(monkeypatch)
     web = _client_with_runner(runner, security_db=db_path)
 
-    for _ in range(2):
-        assert "TEST-GEN-1" in web.get("/", headers=HEADERS).text
-        assert web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]["name"] == (
-            "TEST-GEN-1"
-        )
-        assert "TEST-GEN-1" in web.get("/security", headers=HEADERS).text
-        sec_payload = web.get("/api/v1/security", headers=HEADERS).json()
-        assert sec_payload["people"][0]["devices"][0]["name"] == "TEST-GEN-1"
-        assert sec_payload["people"][0]["devices"][0]["readings"][0]["updates_critical"] == 2
-
-    assert web_builds == 1
-    assert security_builds == 0
-    assert index_calls == 1
+    _assert_generation_endpoints(web, "TEST-GEN-1", 2)
+    assert counts == {"web_builds": 1, "security_builds": 0, "index_calls": 1}
 
     runner.collect_once()
-
-    for _ in range(2):
-        assert "TEST-GEN-2" in web.get("/", headers=HEADERS).text
-        assert web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]["name"] == (
-            "TEST-GEN-2"
-        )
-        assert "TEST-GEN-2" in web.get("/security", headers=HEADERS).text
-        sec_payload = web.get("/api/v1/security", headers=HEADERS).json()
-        assert sec_payload["people"][0]["devices"][0]["name"] == "TEST-GEN-2"
-        assert sec_payload["people"][0]["devices"][0]["readings"][0]["updates_critical"] == 7
-
-    assert web_builds == 2
-    assert security_builds == 0
-    assert index_calls == 2
+    _assert_generation_endpoints(web, "TEST-GEN-2", 7)
+    assert counts == {"web_builds": 2, "security_builds": 0, "index_calls": 2}
 
 
 def test_offline_last_seen_rollover_rebuilds_view_but_keeps_security_device_index(
@@ -808,52 +801,31 @@ def test_offline_last_seen_rollover_rebuilds_view_but_keeps_security_device_inde
         def now(cls, tz=None):
             return cls.current
 
-    web_builds = 0
-    index_calls = 0
-    real_web_build = web_module.build
-    real_index_devices = security_module.index_devices
-
-    def spy_web_build(records, now):
-        nonlocal web_builds
-        web_builds += 1
-        return real_web_build(records, now)
-
-    def spy_index_devices(view):
-        nonlocal index_calls
-        index_calls += 1
-        return real_index_devices(view)
-
     monkeypatch.setattr(web_module, "datetime", FakeDatetime)
-    monkeypatch.setattr(web_module, "build", spy_web_build)
-    monkeypatch.setattr(security_module, "index_devices", spy_index_devices)
-
+    counts = _install_build_spies(monkeypatch)
     web = _client_with_runner(runner, security_db=db_path)
 
-    page_day0 = web.get("/", headers=HEADERS).text
-    assert "Offline, last seen today" in page_day0
+    assert "Offline, last seen today" in web.get("/", headers=HEADERS).text
     assert web.get("/api/v1/security", headers=HEADERS).status_code == 200
-    assert web_builds == 1
-    assert index_calls == 1
+    assert counts == {"web_builds": 1, "security_builds": 0, "index_calls": 1}
 
     FakeDatetime.current = last_seen + timedelta(days=1) - timedelta(seconds=1)
     assert "Offline, last seen today" in web.get("/", headers=HEADERS).text
-    assert web_builds == 1
+    assert counts["web_builds"] == 1
 
     FakeDatetime.current = last_seen + timedelta(days=1)
-    page_day1 = web.get("/", headers=HEADERS).text
-    assert "Offline, last seen 1 day ago" in page_day1
-    assert web_builds == 2
-
+    assert "Offline, last seen 1 day ago" in web.get("/", headers=HEADERS).text
     api_devices_day1 = web.get("/api/v1/devices", headers=HEADERS).json()
-    assert (
-        api_devices_day1["devices"][0]["findings"][0]["summary"] == "Offline, last seen 1 day ago"
-    )
-    assert web_builds == 2
-
     sec_payload = web.get("/api/v1/security", headers=HEADERS).json()
-    assert sec_payload["people"][0]["devices"][0]["name"] == "TEST-OFFLINE"
-    assert web_builds == 2
-    assert index_calls == 1
+    assert (
+        api_devices_day1["devices"][0]["findings"][0]["summary"],
+        sec_payload["people"][0]["devices"][0]["name"],
+        counts,
+    ) == (
+        "Offline, last seen 1 day ago",
+        "TEST-OFFLINE",
+        {"web_builds": 2, "security_builds": 0, "index_calls": 1},
+    )
 
 
 def test_fake_runner_without_snapshot_with_generation_falls_back_to_direct_build(monkeypatch):

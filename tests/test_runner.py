@@ -379,45 +379,52 @@ def test_snapshot_returns_isolated_copies():
     assert len(fresh_failures) == 1
 
 
-def test_generation_increments_on_success_failure_crash_and_unconfigured():
-    collector = Fake([["reading-1"], SourceError("timed out"), RuntimeError("boom")])
+def test_generation_increments_on_unconfigured_and_success():
+    collector = Fake([["reading-1"]])
     runner = Runner([collector], 60)
 
     records, failures, generation = runner.snapshot_with_generation()
-    assert generation == 0
-    assert records[0].state is SourceState.PENDING
-    assert not failures
+    assert (generation, records[0].state, failures) == (0, SourceState.PENDING, [])
 
     collector.needed = ["KEEP_FAKE_KEY"]
     runner.collect_once()
     records, failures, generation = runner.snapshot_with_generation()
-    assert generation == 1
-    assert records[0].state is SourceState.NOT_CONFIGURED
-    assert not failures
+    assert (generation, records[0].state, failures) == (1, SourceState.NOT_CONFIGURED, [])
 
     collector.needed = []
     runner.collect_once()
     records, failures, generation = runner.snapshot_with_generation()
-    assert generation == 2
-    assert records[0].state is SourceState.OK
-    assert records[0].observations == ["reading-1"]
+    assert (generation, records[0].state, records[0].observations) == (
+        2,
+        SourceState.OK,
+        ["reading-1"],
+    )
+
+
+def test_generation_increments_on_source_error_and_crash():
+    collector = Fake([SourceError("timed out"), RuntimeError("boom")])
+    runner = Runner([collector], 60)
 
     runner.collect_once()
     records, failures, generation = runner.snapshot_with_generation()
-    assert generation == 3
-    assert records[0].state is SourceState.FAILED
-    assert len(failures) == 1
+    assert (generation, records[0].state, len(failures)) == (1, SourceState.FAILED, 1)
 
     runner.collect_once()
     records, failures, generation = runner.snapshot_with_generation()
-    assert generation == 4
-    assert records[0].state is SourceState.FAILED
+    assert (generation, records[0].state, len(failures)) == (2, SourceState.FAILED, 2)
     assert records[0].reason == "collector error: RuntimeError"
-    assert len(failures) == 2
 
+
+def test_snapshot_with_generation_returns_isolated_copies():
+    collector = Fake([SourceError("timed out")])
+    runner = Runner([collector], 60)
+    runner.collect_once()
+
+    records, failures, generation = runner.snapshot_with_generation()
     records[0].state = SourceState.OK
     failures.clear()
+
     fresh_records, fresh_failures, fresh_generation = runner.snapshot_with_generation()
-    assert fresh_generation == 4
+    assert fresh_generation == generation == 1
     assert fresh_records[0].state is SourceState.FAILED
-    assert len(fresh_failures) == 2
+    assert len(fresh_failures) == 1
