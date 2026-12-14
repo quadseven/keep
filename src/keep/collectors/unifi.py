@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import quote
 
 from keep.collectors import Fetch
-from keep.collectors.parse import mac, serial, text
+from keep.collectors.parse import mac, mac_address, serial, text
 from keep.model import Kind, Observation, SourceError
 from keep.net import fetch_json
 
@@ -29,10 +29,15 @@ def _data(document: Any, what: str) -> list[dict[str, Any]]:
 
 
 def _mac(item: dict[str, Any], what: str) -> str:
-    address = mac(item.get("mac"))
+    address = mac_address(item.get("mac"))
     if address is None:
         raise SourceError(f"malformed payload: {what} mac")
     return address
+
+
+def _join_macs(address: str) -> tuple[str, ...]:
+    joinable = mac(address)
+    return (joinable,) if joinable is not None else ()
 
 
 def _epoch(value: Any) -> datetime | None:
@@ -103,7 +108,7 @@ class UnifiCollector:
             name=text(item.get("name")) or model or address,
             detail=" ".join(part for part in (model, version) if part) or None,
             serial=serial(item.get("serial")),
-            macs=(address,),
+            macs=_join_macs(address),
             online=online,
             last_seen=_epoch(item.get("last_seen")),
             firmware_pending=upgradable if isinstance(upgradable, bool) else None,
@@ -120,7 +125,7 @@ class UnifiCollector:
             kind=Kind.CLIENT,
             name=text(item.get("name")) or text(item.get("hostname")) or address,
             detail=_client_detail(item, default="wireless"),
-            macs=(address,),
+            macs=_join_macs(address),
             online=True,
             last_seen=_epoch(item.get("last_seen")),
         )
@@ -133,7 +138,7 @@ class UnifiCollector:
             kind=Kind.CLIENT,
             name=text(item.get("name")) or text(item.get("hostname")) or address,
             detail=_client_detail(item),
-            macs=(address,),
+            macs=_join_macs(address),
             online=False,
             last_seen=_epoch(item.get("last_seen")),
         )
@@ -161,8 +166,9 @@ class UnifiCollector:
 
         known_observations: list[Observation] = []
         for item in known_clients:
-            # parse.mac() validates MAC syntax and rejects all-zero, broadcast, and multicast.
-            address = mac(item.get("mac"))
+            # parse.mac_address() validates MAC syntax and rejects all-zero, broadcast, and
+            # multicast, while keeping locally administered client MACs visible as references.
+            address = mac_address(item.get("mac"))
             if address is None or address in seen_macs:
                 continue
             seen_macs.add(address)
