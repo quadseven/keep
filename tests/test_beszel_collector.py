@@ -10,7 +10,6 @@ from keep.net import CONNECT_TIMEOUT, TOTAL_TIMEOUT, Limits, fetch_json
 from keep.runner import Runner
 
 BASE = "https://192.0.2.20:8090"
-TOKEN = "TEST-BESZEL-TOKEN"
 
 
 def system(
@@ -31,7 +30,7 @@ def system(
                 "os": 0,
                 "k": "6.8.0-test",
                 "v": "0.0.1-test",
-                "m": "Test CPU 8-Core",
+                "m": "Test CPU (test fixture)",
             }
             if info is None
             else info
@@ -65,7 +64,7 @@ def api(*pages):
 
 
 def collector(fetch, cert_pem="TEST-CA-PEM"):
-    return BeszelCollector(BASE, TOKEN, cert_pem, fetch=fetch)
+    return BeszelCollector(BASE, "TEST-TOKEN", cert_pem, fetch=fetch)
 
 
 def test_fake_fetch_matches_fetch_json_signature():
@@ -84,13 +83,13 @@ def test_missing_config_is_named():
         "KEEP_BESZEL_TOKEN",
     ]
     assert BeszelCollector(BASE, "   ").missing() == ["KEEP_BESZEL_TOKEN"]
-    assert BeszelCollector("   ", TOKEN).missing() == ["KEEP_BESZEL_BASE_URL"]
-    assert BeszelCollector(BASE, TOKEN).missing() == []
+    assert BeszelCollector("   ", "TEST-TOKEN").missing() == ["KEEP_BESZEL_BASE_URL"]
+    assert BeszelCollector(BASE, "TEST-TOKEN").missing() == []
 
 
 def test_repr_redacts_token():
-    rendered = repr(BeszelCollector(BASE, TOKEN, "TEST-CA-PEM"))
-    assert TOKEN not in rendered
+    rendered = repr(BeszelCollector(BASE, "TEST-TOKEN", "TEST-CA-PEM"))
+    assert "TEST-TOKEN" not in rendered
     assert "***" in rendered
     assert "token=None" in repr(BeszelCollector(BASE, None))
 
@@ -108,7 +107,7 @@ def test_repr_redacts_token():
 def test_invalid_base_url_fails_closed(bad_url):
     fetch = api(page_doc([system()]))
     with pytest.raises(SourceError, match="^invalid base URL$"):
-        BeszelCollector(bad_url, TOKEN, fetch=fetch).collect()
+        BeszelCollector(bad_url, "TEST-TOKEN", fetch=fetch).collect()
     assert fetch.calls == []
 
 
@@ -129,7 +128,7 @@ def test_it_reads_an_up_system():
 
     assert (obs.source, obs.kind) == ("Beszel", Kind.COMPUTER)
     assert (obs.ref, obs.name) == ("TEST-SYS-0001", "host-1.example")
-    assert obs.detail == "Linux, 6.8.0-test, 0.0.1-test, Test CPU 8-Core"
+    assert obs.detail == "Linux, 6.8.0-test, 0.0.1-test, Test CPU (test fixture)"
     assert obs.online is True
     assert obs.last_seen == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
@@ -143,7 +142,7 @@ def test_it_reads_a_down_system_with_fallbacks():
                     system_id=None,
                     status="down",
                     updated="2026-01-02T05:06:07+02:00",
-                    info={"os": "Test Linux 24.04", "k": "", "v": "0.0.2-test"},
+                    info={"os": "Test OS (test fixture)", "k": "", "v": "0.0.2-test"},
                 )
             ]
         )
@@ -151,7 +150,7 @@ def test_it_reads_a_down_system_with_fallbacks():
     (obs,) = collector(fetch).collect()
 
     assert obs.ref == "host-2.example"
-    assert obs.detail == "Test Linux 24.04, 0.0.2-test"
+    assert obs.detail == "Test OS (test fixture), 0.0.2-test"
     assert obs.online is False
     assert obs.last_seen == datetime(2026, 1, 2, 3, 6, 7, tzinfo=UTC)
 
@@ -191,7 +190,7 @@ def test_it_sends_headers_trust_pem_and_limits():
     assert fetch.calls == [
         (
             expected_url,
-            {"Authorization": f"Bearer {TOKEN}", "Accept": "application/json"},
+            {"Authorization": "Bearer TEST-TOKEN", "Accept": "application/json"},
             "TEST-CA-PEM",
             expected_limits,
         )
