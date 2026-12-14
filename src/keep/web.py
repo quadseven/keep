@@ -140,7 +140,12 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
         return HTMLResponse(security_page(data), 503 if data is None else 200)
 
     @app.get("/", response_class=HTMLResponse)
-    def index(request: Request) -> HTMLResponse:
+    def index(
+        request: Request,
+        q: str = "",
+        severity: str = "",
+        source: str = "",
+    ) -> HTMLResponse:
         now = datetime.now(UTC)
         records, failures = runner.snapshot()
         verdict = who(request)
@@ -148,7 +153,16 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
             log.info("refused reason=%s", verdict.reason)
             return HTMLResponse(locked_page(verdict.reason, gate.missing, records, now), 403)
         return HTMLResponse(
-            inventory_page(build(records, now), records, failures, verdict.identity, now)
+            inventory_page(
+                build(records, now),
+                records,
+                failures,
+                verdict.identity,
+                now,
+                query=q,
+                severity=severity,
+                source=source,
+            )
         )
 
     return app
