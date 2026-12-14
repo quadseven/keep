@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import pytest
 
 from keep import inventory
+from keep import runner as runner_mod
 from keep.model import Kind, Observation, SourceError, SourceRecord, SourceState
 from keep.runner import FAILURES_KEPT, Runner
 
@@ -710,3 +711,110 @@ def test_cache_write_error_logs_warning_without_failing_collection(tmp_path, cap
     assert record.observations == obs
     assert not failures
     assert "cache_save_failed" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("value", "required", "match"),
+    [
+        (None, True, "missing required timestamp"),
+        (123, True, "timestamp must be a string"),
+        (123, False, "timestamp must be a string"),
+    ],
+)
+def test_parse_dt_rejects_missing_required_and_non_string(value, required, match):
+    with pytest.raises(ValueError, match=match):
+        runner_mod._parse_dt(value, required=required)
+
+
+@pytest.mark.parametrize(
+    ("validator", "data", "key", "match"),
+    [
+        (runner_mod._req_str, {"name": 123}, "name", "name must be a string"),
+        (runner_mod._opt_str, {"detail": 123}, "detail", "detail must be a string or null"),
+        (runner_mod._opt_bool, {"online": "yes"}, "online", "online must be a boolean or null"),
+    ],
+)
+def test_field_validators_reject_invalid_types(validator, data, key, match):
+    with pytest.raises(ValueError, match=match):
+        validator(data, key)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "00:00:5e:00:53:01",
+        ["00:00:5e:00:53:01", 123],
+    ],
+)
+def test_parse_macs_rejects_non_list_and_non_string_items(value):
+    with pytest.raises(ValueError, match="macs must be a list of strings"):
+        runner_mod._parse_macs(value)
+
+
+def test_deserialize_observation_rejects_non_dict():
+    with pytest.raises(ValueError, match="observation must be an object"):
+        runner_mod._deserialize_observation("not-a-dict", "unifi")
+
+
+def test_deserialize_observation_rejects_none_observed_at(monkeypatch):
+    monkeypatch.setattr(runner_mod, "_parse_dt", lambda value, *, required: None)
+    raw = {"source": "Fake", "observed_at": "2026-06-01T12:00:00+00:00"}
+    with pytest.raises(ValueError, match="observed_at is required"):
+        runner_mod._deserialize_observation(raw, "Fake")
+
+
+def test_serialize_snapshot_skips_empty_records():
+    ts = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    records = {
+        "Empty": SourceRecord(name="Empty"),
+        "Populated": SourceRecord(name="Populated", last_success=ts, observations=[]),
+    }
+    payload = runner_mod._serialize_snapshot(records)
+    assert "Empty" not in payload["sources"]
+    assert payload["sources"]["Populated"]["last_success"] == ts.isoformat()
+
+
+def test_deserialize_source_rejects_non_list_observations():
+    with pytest.raises(ValueError, match="observations must be a list"):
+        runner_mod._deserialize_source("Fake", {"last_success": None, "observations": "bad"})
+
+
+def test_deserialize_snapshot_rejects_non_string_source_key():
+    with pytest.raises(ValueError, match="source name must be a string"):
+        runner_mod._deserialize_snapshot({"version": 1, "sources": {123: {}}})
+
+
+def test_load_cache_returns_early_when_cache_path_is_none():
+    runner = Runner([Fake([])], 60)
+    runner._load_cache()
+    [record], failures = runner.snapshot()
+    assert record.state is SourceState.PENDING
+    assert record.observations == []
+    assert record.last_success is None
+    assert not failures
+
+
+def test_load_cache_skips_unknown_and_empty_source_entries(tmp_path):
+    cache_path = tmp_path / "snapshot.json"
+    payload = {
+        "version": 1,
+        "sources": {
+            "Unknown": {
+                "last_success": "2026-06-01T12:00:00+00:00",
+                "observations": [],
+            },
+            "Fake": {
+                "last_success": None,
+                "observations": [],
+            },
+        },
+    }
+    cache_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    runner = Runner([Fake([])], 60, cache_path=cache_path)
+    [record], failures = runner.snapshot()
+    assert record.state is SourceState.PENDING
+    assert record.reason is None
+    assert record.observations == []
+    assert record.last_success is None
+    assert not failures

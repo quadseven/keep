@@ -214,18 +214,33 @@ def _finding_link(finding: Finding, summary_html: str, device_name: str) -> str:
     return f'<a href="{escape(finding.link)}" rel="noreferrer"{aria_attr}>{summary_html}</a>'
 
 
+def _finding_row(
+    finding: Finding,
+    device_name: str,
+    offline_seen: dict[tuple[str, str | None], list[datetime]] | None = None,
+) -> str:
+    label = SEVERITY_LABELS[finding.severity]
+    summary = (
+        _finding_summary(finding, offline_seen)
+        if offline_seen is not None
+        else escape(finding.summary)
+    )
+    summary = _finding_link(finding, summary, device_name)
+    return f'<li><span class="pill {label}">{label}</span> {summary}</li>'
+
+
+def _gap_row(gap: str) -> str:
+    return f'<li class="meta">Unknown: {escape(gap)}</li>'
+
+
 def _device(device: Device, now: datetime) -> str:
     kinds = ", ".join(sorted(kind.value for kind in device.kinds if kind is not Kind.CLIENT))
     meta = _join_meta(
         escape(part) for part in (kinds, device.detail, ", ".join(device.sources)) if part
     )
     offline_seen = _offline_last_seen_map(device, now)
-    rows = []
-    for finding in device.findings:
-        label = SEVERITY_LABELS[finding.severity]
-        summary = _finding_link(finding, _finding_summary(finding, offline_seen), device.name)
-        rows.append(f'<li><span class="pill {label}">{label}</span> {summary}</li>')
-    rows.extend(f'<li class="meta">Unknown: {escape(gap)}</li>' for gap in device.gaps)
+    rows = [_finding_row(finding, device.name, offline_seen) for finding in device.findings]
+    rows.extend(_gap_row(gap) for gap in device.gaps)
     body = f'<ul role="list">{"".join(rows)}</ul>' if rows else ""
     return (
         f'<article class="dev"><div class="top"><h3 class="name">{escape(device.name)}</h3>'
@@ -520,10 +535,10 @@ def _control(control: Control) -> str:
     )
 
 
-def _device_reading(reading: DeviceReading) -> str:
+def _device_reading(reading: DeviceReading, now: datetime) -> str:
     source = escape(reading.source)
     state = escape(reading.source_state.value)
-    observed = _time_moment(reading.observed_at, reading.observed_at.isoformat())
+    observed = _time_age(reading.observed_at, now)
     parts = [f'<li><span class="meta">{source} ({state}), read {observed}</span><ul role="list">']
     if reading.kind is Kind.COMPUTER:
         parts.extend(
@@ -539,11 +554,16 @@ def _device_reading(reading: DeviceReading) -> str:
     return "".join(parts) + "</ul></li>"
 
 
-def _device_security(device: DeviceSecurity) -> str:
-    readings = "".join(_device_reading(reading) for reading in device.readings)
+def _device_security(device: DeviceSecurity, now: datetime) -> str:
+    findings = "".join(_finding_row(finding, device.name) for finding in device.findings)
+    readings = "".join(_device_reading(reading, now) for reading in device.readings)
+    gaps = "".join(_gap_row(gap) for gap in device.unknown)
     return (
-        f'<li><h4 class="name">{escape(device.name)}</h4><ul role="list">'
+        f'<li><div class="top"><h4 class="name">{escape(device.name)}</h4>'
+        f'<span class="meta">{escape(device.status)}</span></div><ul role="list">'
+        f"{findings}"
         f"{readings or '<li>No device reading available.</li>'}"
+        f"{gaps}"
         f"<li>Antivirus: {_known(device.av_status)}</li>"
         f"<li>OS support: {_known(device.os_support)}</li></ul></li>"
     )
@@ -568,12 +588,12 @@ def _latest_breach(breach: Breach) -> str:
     return "Unknown"
 
 
-def _posture(person: Person) -> str:
+def _posture(person: Person, now: datetime) -> str:
     breach = person.breach
     latest = _latest_breach(breach)
     last_checked = _time_date(breach.checked_on) if breach.checked_on else "Unknown"
     controls = "".join(_control(control) for control in person.controls)
-    devices = "".join(_device_security(device) for device in person.devices)
+    devices = "".join(_device_security(device, now) for device in person.devices)
     accounts = "".join(_crypto_account(account) for account in person.crypto_accounts)
     return (
         f'<article class="dev"><h2>{escape(person.name)}</h2>'
@@ -651,7 +671,7 @@ def _security_summary(data: Security, open_incidents: int) -> str:
     return f'<section class="src" aria-label="Security triage summary">{cards}</section>'
 
 
-def security_page(data: Security | None) -> str:
+def security_page(data: Security | None, now: datetime) -> str:
     nav = _header("/security")
     heading = "<h1>Security</h1>"
     if data is None:
@@ -669,7 +689,7 @@ def security_page(data: Security | None) -> str:
     open_incidents = [incident for incident in data.incidents if incident.state == "open"]
     closed_incidents = [incident for incident in data.incidents if incident.state != "open"]
     summary = _security_summary(data, len(open_incidents))
-    people = "".join(_posture(person) for person in data.people)
+    people = "".join(_posture(person, now) for person in data.people)
     if not data.incidents:
         feed = '<p class="sub" role="status">No matched incidents recorded.</p>'
     else:
