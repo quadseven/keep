@@ -479,6 +479,29 @@ def test_vendor_incident_join_uses_service_accounts_index(security_with_incident
     assert "idx_service_accounts_service_id" in plan
 
 
+def test_load_returns_unconfigured_security_when_path_is_none(monkeypatch):
+    def fail_build(*args, **kwargs):
+        raise AssertionError("inventory.build should not run when path is None")
+
+    monkeypatch.setattr(security, "build", fail_build)
+
+    empty_result = security.load(None, [], NOW)
+    assert empty_result == security.Security(configured=False)
+    assert empty_result.configured is False
+    assert empty_result.people == []
+    assert empty_result.incidents == []
+
+    indexed_result = security.load(
+        None,
+        [ok_record(obs("TEST-HOST", ref="TEST-ENDPOINT-1"))],
+        NOW,
+        device_index={},
+    )
+    assert indexed_result == security.Security(configured=False)
+    assert indexed_result.people == []
+    assert indexed_result.incidents == []
+
+
 def test_load_reuses_supplied_device_index_and_matches_standalone_output(monkeypatch, security_db):
     with closing(sqlite3.connect(security_db)) as db:
         db.executescript("""
