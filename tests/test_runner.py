@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 import pytest
 
 from keep import inventory
-from keep.model import Kind, Observation, SourceError, SourceState
+from keep.model import Kind, Observation, SourceError, SourceRecord, SourceState
 from keep.runner import FAILURES_KEPT, Runner
 
 
@@ -488,82 +488,106 @@ def test_snapshot_cache_round_trips_all_observation_fields(tmp_path):
     first = Runner([Fake([expected])], 60, cache_path=cache_path)
     first.collect_once()
     [saved_record], _ = first.snapshot()
-    assert cache_path.exists()
-    assert [p.name for p in tmp_path.iterdir()] == ["snapshot.json"]
+    assert list(tmp_path.iterdir()) == [cache_path]
 
     restarted = Runner([Fake([])], 60, cache_path=cache_path)
     [restored], failures = restarted.snapshot()
     assert not failures
-    assert restored.state is not SourceState.OK
-    assert restored.reason == "cached reading; awaiting live poll"
-    assert restored.last_success == saved_record.last_success
-    assert restored.last_attempt is None
-    assert restored.observations == expected
+    assert restored == SourceRecord(
+        name="Fake",
+        state=SourceState.PENDING,
+        observations=expected,
+        last_success=saved_record.last_success,
+        last_attempt=None,
+        reason="cached reading; awaiting live poll",
+    )
     assert isinstance(restored.observations[0].macs, tuple)
     assert restored.observations[0].updates_critical == 0
     assert restored.observations[0].updates_other is None
 
 
-def test_restored_snapshot_is_fail_closed_until_live_poll_succeeds(tmp_path):
+def _fail_closed_observations() -> list[Observation]:
+    observed = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    return [
+        Observation(
+            source="Fake",
+            ref="ep-clean",
+            observed_at=observed,
+            kind=Kind.COMPUTER,
+            name="clean.example",
+            serial="TEST-SERIAL-0010",
+            machine_id="TEST-MID-0010",
+            macs=("00:00:5e:00:53:20",),
+            online=True,
+            last_seen=observed,
+            updates_critical=0,
+            updates_other=0,
+            vulns_critical=0,
+            vulns_other=0,
+            reboot_required=False,
+        ),
+        Observation(
+            source="Fake",
+            ref="ep-attn",
+            observed_at=observed,
+            kind=Kind.COMPUTER,
+            name="attn.example",
+            serial="TEST-SERIAL-0011",
+            machine_id="TEST-MID-0011",
+            macs=("00:00:5e:00:53:21",),
+            online=True,
+            last_seen=observed,
+            updates_critical=1,
+            updates_other=0,
+            vulns_critical=0,
+            vulns_other=0,
+            reboot_required=False,
+        ),
+    ]
+
+
+def _seed_fail_closed_cache(cache_path):
+    observations = _fail_closed_observations()
+    first = Runner([Fake([observations])], 60, cache_path=cache_path)
+    first.collect_once()
+    return Runner([Fake([observations])], 60, cache_path=cache_path)
+
+
+def _has_stale_gap(device) -> bool:
+    return any("stale" in gap for gap in device.gaps)
+
+
+def test_restored_snapshot_is_fail_closed_before_live_poll(tmp_path):
     cache_path = tmp_path / "snapshot.json"
     now = datetime(2026, 6, 1, 12, 5, tzinfo=UTC)
-    clean_computer = Observation(
-        source="Fake",
-        ref="ep-clean",
-        observed_at=datetime(2026, 6, 1, 12, 0, tzinfo=UTC),
-        kind=Kind.COMPUTER,
-        name="clean.example",
-        serial="TEST-SERIAL-0010",
-        machine_id="TEST-MID-0010",
-        macs=("00:00:5e:00:53:20",),
-        online=True,
-        last_seen=datetime(2026, 6, 1, 12, 0, tzinfo=UTC),
-        updates_critical=0,
-        updates_other=0,
-        vulns_critical=0,
-        vulns_other=0,
-        reboot_required=False,
-    )
-    failing_computer = Observation(
-        source="Fake",
-        ref="ep-attn",
-        observed_at=datetime(2026, 6, 1, 12, 0, tzinfo=UTC),
-        kind=Kind.COMPUTER,
-        name="attn.example",
-        serial="TEST-SERIAL-0011",
-        machine_id="TEST-MID-0011",
-        macs=("00:00:5e:00:53:21",),
-        online=True,
-        last_seen=datetime(2026, 6, 1, 12, 0, tzinfo=UTC),
-        updates_critical=1,
-        updates_other=0,
-        vulns_critical=0,
-        vulns_other=0,
-        reboot_required=False,
-    )
+    restarted = _seed_fail_closed_cache(cache_path)
 
-    first = Runner([Fake([[clean_computer, failing_computer]])], 60, cache_path=cache_path)
-    first.collect_once()
-
-    restarted = Runner([Fake([[clean_computer, failing_computer]])], 60, cache_path=cache_path)
     restored_records, _ = restarted.snapshot()
     assert restored_records[0].state is not SourceState.OK
-    view_before = inventory.build(restored_records, now)
-    assert not view_before.healthy
-    assert [d.name for d in view_before.unknown] == ["clean.example"]
-    assert any("stale" in gap for gap in view_before.unknown[0].gaps)
-    assert [d.name for d in view_before.attention] == ["attn.example"]
-    assert any("stale" in gap for gap in view_before.attention[0].gaps)
+    view = inventory.build(restored_records, now)
+    assert not view.healthy
+    [unknown_device] = view.unknown
+    [attention_device] = view.attention
+    assert (unknown_device.name, attention_device.name) == ("clean.example", "attn.example")
+    assert _has_stale_gap(unknown_device)
+    assert _has_stale_gap(attention_device)
+
+
+def test_restored_snapshot_recovers_after_live_poll_succeeds(tmp_path):
+    cache_path = tmp_path / "snapshot.json"
+    now = datetime(2026, 6, 1, 12, 5, tzinfo=UTC)
+    restarted = _seed_fail_closed_cache(cache_path)
 
     restarted.collect_once()
     live_records, _ = restarted.snapshot()
     assert live_records[0].state is SourceState.OK
     assert live_records[0].reason is None
-    view_after = inventory.build(live_records, now)
-    assert [d.name for d in view_after.healthy] == ["clean.example"]
-    assert not view_after.unknown
-    assert [d.name for d in view_after.attention] == ["attn.example"]
-    assert not view_after.attention[0].gaps
+    view = inventory.build(live_records, now)
+    assert not view.unknown
+    [healthy_device] = view.healthy
+    [attention_device] = view.attention
+    assert (healthy_device.name, attention_device.name) == ("clean.example", "attn.example")
+    assert not attention_device.gaps
 
 
 @pytest.mark.parametrize(
