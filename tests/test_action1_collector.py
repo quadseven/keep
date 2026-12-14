@@ -1,9 +1,11 @@
 import threading
+from datetime import UTC, datetime
 
 import pytest
 
 from fixtures import mac
-from keep.collectors.action1 import Action1Collector
+from keep.collectors import action1
+from keep.collectors.action1 import Action1Collector, _last_seen
 from keep.model import Kind, SourceError
 
 BASE = "https://action1.example.com/api/3.0"
@@ -351,3 +353,219 @@ def test_missing_organization_id_fails_before_fetching_endpoints():
     with pytest.raises(SourceError, match="malformed payload: id"):
         collector(fetch).collect()
     assert not any("/endpoints/managed/" in url for url in seen_urls)
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("2026-01-02_03-04-05", datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)),
+        ("  2026-01-02_03-04-05  ", datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)),
+        ("2024-02-29_23-59-59", datetime(2024, 2, 29, 23, 59, 59, tzinfo=UTC)),
+    ],
+)
+def test_last_seen_parses_valid_utc_timestamps(raw, expected):
+    parsed = _last_seen(raw)
+    assert parsed == expected
+    assert parsed.tzinfo is UTC
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        "",
+        "   ",
+        1704164645,
+        0,
+        False,
+        [],
+        {},
+        "2026-01-02T03:04:05Z",
+        "2026-01-02 03:04:05",
+        "2026-01-02",
+        "2026-01-02_03-04-05Z",
+        "2026-01-02_03-04-05 extra",
+        "2026-02-30_03-04-05",
+        "2026-13-01_00-00-00",
+        "2026-01-02_25-00-00",
+        "never",
+    ],
+)
+def test_last_seen_returns_none_for_missing_non_string_or_malformed_values(raw):
+    assert _last_seen(raw) is None
+
+
+def test_malformed_last_seen_in_endpoint_stays_none_without_failing():
+    [o] = collector(FakeApi(pages=[([endpoint(last_seen="2026-01-02T03:04:05Z")], None)])).collect()
+    assert o.last_seen is None
+
+
+def test_endpoint_pagination_succeeds_at_exact_max_pages(monkeypatch):
+    monkeypatch.setattr(action1, "MAX_PAGES", 3)
+    pages = [
+        ([endpoint(id="TEST-ENDPOINT-0001")], f"{BASE}/endpoints/managed/TEST-ORG-0001?page=2"),
+        ([endpoint(id="TEST-ENDPOINT-0002")], f"{BASE}/endpoints/managed/TEST-ORG-0001?page=3"),
+        ([endpoint(id="TEST-ENDPOINT-0003")], None),
+    ]
+    api = FakeApi(pages=pages)
+    observations = collector(api).collect()
+    assert [o.ref for o in observations] == [
+        "TEST-ENDPOINT-0001",
+        "TEST-ENDPOINT-0002",
+        "TEST-ENDPOINT-0003",
+    ]
+
+
+def test_endpoint_pagination_fails_when_exceeding_max_pages(monkeypatch):
+    monkeypatch.setattr(action1, "MAX_PAGES", 3)
+    fetched = []
+
+    def fetch(url, headers=None, body=None, **_):
+        fetched.append(url)
+        if url.endswith("/oauth2/token"):
+            return {"access_token": "TEST-TOKEN"}
+        if url == f"{BASE}/organizations":
+            return {"items": [{"id": "TEST-ORG-0001"}], "total_items": 1}
+        page_num = sum(1 for seen in fetched if "/endpoints/managed/" in seen)
+        return {
+            "items": [endpoint(id=f"TEST-ENDPOINT-{page_num:04d}")],
+            "total_items": 4,
+            "next_page": f"{BASE}/endpoints/managed/TEST-ORG-0001?page={page_num + 1}",
+        }
+
+    with pytest.raises(SourceError, match="too many pages"):
+        collector(fetch).collect()
+    endpoint_requests = [url for url in fetched if "/endpoints/managed/" in url]
+    assert len(endpoint_requests) == 3
+
+
+def test_organization_pagination_fails_when_exceeding_max_pages(monkeypatch):
+    monkeypatch.setattr(action1, "MAX_PAGES", 2)
+    fetched = []
+
+    def fetch(url, headers=None, body=None, **_):
+        fetched.append(url)
+        if url.endswith("/oauth2/token"):
+            return {"access_token": "TEST-TOKEN"}
+        org_page = sum(1 for seen in fetched if "/organizations" in seen)
+        return {
+            "items": [{"id": f"TEST-ORG-{org_page:04d}"}],
+            "total_items": 3,
+            "next_page": f"{BASE}/organizations?from={org_page}",
+        }
+
+    with pytest.raises(SourceError, match="too many pages"):
+        collector(fetch).collect()
+    org_requests = [url for url in fetched if "/organizations" in url]
+    assert len(org_requests) == 2
+
+
+def test_next_page_prefix_spoof_is_rejected():
+    spoofed = f"{BASE}.evil.example.net/endpoints"
+    api = FakeApi(pages=[([endpoint()], spoofed), ([], None)])
+    with pytest.raises(SourceError, match="malformed payload: next_page"):
+        collector(api).collect()
+    assert not any("evil" in url for url, _ in api.seen)
+
+
+def test_non_numeric_total_items_fails_endpoints():
+    api = FakeApi(pages=[([endpoint()], None)], total="many")
+    with pytest.raises(SourceError, match="malformed payload: total_items"):
+        collector(api).collect()
+
+
+def test_extra_items_beyond_total_items_fails_as_partial_response():
+    api = FakeApi(
+        pages=[([endpoint(id="TEST-ENDPOINT-0001"), endpoint(id="TEST-ENDPOINT-0002")], None)],
+        total=1,
+    )
+    with pytest.raises(SourceError, match="partial response"):
+        collector(api).collect()
+
+
+def test_duplicate_organization_ids_across_pages_fail_as_partial_response():
+    api = FakeApi(
+        organizations=org_pages((["TEST-ORG-0001"], True), (["TEST-ORG-0001"], False)),
+    )
+    with pytest.raises(SourceError, match="partial response"):
+        collector(api).collect()
+
+
+def test_empty_organization_list_returns_no_observations():
+    api = FakeApi(organizations={"items": [], "total_items": 0})
+    assert collector(api).collect() == []
+    assert not any("/endpoints/managed/" in url for url, _ in api.seen)
+
+
+@pytest.mark.parametrize(
+    "status,expected_online,reboot,expected_reboot",
+    [
+        ("Disconnected", False, "Yes", True),
+        ("  connected  ", True, "  YES  ", True),
+        ("  DISCONNECTED ", False, "  no ", False),
+        ("Unknown", None, "Maybe", None),
+        (None, None, None, None),
+        (True, None, True, None),
+    ],
+)
+def test_status_and_reboot_required_normalization(status, expected_online, reboot, expected_reboot):
+    item = endpoint(status=status, reboot_required=reboot)
+    [o] = collector(FakeApi(pages=[([item], None)])).collect()
+    assert o.online is expected_online
+    assert o.reboot_required is expected_reboot
+
+
+def test_partial_count_dicts_preserve_known_and_unknown_sides():
+    item = endpoint(missing_updates={"critical": 2}, vulnerabilities={"other": 0})
+    [o] = collector(FakeApi(pages=[([item], None)])).collect()
+    assert (o.updates_critical, o.updates_other) == (2, None)
+    assert (o.vulns_critical, o.vulns_other) == (None, 0)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        endpoint(missing_updates={"critical": True}),
+        endpoint(vulnerabilities={"other": False}),
+    ],
+)
+def test_boolean_counts_fail_the_source(item):
+    with pytest.raises(SourceError, match="malformed payload"):
+        collector(FakeApi(pages=[([item], None)])).collect()
+
+
+def test_observation_fallbacks_and_link_normalization():
+    item_device_name = endpoint(name="  ", device_name="device-2.example", OS="", platform="Linux")
+    item_id_only = endpoint(id="TEST-ENDPOINT-0002", name=None, OS=None)
+    api = FakeApi(pages=[([item_device_name, item_id_only], None)])
+    first, second = Action1Collector(f"{BASE}/", "TEST-ID", "TEST-SECRET", fetch=api).collect()
+    assert first.name == "device-2.example"
+    assert first.detail == "Linux"
+    assert first.link == "https://action1.example.com"
+    assert second.name == "TEST-ENDPOINT-0002"
+    assert second.detail is None
+
+
+def test_organization_id_is_url_quoted_in_endpoint_request():
+    api = FakeApi(
+        organizations={"items": [{"id": "TEST ORG/1"}], "total_items": 1},
+        pages=[([endpoint()], None)],
+    )
+    collector(api).collect()
+    endpoint_urls = [url for url, _ in api.seen if "/endpoints/managed/" in url]
+    assert endpoint_urls == [f"{BASE}/endpoints/managed/TEST%20ORG%2F1?fields=*&limit=100"]
+
+
+@pytest.mark.parametrize("token_doc", [[], "not-a-dict", {"access_token": "   "}])
+def test_non_dict_or_blank_token_response_fails(token_doc):
+    api = FakeApi()
+    api.token = token_doc
+    with pytest.raises(SourceError, match="malformed payload: token"):
+        collector(api).collect()
+
+
+@pytest.mark.parametrize("base_url", [None, "", "/"])
+def test_missing_config_reports_empty_base_url(base_url):
+    assert Action1Collector(base_url, "TEST-ID", "TEST-SECRET").missing() == [
+        "KEEP_ACTION1_BASE_URL"
+    ]
