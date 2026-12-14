@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import sqlite3
 import threading
@@ -17,8 +18,9 @@ from keep import security as security_module
 from keep import web as web_module
 from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, Who
+from keep.inventory import build
 from keep.model import Kind, Observation, SourceFailure, SourceRecord, SourceState
-from keep.page import _shell
+from keep.page import _shell, _time_age, _time_date, _time_moment, inventory_page
 from keep.runner import Runner
 from keep.web import (
     DEFAULT_INTERVAL_SECONDS,
@@ -951,16 +953,25 @@ def test_offline_last_seen_rollover_rebuilds_view_but_keeps_security_device_inde
     counts = _install_build_spies(monkeypatch)
     web = _client_with_runner(runner, security_db=db_path)
 
-    assert "Offline, last seen 12 hours ago" in web.get("/", headers=HEADERS).text
+    assert (
+        'Offline, last seen <time datetime="2026-01-02T12:00:00Z">12 hours ago</time>'
+        in web.get("/", headers=HEADERS).text
+    )
     assert web.get("/api/v1/security", headers=HEADERS).status_code == 200
     assert counts == {"web_builds": 1, "security_builds": 0, "index_calls": 1}
 
     FakeDatetime.current = last_seen + timedelta(hours=13) - timedelta(seconds=1)
-    assert "Offline, last seen 12 hours ago" in web.get("/", headers=HEADERS).text
+    assert (
+        'Offline, last seen <time datetime="2026-01-02T12:00:00Z">12 hours ago</time>'
+        in web.get("/", headers=HEADERS).text
+    )
     assert counts["web_builds"] == 1
 
     FakeDatetime.current = last_seen + timedelta(hours=13)
-    assert "Offline, last seen 13 hours ago" in web.get("/", headers=HEADERS).text
+    assert (
+        'Offline, last seen <time datetime="2026-01-02T12:00:00Z">13 hours ago</time>'
+        in web.get("/", headers=HEADERS).text
+    )
     api_devices_hour13 = web.get("/api/v1/devices", headers=HEADERS).json()
     sec_payload = web.get("/api/v1/security", headers=HEADERS).json()
     assert (
@@ -1345,6 +1356,91 @@ def test_inventory_page_renders_sub_day_offline_age_and_joined_details():
     )
     response = client([rec_a, rec_b]).get("/", headers=HEADERS)
     assert response.status_code == 200
-    assert "Offline, last seen 3 hours ago" in response.text
+    expected_dt = (
+        recent_offline.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    )
+    assert f'Offline, last seen <time datetime="{expected_dt}">3 hours ago</time>' in response.text
     assert "Workstation OS 14, wired &lt;b&gt;192.0.2.10&lt;/b&gt;" in response.text
     assert "wired <b>192.0.2.10</b>" not in response.text
+
+
+def test_inventory_page_wraps_source_failure_and_offline_ages_in_time_elements():
+    now = datetime(2026, 1, 2, 2, 0, tzinfo=UTC)
+    offline_at = datetime(2026, 1, 2, 0, 0, tzinfo=UTC)
+    record = SourceRecord(
+        "Action1",
+        SourceState.OK,
+        last_success=datetime(2026, 1, 2, 1, 55, tzinfo=UTC),
+        observations=[
+            obs("TEST-OFFLINE", ref="off-1", online=False, last_seen=offline_at, vulns_critical=0)
+        ],
+    )
+    failures = [SourceFailure("Action1", datetime(2026, 1, 2, 1, 30, tzinfo=UTC), "timed out")]
+
+    html = inventory_page(build([record], now), [record], failures, "operator@example.com", now)
+
+    assert 'read <time datetime="2026-01-02T01:55:00Z">5 minutes ago</time>' in html
+    assert (
+        '<li><time datetime="2026-01-02T01:30:00Z">30 minutes ago</time>: Action1, timed out</li>'
+        in html
+    )
+    assert 'Offline, last seen <time datetime="2026-01-02T00:00:00Z">2 hours ago</time>' in html
+
+
+def test_security_page_wraps_dates_and_timestamps_in_semantic_time_elements(tmp_path):
+    db_path = _populated_security_db(tmp_path)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript("""
+            UPDATE people SET breach_count = 1, latest_breach_name = 'TEST-BREACH',
+                latest_breach_on = '2026-01-15', passwords_involved = 1,
+                breach_checked_on = '2026-01-20' WHERE id = 1;
+            INSERT INTO controls (person_id, control, status, checked_on)
+                VALUES (1, 'equifax_freeze', 'in place', '2026-01-21');
+        """)
+
+    html = client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
+
+    assert '<time datetime="2026-01-02T00:00:00Z">2026-01-02T00:00:00+00:00</time>' in html
+    assert '<time datetime="2026-01-15">2026-01-15</time>' in html
+    assert '<time datetime="2026-01-20">2026-01-20</time>' in html
+    assert '<time datetime="2026-01-21">2026-01-21</time>' in html
+    assert '<time datetime="2026-02-01">2026-02-01</time>' in html
+    assert '<time datetime="2026-02-02">2026-02-02</time>' in html
+    assert '<time datetime="2026-02-03">2026-02-03</time>' in html
+
+
+def test_time_helpers_fall_back_safely_for_missing_or_non_iso_values(caplog):
+    assert _time_age(None, NOW) == "never"
+    assert _time_moment(None, "unknown") == "unknown"
+    assert _time_date(None) == "Unknown"
+
+    with caplog.at_level(logging.WARNING, logger="keep.page"):
+        invalid_calendar = _time_date("2026-02-30")
+    assert invalid_calendar == "2026-02-30"
+    assert "<time datetime=" not in invalid_calendar
+    assert any("2026-02-30" in record.getMessage() for record in caplog.records)
+
+    assert _time_date("not-a-date") == "not-a-date"
+    assert "<time" not in _time_date("not-a-date")
+    assert _time_date("<b>2026-01-02</b>") == "&lt;b&gt;2026-01-02&lt;/b&gt;"
+    assert _time_date("2026-01-02") == '<time datetime="2026-01-02">2026-01-02</time>'
+
+
+def test_decorative_metadata_separators_are_aria_hidden_on_inventory_and_security(tmp_path):
+    db_path = _populated_security_db(tmp_path)
+    inventory_html = client(_sample_records()).get("/", headers=HEADERS).text
+    security_html = (
+        client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
+    )
+
+    assert (
+        'computer <span aria-hidden="true">|</span> Workstation OS 14 '
+        '<span aria-hidden="true">|</span> Action1' in inventory_html
+    )
+    assert (
+        'Vendor incident <span aria-hidden="true">|</span> TEST-SERVICE '
+        '<span aria-hidden="true">|</span> Reported '
+        '<time datetime="2026-02-01">2026-02-01</time>' in security_html
+    )
+    assert " | " not in inventory_html
+    assert " | " not in security_html
