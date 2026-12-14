@@ -62,18 +62,20 @@ main{max-width:880px;margin:0 auto;padding:20px 16px 48px}
 h1{font-size:22px;margin:0}h2{font-size:15px;margin:28px 0 8px}
 .sub,.note{color:var(--mute);font-size:13px}.note{margin:8px 0 0}
 .src{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin:14px 0}
-.src > div,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.src > div,.src > article,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .state{font-weight:600}.ok{color:var(--ok)}.bad{color:var(--crit)}.wait{color:var(--med)}
 .locked{border:1px solid var(--crit);border-radius:8px;padding:12px;margin-top:14px;background:var(--panel)}
 .dev{margin-bottom:8px}.top{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
 .name{margin:0;font-size:inherit;font-weight:600;overflow-wrap:anywhere}.meta{color:var(--mute);font-size:13px}
-ul{margin:6px 0 0;padding:0;list-style:none}li{padding:1px 0}
-.pill{font-size:12px;font-weight:600;min-width:58px;display:inline-block}
+ul{margin:6px 0 0;padding:0;list-style:none}li{padding:2px 0}
+li:has(> .pill){display:flex;align-items:baseline;gap:4px}
+.pill{font-size:12px;font-weight:600;min-width:58px;display:inline-block;flex-shrink:0}
 .critical{color:var(--crit)}.high{color:var(--high)}.medium{color:var(--med)}.low{color:var(--low)}
 details{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 12px;margin-bottom:8px}
 summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}a{color:inherit}
 header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;padding:2px 0}
-a:focus-visible,summary:focus-visible{outline:2px solid currentColor;outline-offset:2px;border-radius:3px}
+.dev li a,.filter-summary a{display:inline-block;min-height:24px;min-width:24px;padding:2px 0;overflow-wrap:anywhere}
+a:focus-visible,summary:focus-visible,.filter button:focus-visible{outline:2px solid currentColor;outline-offset:2px;border-radius:3px}
 .triage{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-top:12px}
 .triage-row,.sev-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .sev-row{gap:12px;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:13px}
@@ -85,7 +87,7 @@ section[id],details[id]{scroll-margin-top:12px}
 .filter{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .filter input,.filter select,.filter button{font:inherit;font-size:14px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
 .filter input{flex:1 1 200px;min-width:0}
-.filter button{cursor:pointer;font-weight:600}
+.filter button{cursor:pointer;font-weight:600;min-height:24px}
 .filter-summary{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;margin-top:8px;font-size:13px;color:var(--mute)}
 """
 
@@ -147,8 +149,9 @@ def _source(record: SourceRecord, now: datetime) -> str:
     style = {SourceState.OK: "ok", SourceState.PENDING: "wait"}.get(record.state, "bad")
     devices = len(record.observations)
     parts = [
-        f"<div><b>{escape(record.name)}</b> "
-        f'<span class="state {style}">{escape(record.state.value)}</span>'
+        '<article><div class="top">'
+        f'<h3 class="name">{escape(record.name)}</h3> '
+        f'<span class="state {style}">{escape(record.state.value)}</span></div>'
     ]
     if record.reason:
         parts.append(f'<div class="meta">{escape(record.reason)}</div>')
@@ -158,7 +161,7 @@ def _source(record: SourceRecord, now: datetime) -> str:
         )
     else:
         parts.append('<div class="meta">No successful read yet, so nothing is known here</div>')
-    parts.append("</div>")
+    parts.append("</article>")
     return "".join(parts)
 
 
@@ -218,7 +221,7 @@ def _finding_row(
         else escape(finding.summary)
     )
     summary = _finding_link(finding, summary, device_name)
-    return f'<li><span class="pill {label}">{label}</span>{summary}</li>'
+    return f'<li><span class="pill {label}">{label}</span> {summary}</li>'
 
 
 def _gap_row(gap: str) -> str:
@@ -233,7 +236,7 @@ def _device(device: Device, now: datetime) -> str:
     offline_seen = _offline_last_seen_map(device, now)
     rows = [_finding_row(finding, device.name, offline_seen) for finding in device.findings]
     rows.extend(_gap_row(gap) for gap in device.gaps)
-    body = f"<ul>{''.join(rows)}</ul>" if rows else ""
+    body = f'<ul role="list">{"".join(rows)}</ul>' if rows else ""
     return (
         f'<article class="dev"><div class="top"><h3 class="name">{escape(device.name)}</h3>'
         f'<span class="meta">{meta}</span></div>{body}</article>'
@@ -454,7 +457,7 @@ def _failures_section(failures: list[SourceFailure], now: datetime) -> str:
     )
     return (
         f'<details id="failures"><summary>Recent source failures: {len(failures)}</summary>'
-        f"<ul>{rows}</ul></details>"
+        f'<ul role="list">{rows}</ul></details>'
     )
 
 
@@ -480,6 +483,7 @@ def inventory_page(
     parts = [
         "<h1>Keep</h1>",
         f'<div class="sub">Signed in as {escape(identity)}</div>',
+        "<h2>Sources</h2>",
         _sources(records, now),
         _summary(shown, failures, known),
         _filter_bar(records, clean_query, severity_name, clean_source, matched, total, active),
@@ -530,7 +534,7 @@ def _device_reading(reading: DeviceReading, now: datetime) -> str:
     source = escape(reading.source)
     state = escape(reading.source_state.value)
     observed = _time_age(reading.observed_at, now)
-    parts = [f'<li><span class="meta">{source} ({state}), read {observed}</span><ul>']
+    parts = [f'<li><span class="meta">{source} ({state}), read {observed}</span><ul role="list">']
     if reading.kind is Kind.COMPUTER:
         parts.extend(
             (
@@ -551,7 +555,7 @@ def _device_security(device: DeviceSecurity, now: datetime) -> str:
     gaps = "".join(_gap_row(gap) for gap in device.unknown)
     return (
         f'<li><div class="top"><h4 class="name">{escape(device.name)}</h4>'
-        f'<span class="meta">{escape(device.status)}</span></div><ul>'
+        f'<span class="meta">{escape(device.status)}</span></div><ul role="list">'
         f"{findings}"
         f"{readings or '<li>No device reading available.</li>'}"
         f"{gaps}"
@@ -562,7 +566,9 @@ def _device_security(device: DeviceSecurity, now: datetime) -> str:
 
 def _crypto_account(account: CryptoAccount) -> str:
     controls = "".join(_control(control) for control in account.controls)
-    return f'<li><h4 class="name">{escape(account.service)}</h4><ul>{controls}</ul></li>'
+    return (
+        f'<li><h4 class="name">{escape(account.service)}</h4><ul role="list">{controls}</ul></li>'
+    )
 
 
 def _latest_breach(breach: Breach) -> str:
@@ -586,17 +592,21 @@ def _posture(person: Person, now: datetime) -> str:
     accounts = "".join(_crypto_account(account) for account in person.crypto_accounts)
     return (
         f'<article class="dev"><h2>{escape(person.name)}</h2>'
-        "<h3>Breach exposure</h3><ul>"
+        '<h3>Breach exposure</h3><ul role="list">'
         f"<li>Breach count: {_known(breach.count)}</li>"
         f"<li>Most recent breach: {latest}</li>"
         f"<li>Passwords involved: {_known(breach.passwords_involved)}</li>"
         f"<li>Last checked: {last_checked}</li></ul>"
-        f"<h3>Protective controls</h3><ul>{controls}</ul>"
+        f'<h3>Protective controls</h3><ul role="list">{controls}</ul>'
         "<h3>Device security, worst first</h3>"
-        + (f"<ul>{devices}</ul>" if devices else '<p class="sub">No devices linked.</p>')
+        + (
+            f'<ul role="list">{devices}</ul>'
+            if devices
+            else '<p class="sub">No devices linked.</p>'
+        )
         + "<h3>Custodial crypto account protections</h3>"
         + (
-            f"<ul>{accounts}</ul>"
+            f'<ul role="list">{accounts}</ul>'
             if accounts
             else '<p class="sub">No custodial accounts recorded.</p>'
         )
@@ -614,10 +624,10 @@ def _incident(incident: Incident) -> str:
     meta_parts.append(f"Reported {_time_date(incident.reported_on)}")
     return (
         '<article class="dev"><div class="top">'
-        f'<span class="pill {severity}">{severity}</span>'
+        f'<span class="pill {severity}">{severity}</span> '
         f'<h3 class="name">{escape(incident.title)}</h3></div>'
         f'<div class="meta">{_join_meta(meta_parts)}</div>'
-        f"<ul><li>Affected: {affected}</li><li>Action: {escape(incident.action)}</li>"
+        f'<ul role="list"><li>Affected: {affected}</li><li>Action: {escape(incident.action)}</li>'
         f"<li>State: {escape(incident.state.capitalize())} "
         f"(checked {_time_date(incident.state_checked_on)})</li></ul></article>"
     )

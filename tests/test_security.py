@@ -733,17 +733,17 @@ def test_security_page_renders_findings_pills_and_https_links(security_db, monke
 
     href = 'href="https://console.example.com/endpoint?id=1&amp;tab=vulns" rel="noreferrer"'
     assert (
-        f'<li><span class="pill critical">critical</span>'
+        f'<li><span class="pill critical">critical</span> '
         f'<a {href} aria-label="3 critical vulnerabilities for TEST-WORKSTATION">'
         "3 critical vulnerabilities</a></li>"
     ) in html
     assert (
-        f'<li><span class="pill high">high</span>'
+        f'<li><span class="pill high">high</span> '
         f'<a {href} aria-label="Offline, last seen 15 minutes ago for TEST-WORKSTATION">'
         "Offline, last seen 15 minutes ago</a></li>"
     ) in html
     assert (
-        f'<li><span class="pill low">low</span>'
+        f'<li><span class="pill low">low</span> '
         f'<a {href} aria-label="Reboot required for TEST-WORKSTATION">Reboot required</a></li>'
     ) in html
 
@@ -777,9 +777,9 @@ def test_security_page_omits_non_https_finding_links(security_db, monkeypatch):
     )
     records = [ok_record(http_only, js_link, name="TEST-SOURCE-B")]
     html = client(records, security_db=security_db).get("/security", headers=HEADERS).text
-    assert '<li><span class="pill medium">medium</span>2 other updates missing</li>' in html
+    assert '<li><span class="pill medium">medium</span> 2 other updates missing</li>' in html
     assert "http://console.example.com" not in html
-    assert '<li><span class="pill low">low</span>Reboot required</li>' in html
+    assert '<li><span class="pill low">low</span> Reboot required</li>' in html
     assert "javascript:alert(1)" not in html
 
 

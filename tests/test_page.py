@@ -6,7 +6,7 @@ import pytest
 from fixtures import mac
 from keep.inventory import Device, Finding, Severity, View
 from keep.model import Kind, Observation, SourceFailure, SourceRecord, SourceState
-from keep.page import _age, _matches_query, inventory_page
+from keep.page import _age, _matches_query, inventory_page, locked_page
 
 NOW = datetime(2026, 1, 10, 12, 0, 0, tzinfo=UTC)
 IDENTITY = "operator@example.com"
@@ -185,7 +185,7 @@ def test_inventory_page_failures_reverse_chronological_capped_at_20_and_escaped(
     assert '<details id="failures"><summary>Recent source failures: 25</summary>' in html
     match = re.search(
         r'<details id="failures"><summary>Recent source failures: 25</summary>'
-        r"<ul>(.*?)</ul></details>",
+        r'<ul role="list">(.*?)</ul></details>',
         html,
     )
     assert match is not None
@@ -250,11 +250,11 @@ def test_inventory_page_links_only_https_findings():
         'aria-label="2 critical vulnerabilities for workstation-1.test">'
         "2 critical vulnerabilities</a>"
     ) in html
-    assert ('<li><span class="pill high">high</span>3 critical updates missing</li>') in html
+    assert ('<li><span class="pill high">high</span> 3 critical updates missing</li>') in html
     assert "http://console.example.com" not in html
-    assert ('<li><span class="pill medium">medium</span>Firmware update available</li>') in html
+    assert ('<li><span class="pill medium">medium</span> Firmware update available</li>') in html
     assert "javascript:alert(1)" not in html
-    assert '<li><span class="pill low">low</span>Reboot required</li>' in html
+    assert '<li><span class="pill low">low</span> Reboot required</li>' in html
 
 
 @pytest.mark.parametrize(
@@ -334,3 +334,68 @@ def test_inventory_page_query_filters_devices_with_and_without_detail():
     assert "server-1.test" not in html
     assert "Showing 0 of 2 devices" in html
     assert "No devices match the current filters." in html
+
+
+def test_source_cards_render_article_headings_under_sources_h2_on_inventory_page():
+    records = [
+        SourceRecord("TEST-SOURCE-A <b>", SourceState.OK, last_success=NOW),
+        SourceRecord("TEST-SOURCE-B", SourceState.FAILED, reason="timed out"),
+    ]
+
+    html = inventory_page(_empty_view(), records, [], IDENTITY, NOW)
+
+    assert html.count("<h2>Sources</h2>") == 1
+    assert '<h2>Sources</h2><section class="src" aria-label="Sources">' in html
+    assert (
+        '<article><div class="top"><h3 class="name">TEST-SOURCE-A &lt;b&gt;</h3> '
+        '<span class="state ok">ok</span></div>'
+    ) in html
+    assert (
+        '<article><div class="top"><h3 class="name">TEST-SOURCE-B</h3> '
+        '<span class="state bad">failed</span></div>'
+    ) in html
+    assert "<div><b>TEST-SOURCE-A" not in html
+
+
+def test_source_cards_render_article_headings_without_duplicate_h2_on_locked_page():
+    records = [SourceRecord("TEST-SOURCE-A <b>", SourceState.OK, last_success=NOW)]
+
+    html = locked_page("not_allowed", [], records, NOW)
+
+    assert html.count("<h2>Sources</h2>") == 1
+    assert '<h2>Sources</h2><section class="src" aria-label="Sources">' in html
+    assert (
+        '<article><div class="top"><h3 class="name">TEST-SOURCE-A &lt;b&gt;</h3> '
+        '<span class="state ok">ok</span></div>'
+    ) in html
+    assert "<div><b>TEST-SOURCE-A" not in html
+    assert "<ul>" not in html
+
+
+def test_device_findings_and_failures_render_list_role_and_pill_space():
+    device = _device(
+        "workstation-3.test",
+        source="TEST-SOURCE-A",
+        findings=[
+            Finding(
+                Severity.CRITICAL,
+                "vulnerability",
+                "4 critical vulnerabilities",
+                link="https://console.example.com/device/3",
+            ),
+            Finding(Severity.LOW, "reboot", "Reboot required"),
+        ],
+    )
+    view = View(attention=[device], unknown=[], healthy=[], clients=[])
+    records = [SourceRecord("TEST-SOURCE-A", SourceState.OK, last_success=NOW)]
+    failures = [SourceFailure("TEST-SOURCE-A", NOW, "timed out")]
+
+    html = inventory_page(view, records, failures, IDENTITY, NOW)
+
+    assert "<ul>" not in html
+    assert html.count('<ul role="list">') == 2
+    assert (
+        '<li><span class="pill critical">critical</span> '
+        '<a href="https://console.example.com/device/3"'
+    ) in html
+    assert '<li><span class="pill low">low</span> Reboot required</li>' in html

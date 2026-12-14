@@ -808,11 +808,34 @@ def test_duplicate_proxy_token_headers_are_refused(first, second):
 def test_html_css_includes_focus_visible_and_minimum_target_sizes():
     html = client([ok_record(obs())]).get("/", headers=HEADERS).text
     style = html.split("<style>", 1)[1].split("</style>", 1)[0]
-    assert "a:focus-visible,summary:focus-visible{" in style
+    assert "a:focus-visible,summary:focus-visible,.filter button:focus-visible{" in style
     assert "outline:2px solid currentColor" in style
     assert "summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}" in style
     assert (
         "header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;"
+        in style
+    )
+
+
+def test_finding_and_filter_summary_links_enforce_minimum_target_size():
+    web = client([ok_record(obs())])
+    for path in ("/", "/security"):
+        html = web.get(path, headers=HEADERS).text
+        style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+        assert (
+            ".dev li a,.filter-summary a{display:inline-block;"
+            "min-height:24px;min-width:24px;padding:2px 0;overflow-wrap:anywhere}"
+        ) in style
+        assert ".filter button{cursor:pointer;font-weight:600;min-height:24px}" in style
+
+
+def test_finding_rows_preserve_list_spacing_and_pill_flex_alignment():
+    html = client([ok_record(obs())]).get("/", headers=HEADERS).text
+    style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "li{padding:2px 0}" in style
+    assert "li:has(> .pill){display:flex;align-items:baseline;gap:4px}" in style
+    assert (
+        ".pill{font-size:12px;font-weight:600;min-width:58px;display:inline-block;flex-shrink:0}"
         in style
     )
 
@@ -1235,7 +1258,12 @@ def test_fallback_pages_use_semantic_heading_hierarchy(tmp_path):
     assert _assert_no_skipped_heading_levels(unavailable_html) == [(1, "Security")]
 
     locked_html = client(records).get("/", headers={}).text
-    assert _assert_no_skipped_heading_levels(locked_html) == [(1, "Keep"), (2, "Sources")]
+    assert _assert_no_skipped_heading_levels(locked_html) == [
+        (1, "Keep"),
+        (2, "Sources"),
+        (3, "Action1"),
+        (3, "UniFi"),
+    ]
 
 
 def test_refusal_and_unavailable_pages_use_alert_role_exclusively(tmp_path):
@@ -1322,8 +1350,9 @@ def test_source_card_css_uses_direct_child_selector_on_inventory_and_locked_page
     ]
     for response in responses:
         style = response.text.split("<style>", 1)[1].split("</style>", 1)[0]
-        assert ".src > div,.dev{" in style
+        assert ".src > div,.src > article,.dev{" in style
         assert ".src div,.dev{" not in style
+        assert ".src article,.dev{" not in style
 
 
 def test_inventory_page_renders_sub_day_offline_age_and_joined_details():
@@ -1575,3 +1604,36 @@ def test_offline_finding_link_keeps_time_markup_and_uses_plain_text_aria_label()
         'aria-label="Offline, last seen 2 hours ago for TEST-OFFLINE">'
         'Offline, last seen <time datetime="2026-01-02T00:00:00Z">2 hours ago</time></a>'
     ) in html
+
+
+def test_inventory_and_locked_routes_add_list_role_and_sources_heading():
+    failures = [SourceFailure("TEST-SOURCE-A", NOW, "timed out")]
+    web = client(_sample_records(), failures=failures)
+
+    inventory_html = web.get("/", headers=HEADERS).text
+    assert "<ul>" not in inventory_html
+    assert '<ul role="list">' in inventory_html
+    assert inventory_html.count("<h2>Sources</h2>") == 1
+    assert '<span class="pill critical">critical</span> <a href=' in inventory_html
+
+    locked_html = web.get("/", headers={}).text
+    assert "<ul>" not in locked_html
+    assert locked_html.count("<h2>Sources</h2>") == 1
+
+
+def test_security_route_adds_list_role_and_incident_pill_spacing(tmp_path):
+    db_path = _populated_security_db(tmp_path)
+    security_html = (
+        client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
+    )
+
+    assert "<ul>" not in security_html
+    assert '<ul role="list">' in security_html
+    assert (
+        '<span class="pill high">high</span> <h3 class="name">TEST-OPEN-INCIDENT</h3>'
+        in security_html
+    )
+    assert (
+        '<span class="pill low">low</span> <h3 class="name">TEST-CLOSED-INCIDENT</h3>'
+        in security_html
+    )
