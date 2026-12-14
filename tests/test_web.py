@@ -1,5 +1,6 @@
 import asyncio
 import os
+import shutil
 import sqlite3
 import threading
 from contextlib import closing
@@ -34,6 +35,75 @@ HEADERS = {
     "X-Forwarded-For": TAILNET_CLIENT,
     "X-Keep-Proxy-Token": TOKEN,
 }
+SECURITY_SCHEMA = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
+
+
+@pytest.fixture(scope="module")
+def _empty_security_db_template(tmp_path_factory):
+    path = tmp_path_factory.mktemp("security_db") / "empty.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA synchronous = OFF")
+        db.executescript(SECURITY_SCHEMA.read_text(encoding="ascii"))
+    return path
+
+
+@pytest.fixture(scope="module")
+def _owner_security_db_template(tmp_path_factory, _empty_security_db_template):
+    path = tmp_path_factory.mktemp("security_db") / "owner.sqlite3"
+    shutil.copyfile(_empty_security_db_template, path)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA synchronous = OFF")
+        db.executescript("""
+            INSERT INTO people (id, name) VALUES (1, 'TEST-OPERATOR');
+            INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
+                (1, 'Action1', 'TEST-REF-1', 'TEST-OWNER-LABEL');
+        """)
+    return path
+
+
+@pytest.fixture(scope="module")
+def _populated_security_db_template(tmp_path_factory, _empty_security_db_template):
+    path = tmp_path_factory.mktemp("security_db") / "populated.sqlite3"
+    shutil.copyfile(_empty_security_db_template, path)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA synchronous = OFF")
+        db.executescript("""
+            PRAGMA foreign_keys = ON;
+            INSERT INTO people (id, name) VALUES (1, 'TEST-PERSON');
+            INSERT INTO device_owners (person_id, source, source_ref, label)
+                VALUES (1, 'Action1', '1', 'TEST-CRIT-HOST');
+            INSERT INTO services (id, name) VALUES (1, 'TEST-SERVICE');
+            INSERT INTO service_accounts (person_id, service_id) VALUES (1, 1);
+            INSERT INTO crypto_accounts (person_id, service_id) VALUES (1, 1);
+            INSERT INTO incidents (id, kind, service_id, person_id, title, severity, action,
+                                   reported_on, state, state_checked_on) VALUES
+                (1, 'vendor', 1, NULL, 'TEST-OPEN-INCIDENT', 'high', 'Update client',
+                 '2026-02-01', 'open', '2026-02-01'),
+                (2, 'breach', 1, 1, 'TEST-CLOSED-INCIDENT', 'low', 'Review sign-ins',
+                 '2026-02-02', 'done', '2026-02-03');
+        """)
+    return path
+
+
+@pytest.fixture
+def empty_security_db(tmp_path, _empty_security_db_template):
+    path = tmp_path / "empty.sqlite3"
+    shutil.copyfile(_empty_security_db_template, path)
+    return path
+
+
+@pytest.fixture
+def security_db_with_owner(tmp_path, _owner_security_db_template):
+    path = tmp_path / "owner.sqlite3"
+    shutil.copyfile(_owner_security_db_template, path)
+    return path
+
+
+@pytest.fixture
+def populated_security_db(tmp_path, _populated_security_db_template):
+    path = tmp_path / "populated.sqlite3"
+    shutil.copyfile(_populated_security_db_template, path)
+    return path
 
 
 class FakeThread:
@@ -528,17 +598,14 @@ def test_locked_page_keeps_skip_link_and_sources_label_without_primary_nav():
     assert "<header>" not in html
 
 
-def test_pages_render_descriptive_titles(tmp_path):
-    schema = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
-    configured_db = tmp_path / "security.sqlite3"
-    with closing(sqlite3.connect(configured_db)) as db:
-        db.executescript(schema.read_text(encoding="ascii"))
-
+def test_pages_render_descriptive_titles(tmp_path, empty_security_db):
     inventory_response = client([ok_record(obs("TEST-HOST"))]).get("/", headers=HEADERS)
     assert inventory_response.status_code == 200
     assert "<title>Devices - Keep</title>" in inventory_response.text
 
-    security_configured = client([], security_db=configured_db).get("/security", headers=HEADERS)
+    security_configured = client([], security_db=empty_security_db).get(
+        "/security", headers=HEADERS
+    )
     assert security_configured.status_code == 200
     assert "<title>Security - Keep</title>" in security_configured.text
 
@@ -828,19 +895,6 @@ class _SequenceCollector:
         return self._batches.pop(0)
 
 
-def _security_db_with_owner(tmp_path: Path) -> Path:
-    schema = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
-    db_path = tmp_path / "security.sqlite3"
-    with closing(sqlite3.connect(db_path)) as db:
-        db.executescript(schema.read_text(encoding="ascii"))
-        db.executescript("""
-            INSERT INTO people (id, name) VALUES (1, 'TEST-OPERATOR');
-            INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
-                (1, 'Action1', 'TEST-REF-1', 'TEST-OWNER-LABEL');
-        """)
-    return db_path
-
-
 def _client_with_runner(runner, *, security_db: Path | None = None) -> TestClient:
     who = Who("operator@example.com", "TEST-NODE-1")
     gate = Gate(
@@ -897,8 +951,9 @@ def _assert_generation_endpoints(
         )
 
 
-def test_real_runner_caches_inventory_view_and_device_index_per_generation(monkeypatch, tmp_path):
-    db_path = _security_db_with_owner(tmp_path)
+def test_real_runner_caches_inventory_view_and_device_index_per_generation(
+    monkeypatch, security_db_with_owner
+):
     collector = _SequenceCollector(
         [
             [obs("TEST-GEN-1", ref="TEST-REF-1", updates_critical=2)],
@@ -908,7 +963,7 @@ def test_real_runner_caches_inventory_view_and_device_index_per_generation(monke
     runner = Runner([collector], 60)
     runner.collect_once()
     counts = _install_build_spies(monkeypatch)
-    web = _client_with_runner(runner, security_db=db_path)
+    web = _client_with_runner(runner, security_db=security_db_with_owner)
 
     _assert_generation_endpoints(web, "TEST-GEN-1", 2)
     assert counts == {"web_builds": 1, "security_builds": 0, "index_calls": 1}
@@ -919,9 +974,9 @@ def test_real_runner_caches_inventory_view_and_device_index_per_generation(monke
 
 
 def test_offline_last_seen_rollover_rebuilds_view_but_keeps_security_device_index(
-    monkeypatch, tmp_path
+    monkeypatch, security_db_with_owner
 ):
-    db_path = _security_db_with_owner(tmp_path)
+    db_path = security_db_with_owner
     last_seen = datetime(2026, 1, 2, 12, 0, tzinfo=UTC)
     collector = _SequenceCollector(
         [
@@ -1127,29 +1182,6 @@ def _assert_no_skipped_heading_levels(html: str) -> list[tuple[int, str]]:
     return headings
 
 
-def _populated_security_db(tmp_path: Path) -> Path:
-    schema = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
-    db_path = tmp_path / "security.sqlite3"
-    with closing(sqlite3.connect(db_path)) as db:
-        db.executescript(schema.read_text(encoding="ascii"))
-        db.executescript("""
-            PRAGMA foreign_keys = ON;
-            INSERT INTO people (id, name) VALUES (1, 'TEST-PERSON');
-            INSERT INTO device_owners (person_id, source, source_ref, label)
-                VALUES (1, 'Action1', '1', 'TEST-CRIT-HOST');
-            INSERT INTO services (id, name) VALUES (1, 'TEST-SERVICE');
-            INSERT INTO service_accounts (person_id, service_id) VALUES (1, 1);
-            INSERT INTO crypto_accounts (person_id, service_id) VALUES (1, 1);
-            INSERT INTO incidents (id, kind, service_id, person_id, title, severity, action,
-                                   reported_on, state, state_checked_on) VALUES
-                (1, 'vendor', 1, NULL, 'TEST-OPEN-INCIDENT', 'high', 'Update client',
-                 '2026-02-01', 'open', '2026-02-01'),
-                (2, 'breach', 1, 1, 'TEST-CLOSED-INCIDENT', 'low', 'Review sign-ins',
-                 '2026-02-02', 'done', '2026-02-03');
-        """)
-    return db_path
-
-
 def test_inventory_page_uses_semantic_heading_hierarchy():
     records = _sample_records()
 
@@ -1165,11 +1197,12 @@ def test_inventory_page_uses_semantic_heading_hierarchy():
     assert ".name{margin:0;font-size:inherit;font-weight:600;overflow-wrap:anywhere}" in style
 
 
-def test_security_people_section_uses_semantic_heading_hierarchy(tmp_path):
+def test_security_people_section_uses_semantic_heading_hierarchy(populated_security_db):
     records = _sample_records()
-    db_path = _populated_security_db(tmp_path)
 
-    security_html = client(records, security_db=db_path).get("/security", headers=HEADERS).text
+    security_html = (
+        client(records, security_db=populated_security_db).get("/security", headers=HEADERS).text
+    )
     security_headings = _assert_no_skipped_heading_levels(security_html)
     assert '<span class="name">' not in security_html
     assert (2, "TEST-PERSON") in security_headings
@@ -1179,11 +1212,12 @@ def test_security_people_section_uses_semantic_heading_hierarchy(tmp_path):
     assert '<h4 class="name">TEST-SERVICE</h4>' in security_html
 
 
-def test_security_incidents_section_uses_semantic_heading_hierarchy(tmp_path):
+def test_security_incidents_section_uses_semantic_heading_hierarchy(populated_security_db):
     records = _sample_records()
-    db_path = _populated_security_db(tmp_path)
 
-    security_html = client(records, security_db=db_path).get("/security", headers=HEADERS).text
+    security_html = (
+        client(records, security_db=populated_security_db).get("/security", headers=HEADERS).text
+    )
     security_headings = _assert_no_skipped_heading_levels(security_html)
     assert (2, "Incident feed") in security_headings
     assert (3, "TEST-OPEN-INCIDENT") in security_headings
@@ -1207,9 +1241,8 @@ def test_fallback_pages_use_semantic_heading_hierarchy(tmp_path):
     assert _assert_no_skipped_heading_levels(locked_html) == [(1, "Keep"), (2, "Sources")]
 
 
-def test_refusal_and_unavailable_pages_use_alert_role_exclusively(tmp_path):
+def test_refusal_and_unavailable_pages_use_alert_role_exclusively(tmp_path, populated_security_db):
     records = _sample_records()
-    db_path = _populated_security_db(tmp_path)
 
     refused = client(records).get("/", headers={})
     assert refused.status_code == 403
@@ -1226,7 +1259,9 @@ def test_refusal_and_unavailable_pages_use_alert_role_exclusively(tmp_path):
     assert '<p class="locked" role="alert">Security database unavailable.</p>' in unavailable.text
 
     normal_inventory = client(records).get("/", headers=HEADERS).text
-    normal_security = client(records, security_db=db_path).get("/security", headers=HEADERS).text
+    normal_security = (
+        client(records, security_db=populated_security_db).get("/security", headers=HEADERS).text
+    )
     assert 'role="alert"' not in normal_inventory
     assert 'role="alert"' not in normal_security
 
@@ -1259,25 +1294,23 @@ def test_inventory_status_and_empty_states_use_status_role():
     )
 
 
-def test_security_status_and_empty_states_use_status_role(tmp_path):
+def test_security_status_and_empty_states_use_status_role(empty_security_db, populated_security_db):
     unconfigured_sec = client([], security_db=None).get("/security", headers=HEADERS).text
     assert (
         '<p class="sub" role="status">Security database is not configured.</p>' in unconfigured_sec
     )
 
-    schema = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
-    empty_db = tmp_path / "empty.sqlite3"
-    with closing(sqlite3.connect(empty_db)) as db:
-        db.executescript(schema.read_text(encoding="ascii"))
-    empty_sec = client([], security_db=empty_db).get("/security", headers=HEADERS).text
+    empty_sec = client([], security_db=empty_security_db).get("/security", headers=HEADERS).text
     assert '<p class="sub" role="status">No people recorded.</p>' in empty_sec
     assert '<p class="sub" role="status">No matched incidents recorded.</p>' in empty_sec
 
-    closed_db = _populated_security_db(tmp_path)
-    with closing(sqlite3.connect(closed_db)) as db, db:
-        db.execute(
-            "UPDATE incidents SET state = 'done', state_checked_on = '2026-02-04' WHERE id = 1"
-        )
+    closed_db = populated_security_db
+    with closing(sqlite3.connect(closed_db)) as db:
+        db.execute("PRAGMA synchronous = OFF")
+        with db:
+            db.execute(
+                "UPDATE incidents SET state = 'done', state_checked_on = '2026-02-04' WHERE id = 1"
+            )
     no_open_sec = client([], security_db=closed_db).get("/security", headers=HEADERS).text
     assert '<p class="sub" role="status">No open incidents.</p>' in no_open_sec
 
