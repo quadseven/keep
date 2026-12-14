@@ -1,4 +1,5 @@
 import threading
+from datetime import UTC, datetime
 
 import pytest
 
@@ -237,25 +238,69 @@ def test_active_client_in_both_stat_sta_and_rest_user_is_emitted_once_online():
     assert obs.last_seen is not None and int(obs.last_seen.timestamp()) == 1700000200
 
 
-def test_offline_known_clients_from_rest_user_are_emitted_with_fallbacks_and_sorted():
+@pytest.mark.parametrize(
+    ("row", "expected_ref", "expected_name", "expected_detail", "expected_last_seen"),
+    [
+        # RFC 7042 documentation range (00:00:5E:00:53:xx)
+        (
+            {
+                "mac": "00-00-5E-00-53-32",
+                "name": "workstation",
+                "hostname": "ws.example.com",
+                "is_wired": True,
+                "last_seen": 1700000100,
+            },
+            "00:00:5e:00:53:32",
+            "workstation",
+            "wired",
+            datetime.fromtimestamp(1700000100, UTC),
+        ),
+        (
+            {
+                "mac": "00:00:5E:00:53:31",
+                "hostname": "tablet.example.com",
+                "is_wired": False,
+            },
+            "00:00:5e:00:53:31",
+            "tablet.example.com",
+            "wireless",
+            None,
+        ),
+        (
+            {
+                "mac": "00:00:5e:00:53:30",
+                "last_seen": 1700000000,
+            },
+            "00:00:5e:00:53:30",
+            "00:00:5e:00:53:30",
+            None,
+            datetime.fromtimestamp(1700000000, UTC),
+        ),
+    ],
+)
+def test_offline_known_client_fallbacks_are_emitted(
+    row, expected_ref, expected_name, expected_detail, expected_last_seen
+):
+    [obs] = collector(api(known_clients=[row])).collect()
+    assert (obs.kind, obs.online, obs.ref, obs.macs) == (
+        Kind.CLIENT,
+        False,
+        expected_ref,
+        (expected_ref,),
+    )
+    assert (obs.name, obs.detail, obs.last_seen) == (
+        expected_name,
+        expected_detail,
+        expected_last_seen,
+    )
+
+
+def test_offline_known_clients_are_sorted_by_normalized_mac():
     # RFC 7042 documentation range (00:00:5E:00:53:xx)
     known = [
-        {
-            "mac": "00-00-5E-00-53-32",
-            "name": "workstation",
-            "hostname": "ws.example.com",
-            "is_wired": True,
-            "last_seen": 1700000100,
-        },
-        {
-            "mac": "00:00:5E:00:53:31",
-            "hostname": "tablet.example.com",
-            "is_wired": False,
-        },
-        {
-            "mac": "00:00:5e:00:53:30",
-            "last_seen": 1700000000,
-        },
+        {"mac": "00-00-5E-00-53-32", "name": "workstation"},
+        {"mac": "00:00:5E:00:53:31", "hostname": "tablet.example.com"},
+        {"mac": "00:00:5e:00:53:30"},
     ]
 
     observations = collector(api(known_clients=known)).collect()
@@ -264,21 +309,6 @@ def test_offline_known_clients_from_rest_user_are_emitted_with_fallbacks_and_sor
         "00:00:5e:00:53:31",
         "00:00:5e:00:53:32",
     ]
-    assert all(obs.kind is Kind.CLIENT and obs.online is False for obs in observations)
-    assert all(obs.macs == (obs.ref,) for obs in observations)
-
-    mac_only, host_fallback, named = observations
-    assert mac_only.name == "00:00:5e:00:53:30"
-    assert mac_only.detail is None
-    assert mac_only.last_seen is not None and mac_only.last_seen.year == 2023
-
-    assert host_fallback.name == "tablet.example.com"
-    assert host_fallback.detail == "wireless"
-    assert host_fallback.last_seen is None
-
-    assert named.name == "workstation"
-    assert named.detail == "wired"
-    assert named.last_seen is not None and int(named.last_seen.timestamp()) == 1700000100
 
 
 def test_rest_user_duplicate_mac_is_emitted_once():

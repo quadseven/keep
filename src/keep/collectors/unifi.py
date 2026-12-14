@@ -161,6 +161,7 @@ class UnifiCollector:
 
         known_observations: list[Observation] = []
         for item in known_clients:
+            # parse.mac() validates MAC syntax and rejects all-zero, broadcast, and multicast.
             address = mac(item.get("mac"))
             if address is None or address in seen_macs:
                 continue
