@@ -16,6 +16,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from keep import api, security
 from keep.collectors.action1 import Action1Collector
 from keep.collectors.proxmox import ProxmoxCollector
+from keep.collectors.tailscale import TailscaleCollector
 from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, localapi_whois
 from keep.inventory import build
@@ -198,6 +199,11 @@ def from_env() -> FastAPI:
             env("KEEP_PROXMOX_BASE_URL"),
             env("KEEP_PROXMOX_API_TOKEN"),
             env("KEEP_PROXMOX_CERT_PEM"),
+        ),
+        TailscaleCollector(
+            env("KEEP_TAILSCALE_API_KEY"),
+            env("KEEP_TAILSCALE_TAILNET"),
+            env("KEEP_TAILSCALE_BASE_URL"),
         ),
     ]
     interval = float(env("KEEP_COLLECT_INTERVAL_SECONDS") or DEFAULT_INTERVAL_SECONDS)

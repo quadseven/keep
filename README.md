@@ -9,6 +9,7 @@ Keep is read-only. It reads each source's API, joins the records into devices, a
 - Action1: managed endpoints, missing updates, vulnerability counts, reboot state, online state.
 - UniFi Network, local console API: adopted network devices with firmware state, and connected clients.
 - Proxmox VE: cluster nodes with pending APT package update counts, QEMU VMs, and LXC containers.
+- Tailscale: tailnet devices, online state, last seen, OS and client version, and posture serial numbers.
 - One page with a source status panel, a worst-first list, and folded lists for unknown, healthy and network-only devices.
 - A read-only JSON API for agents: `GET /api/v1/devices` and `GET /api/v1/sources`.
 - Sign-in by Tailscale identity.
