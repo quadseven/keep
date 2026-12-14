@@ -1,4 +1,5 @@
 import threading
+from datetime import UTC, datetime
 
 import pytest
 
@@ -30,12 +31,19 @@ def client(**over):
     return item
 
 
-def api(devices=None, clients=None, rc="ok"):
+def api(devices=None, clients=None, known_clients=None, rc="ok"):
     calls = []
 
     def fetch(url, headers=None, trust_pem=None):
         calls.append((url, headers, trust_pem))
-        rows = devices if url.endswith("stat/device") else clients
+        if url.endswith("stat/device"):
+            rows = devices
+        elif url.endswith("stat/sta"):
+            rows = clients
+        elif url.endswith("rest/user"):
+            rows = known_clients
+        else:
+            raise AssertionError(f"unexpected path: {url}")
         return {"meta": {"rc": rc}, "data": rows if rows is not None else []}
 
     fetch.calls = calls
@@ -117,11 +125,16 @@ def test_an_out_of_range_last_seen_stays_unknown_instead_of_failing_the_source(s
 
 
 def test_devices_and_clients_are_fetched_concurrently():
-    barrier = threading.Barrier(2, timeout=2.0)
+    barrier = threading.Barrier(3, timeout=2.0)
 
     def fetch(url, headers=None, trust_pem=None):
         barrier.wait()
-        rows = [device()] if url.endswith("stat/device") else [client()]
+        if url.endswith("stat/device"):
+            rows = [device()]
+        elif url.endswith("stat/sta"):
+            rows = [client()]
+        else:
+            rows = []
         return {"meta": {"rc": "ok"}, "data": rows}
 
     d, c = collector(fetch).collect()
@@ -145,8 +158,10 @@ def test_output_order_is_devices_then_clients_even_when_clients_finish_first():
         if url.endswith("stat/device"):
             assert clients_done.wait(timeout=2.0)
             return {"meta": {"rc": "ok"}, "data": devices_payload}
-        clients_done.set()
-        return {"meta": {"rc": "ok"}, "data": clients_payload}
+        if url.endswith("stat/sta"):
+            clients_done.set()
+            return {"meta": {"rc": "ok"}, "data": clients_payload}
+        return {"meta": {"rc": "ok"}, "data": []}
 
     observations = collector(fetch).collect()
     assert [obs.kind for obs in observations] == [
@@ -164,7 +179,7 @@ def test_output_order_is_devices_then_clients_even_when_clients_finish_first():
     assert len({obs.observed_at for obs in observations}) == 1
 
 
-@pytest.mark.parametrize("failing_path", ["stat/device", "stat/sta"])
+@pytest.mark.parametrize("failing_path", ["stat/device", "stat/sta", "rest/user"])
 @pytest.mark.parametrize(
     ("error", "match"),
     [
@@ -176,8 +191,170 @@ def test_partial_endpoint_failure_fails_closed(failing_path, error, match):
     def fetch(url, headers=None, trust_pem=None):
         if url.endswith(failing_path):
             raise error
-        rows = [device()] if url.endswith("stat/device") else [client()]
+        if url.endswith("stat/device"):
+            rows = [device()]
+        elif url.endswith("stat/sta"):
+            rows = [client()]
+        else:
+            rows = []
         return {"meta": {"rc": "ok"}, "data": rows}
 
     with pytest.raises(type(error), match=match):
         collector(fetch).collect()
+
+
+def test_active_client_in_both_stat_sta_and_rest_user_is_emitted_once_online():
+    # RFC 7042 documentation range (00:00:5E:00:53:xx)
+    active_mac = "00:00:5e:00:53:20"
+    known_mac = "00-00-5E-00-53-20"
+    fetch = api(
+        clients=[
+            {
+                "mac": active_mac,
+                "name": "laptop-active",
+                "hostname": "laptop.example.com",
+                "is_wired": False,
+                "last_seen": 1700000200,
+            }
+        ],
+        known_clients=[
+            {
+                "mac": known_mac,
+                "name": "laptop-stale",
+                "hostname": "stale.example.com",
+                "is_wired": True,
+                "last_seen": 1700000100,
+            }
+        ],
+    )
+
+    [obs] = collector(fetch).collect()
+    assert obs.kind is Kind.CLIENT
+    assert obs.ref == active_mac
+    assert obs.macs == (active_mac,)
+    assert obs.online is True
+    assert obs.name == "laptop-active"
+    assert obs.detail == "wireless"
+    assert obs.last_seen is not None and int(obs.last_seen.timestamp()) == 1700000200
+
+
+@pytest.mark.parametrize(
+    ("row", "expected_ref", "expected_name", "expected_detail", "expected_last_seen"),
+    [
+        # RFC 7042 documentation range (00:00:5E:00:53:xx)
+        (
+            {
+                "mac": "00-00-5E-00-53-32",
+                "name": "workstation",
+                "hostname": "ws.example.com",
+                "is_wired": True,
+                "last_seen": 1700000100,
+            },
+            "00:00:5e:00:53:32",
+            "workstation",
+            "wired",
+            datetime.fromtimestamp(1700000100, UTC),
+        ),
+        (
+            {
+                "mac": "00:00:5E:00:53:31",
+                "hostname": "tablet.example.com",
+                "is_wired": False,
+            },
+            "00:00:5e:00:53:31",
+            "tablet.example.com",
+            "wireless",
+            None,
+        ),
+        (
+            {
+                "mac": "00:00:5e:00:53:30",
+                "last_seen": 1700000000,
+            },
+            "00:00:5e:00:53:30",
+            "00:00:5e:00:53:30",
+            None,
+            datetime.fromtimestamp(1700000000, UTC),
+        ),
+    ],
+)
+def test_offline_known_client_fallbacks_are_emitted(
+    row, expected_ref, expected_name, expected_detail, expected_last_seen
+):
+    [obs] = collector(api(known_clients=[row])).collect()
+    assert (obs.kind, obs.online, obs.ref, obs.macs) == (
+        Kind.CLIENT,
+        False,
+        expected_ref,
+        (expected_ref,),
+    )
+    assert (obs.name, obs.detail, obs.last_seen) == (
+        expected_name,
+        expected_detail,
+        expected_last_seen,
+    )
+
+
+def test_offline_known_clients_are_sorted_by_normalized_mac():
+    # RFC 7042 documentation range (00:00:5E:00:53:xx)
+    known = [
+        {"mac": "00-00-5E-00-53-32", "name": "workstation"},
+        {"mac": "00:00:5E:00:53:31", "hostname": "tablet.example.com"},
+        {"mac": "00:00:5e:00:53:30"},
+    ]
+
+    observations = collector(api(known_clients=known)).collect()
+    assert [obs.ref for obs in observations] == [
+        "00:00:5e:00:53:30",
+        "00:00:5e:00:53:31",
+        "00:00:5e:00:53:32",
+    ]
+
+
+def test_rest_user_duplicate_mac_is_emitted_once():
+    # RFC 7042 documentation range (00:00:5E:00:53:xx)
+    known = [
+        {"mac": "00:00:5e:00:53:35", "name": "first-entry", "is_wired": True},
+        {"mac": "00-00-5E-00-53-35", "name": "second-entry", "is_wired": False},
+    ]
+
+    [obs] = collector(api(known_clients=known)).collect()
+    assert obs.ref == "00:00:5e:00:53:35"
+    assert obs.name == "first-entry"
+    assert obs.online is False
+
+
+def test_rest_user_invalid_multicast_blank_and_device_macs_are_skipped():
+    # RFC 7042 documentation range (00:00:5E:00:53:xx)
+    device_mac = "00:00:5e:00:53:10"
+    valid_client_mac = "00:00:5e:00:53:40"
+    # RFC 7042 section 2.1.2 multicast documentation range (01:00:5E:90:10:00-FF)
+    multicast_mac = "01:00:5e:90:10:01"
+    known = [
+        {"name": "missing-mac"},
+        {"mac": "", "name": "blank-mac"},
+        {"mac": "not-a-mac", "name": "bad-mac"},
+        {"mac": "00:00:00:00:00:00", "name": "all-zero-mac"},
+        {"mac": "ff:ff:ff:ff:ff:ff", "name": "broadcast-mac"},
+        {"mac": multicast_mac, "name": "multicast-mac"},
+        {"mac": device_mac.upper(), "name": "device-duplicate"},
+        {"mac": valid_client_mac, "hostname": "desktop.example.com", "last_seen": 1700000300},
+    ]
+
+    observations = collector(api(devices=[device(mac=device_mac)], known_clients=known)).collect()
+    assert len(observations) == 2
+    dev, cli = observations
+    assert dev.kind is Kind.NETWORK_DEVICE and dev.ref == device_mac
+    assert cli.kind is Kind.CLIENT and cli.ref == valid_client_mac and cli.online is False
+    assert cli.name == "desktop.example.com"
+
+
+def test_active_client_matching_device_mac_is_not_duplicated():
+    # RFC 7042 documentation range (00:00:5E:00:53:xx)
+    device_mac = "00:00:5e:00:53:10"
+    observations = collector(
+        api(devices=[device(mac=device_mac)], clients=[client(mac=device_mac)])
+    ).collect()
+    assert len(observations) == 1
+    assert observations[0].kind is Kind.NETWORK_DEVICE
+    assert observations[0].ref == device_mac

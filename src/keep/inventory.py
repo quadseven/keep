@@ -9,9 +9,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import IntEnum
 
+from keep.collectors.parse import mac
 from keep.model import Kind, Observation, SourceRecord, SourceState
 
 
@@ -48,7 +49,10 @@ class Device:
 
     @property
     def detail(self) -> str | None:
-        return next((o.detail for o in self.observations if o.detail), None)
+        details = dict.fromkeys(
+            text for o in self.observations if o.detail and (text := o.detail.strip())
+        )
+        return ", ".join(details) or None
 
     @property
     def sort_key(self) -> tuple[int, int, str]:
@@ -107,7 +111,7 @@ def _join(observations: list[Observation]) -> list[list[Observation]]:
     passes = (
         (lambda o: [k] if (k := _norm_key(o.serial)) else [], False),
         (lambda o: [k] if (k := _norm_key(o.machine_id)) else [], True),
-        (lambda o: [k for m in o.macs if (k := _norm_key(m))], True),
+        (lambda o: [k for m in o.macs if (k := mac(m))], True),
     )
     for keys_of, check_machine_id in passes:
         first_seen: dict[str, int] = {}
@@ -124,11 +128,32 @@ def _join(observations: list[Observation]) -> list[list[Observation]]:
     return list(joined.values())
 
 
-def _ago(moment: datetime, now: datetime) -> str:
-    days = (now - moment).days
-    if days >= 1:
-        return f"{days} day{'s' if days != 1 else ''} ago"
-    return "today"
+def _unit(count: int, singular: str) -> str:
+    return f"{count} {singular}{'s' if count != 1 else ''} ago"
+
+
+def relative_age(moment: datetime, now: datetime) -> str:
+    seconds = max(0, int((now - moment).total_seconds()))
+    if seconds < 90:
+        return "just now"
+    if seconds < 5400:
+        return _unit(seconds // 60, "minute")
+    if seconds < 129600:
+        return _unit(seconds // 3600, "hour")
+    return _unit(seconds // 86400, "day")
+
+
+def relative_age_valid_until(moment: datetime, now: datetime) -> datetime:
+    seconds = max(0, int((now - moment).total_seconds()))
+    if seconds < 90:
+        next_seconds = 90
+    elif seconds < 5400:
+        next_seconds = (seconds // 60 + 1) * 60
+    elif seconds < 129600:
+        next_seconds = (seconds // 3600 + 1) * 3600
+    else:
+        next_seconds = (seconds // 86400 + 1) * 86400
+    return moment + timedelta(seconds=next_seconds)
 
 
 def _findings(observation: Observation, now: datetime) -> list[Finding]:
@@ -150,7 +175,7 @@ def _findings(observation: Observation, now: datetime) -> list[Finding]:
             )
         )
     if o.online is False:
-        when = f", last seen {_ago(o.last_seen, now)}" if o.last_seen else ""
+        when = f", last seen {relative_age(o.last_seen, now)}" if o.last_seen else ""
         found.append(Finding(Severity.HIGH, "offline", f"Offline{when}", o.link))
     if o.updates_critical:
         found.append(

@@ -1,4 +1,4 @@
-"""UniFi Network: adopted network devices and the clients connected now."""
+"""UniFi Network: adopted network devices, active clients, and known offline clients."""
 
 from __future__ import annotations
 
@@ -45,6 +45,15 @@ def _epoch(value: Any) -> datetime | None:
         # a display field, so it reads as unknown rather than failing the
         # whole source.
         return None
+
+
+def _client_detail(item: dict[str, Any], *, default: str | None = None) -> str | None:
+    is_wired = item.get("is_wired")
+    if is_wired is True:
+        return "wired"
+    if is_wired is False:
+        return "wireless"
+    return default
 
 
 class UnifiCollector:
@@ -110,19 +119,54 @@ class UnifiCollector:
             observed_at=now,
             kind=Kind.CLIENT,
             name=text(item.get("name")) or text(item.get("hostname")) or address,
-            detail="wired" if item.get("is_wired") is True else "wireless",
+            detail=_client_detail(item, default="wireless"),
             macs=(address,),
             online=True,
             last_seen=_epoch(item.get("last_seen")),
         )
 
+    def _known_client(self, item: dict[str, Any], address: str, now: datetime) -> Observation:
+        return Observation(
+            source=self.name,
+            ref=address,
+            observed_at=now,
+            kind=Kind.CLIENT,
+            name=text(item.get("name")) or text(item.get("hostname")) or address,
+            detail=_client_detail(item),
+            macs=(address,),
+            online=False,
+            last_seen=_epoch(item.get("last_seen")),
+        )
+
     def collect(self) -> list[Observation]:
         now = datetime.now(UTC)
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="keep-unifi") as pool:
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="keep-unifi") as pool:
             devices_future = pool.submit(self._get, "stat/device", "devices")
             clients_future = pool.submit(self._get, "stat/sta", "clients")
+            known_future = pool.submit(self._get, "rest/user", "known clients")
             devices = devices_future.result()
             clients = clients_future.result()
-        return [self._device(item, now) for item in devices] + [
-            self._client(item, now) for item in clients
-        ]
+            known_clients = known_future.result()
+
+        device_observations = [self._device(item, now) for item in devices]
+        seen_macs = {obs.ref for obs in device_observations}
+
+        active_observations: list[Observation] = []
+        for item in clients:
+            obs = self._client(item, now)
+            if obs.ref in seen_macs:
+                continue
+            seen_macs.add(obs.ref)
+            active_observations.append(obs)
+
+        known_observations: list[Observation] = []
+        for item in known_clients:
+            # parse.mac() validates MAC syntax and rejects all-zero, broadcast, and multicast.
+            address = mac(item.get("mac"))
+            if address is None or address in seen_macs:
+                continue
+            seen_macs.add(address)
+            known_observations.append(self._known_client(item, address, now))
+        known_observations.sort(key=lambda obs: obs.ref)
+
+        return device_observations + active_observations + known_observations

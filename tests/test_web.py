@@ -1,8 +1,10 @@
 import asyncio
 import os
 import sqlite3
+import threading
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
 from ipaddress import ip_network
 from pathlib import Path
 
@@ -10,7 +12,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from fixtures import TAILNET_CLIENT, TEST_TAILNET
+from fixtures import TAILNET_CLIENT, TEST_TAILNET, mac
+from keep import security as security_module
 from keep import web as web_module
 from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, Who
@@ -145,6 +148,137 @@ def test_gzip_compresses_large_responses_and_keeps_security_headers():
         assert response.headers["x-frame-options"] == "DENY"
         assert response.headers["x-content-type-options"] == "nosniff"
     assert len(web.get("/api/v1/devices", headers=headers).json()["devices"]) == 10
+
+
+TRIAGE_SOURCE_A = "TEST-SOURCE-A <b>"
+TRIAGE_SOURCE_A_ESCAPED = "TEST-SOURCE-A &lt;b&gt;"
+TRIAGE_SOURCE_B = "TEST-SOURCE-B <i>"
+TRIAGE_SOURCE_B_ESCAPED = "TEST-SOURCE-B &lt;i&gt;"
+
+
+def _triage_attention_items(source: str) -> list[Observation]:
+    # 5 attention devices: 2 critical, 1 high, 1 medium, 1 low.
+    return [
+        obs("TEST-CRIT-1", ref="1", source=source, vulns_critical=2, updates_critical=1),
+        obs("TEST-CRIT-2", ref="2", source=source, vulns_critical=1),
+        obs("TEST-HIGH-1", ref="3", source=source, vulns_critical=0, updates_critical=3),
+        obs("TEST-MED-1", ref="4", source=source, vulns_critical=0, updates_other=2),
+        obs("TEST-LOW-1", ref="5", source=source, vulns_critical=0, reboot_required=True),
+    ]
+
+
+def _triage_non_attention_items(source: str) -> list[Observation]:
+    # 1 unknown (online=None) and 2 healthy devices.
+    return [
+        obs("TEST-UNKNOWN-1", ref="6", source=source, vulns_critical=0, online=None),
+        obs("TEST-HEALTHY-1", ref="7", source=source, vulns_critical=0),
+        obs("TEST-HEALTHY-2", ref="8", source=source, vulns_critical=0),
+    ]
+
+
+def _triage_sample_response():
+    primary_items = _triage_attention_items(TRIAGE_SOURCE_A) + _triage_non_attention_items(
+        TRIAGE_SOURCE_A
+    )
+    client_item = Observation(
+        source=TRIAGE_SOURCE_B, ref="9", observed_at=NOW, kind=Kind.CLIENT, name="TEST-CLIENT"
+    )
+    source_a = SourceRecord(
+        TRIAGE_SOURCE_A, SourceState.OK, last_success=NOW, observations=primary_items
+    )
+    source_b = SourceRecord(
+        TRIAGE_SOURCE_B, SourceState.OK, last_success=NOW, observations=[client_item]
+    )
+    failures = [SourceFailure(TRIAGE_SOURCE_B, NOW, "timed out")]
+    return client([source_a, source_b], failures=failures).get("/", headers=HEADERS)
+
+
+def test_triage_summary_strip_shows_bucket_counts_and_links():
+    response = _triage_sample_response()
+    assert response.status_code == 200
+    text = response.text
+
+    # Summary strip sits between sources and the attention section.
+    assert text.index('class="src"') < text.index('class="triage"') < text.index('id="attention"')
+
+    # Expected bucket counts from _triage_sample_response:
+    # 5 attention (2 crit + 1 high + 1 med + 1 low), 1 unknown, 2 healthy, 1 client, 1 failure.
+    expected_chips = (
+        '<a class="chip" href="#attention">Needs attention <b>5</b></a>',
+        '<a class="chip" href="#unknown">Unknown <b>1</b></a>',
+        '<a class="chip" href="#healthy">Healthy <b>2</b></a>',
+        '<a class="chip" href="#clients">Clients <b>1</b></a>',
+        '<a class="chip bad" href="#failures">Failures <b>1</b></a>',
+    )
+    for chip in expected_chips:
+        assert chip in text
+
+
+def test_triage_summary_strip_anchors_and_escapes_sources():
+    response = _triage_sample_response()
+    assert response.status_code == 200
+    text = response.text
+
+    for anchor_id in ("attention", "unknown", "healthy", "clients", "failures"):
+        assert f'id="{anchor_id}"' in text
+
+    # Source labels containing HTML markup must be escaped in rendered output.
+    assert TRIAGE_SOURCE_A_ESCAPED in text
+    assert TRIAGE_SOURCE_A not in text
+    assert TRIAGE_SOURCE_B_ESCAPED in text
+    assert TRIAGE_SOURCE_B not in text
+
+
+def test_triage_summary_strip_shows_severity_breakdown_and_keeps_csp():
+    response = _triage_sample_response()
+    assert response.status_code == 200
+    text = response.text
+
+    assert response.headers["content-security-policy"] == (
+        "default-src 'none'; style-src 'unsafe-inline'"
+    )
+    assert "<script" not in text.lower()
+
+    # Expected worst-severity counts from _triage_attention_items: 2 crit, 1 high, 1 med, 1 low.
+    expected_severities = (
+        '<span class="sev critical">critical: <b>2</b></span>',
+        '<span class="sev high">high: <b>1</b></span>',
+        '<span class="sev medium">medium: <b>1</b></span>',
+        '<span class="sev low">low: <b>1</b></span>',
+    )
+    for badge in expected_severities:
+        assert badge in text
+
+
+def test_triage_summary_strip_omits_failures_and_severity_row_when_clear():
+    healthy = obs("TEST-HEALTHY-1", ref="1", source=TRIAGE_SOURCE_A, vulns_critical=0)
+    source_a = SourceRecord(
+        TRIAGE_SOURCE_A, SourceState.OK, last_success=NOW, observations=[healthy]
+    )
+    text = client([source_a]).get("/", headers=HEADERS).text
+
+    assert '<a class="chip" href="#attention">Needs attention <b>0</b></a>' in text
+    assert '<span class="chip mute">Unknown <b>0</b></span>' in text
+    assert '<a class="chip" href="#healthy">Healthy <b>1</b></a>' in text
+    assert '<span class="chip mute">Clients <b>0</b></span>' in text
+    assert 'href="#failures"' not in text
+    assert 'id="failures"' not in text
+    assert "Attention by severity:" not in text
+    assert TRIAGE_SOURCE_A_ESCAPED in text and TRIAGE_SOURCE_A not in text
+
+
+def test_triage_summary_strip_fails_closed_when_no_source_has_succeeded():
+    record = SourceRecord(TRIAGE_SOURCE_A, SourceState.FAILED, reason="timed out")
+    failures = [SourceFailure(TRIAGE_SOURCE_A, NOW, "timed out")]
+    text = client([record], failures=failures).get("/", headers=HEADERS).text
+
+    assert "No source has been read yet. Triage counts are unavailable" in text
+    assert "Healthy" not in text
+    assert "Needs attention <b>0</b>" not in text
+    assert "Attention by severity:" not in text
+    assert '<a class="chip bad" href="#failures">Failures <b>1</b></a>' in text
+    assert 'id="failures"' in text
+    assert TRIAGE_SOURCE_A_ESCAPED in text and TRIAGE_SOURCE_A not in text
 
 
 def _sample_records():
@@ -446,6 +580,19 @@ def test_readyz_reflects_collector_thread_state():
     assert stopped_response.text == "collector stopped"
 
 
+def test_readyz_returns_503_when_runner_thread_is_none_or_missing():
+    class NoneThreadRunner:
+        thread = None
+
+    class NoThreadRunner:
+        pass
+
+    for runner in (NoneThreadRunner(), NoThreadRunner()):
+        response = _client_with_runner(runner).get("/readyz")
+        assert response.status_code == 503
+        assert response.text == "collector stopped"
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -666,3 +813,538 @@ def test_html_css_includes_focus_visible_and_minimum_target_sizes():
         "header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;"
         in style
     )
+
+
+class _SequenceCollector:
+    name = "Action1"
+
+    def __init__(self, batches):
+        self._batches = list(batches)
+
+    def missing(self):
+        return []
+
+    def collect(self):
+        return self._batches.pop(0)
+
+
+def _security_db_with_owner(tmp_path: Path) -> Path:
+    schema = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
+    db_path = tmp_path / "security.sqlite3"
+    with closing(sqlite3.connect(db_path)) as db:
+        db.executescript(schema.read_text(encoding="ascii"))
+        db.executescript("""
+            INSERT INTO people (id, name) VALUES (1, 'TEST-OPERATOR');
+            INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
+                (1, 'Action1', 'TEST-REF-1', 'TEST-OWNER-LABEL');
+        """)
+    return db_path
+
+
+def _client_with_runner(runner, *, security_db: Path | None = None) -> TestClient:
+    who = Who("operator@example.com", "TEST-NODE-1")
+    gate = Gate(
+        TOKEN,
+        ["127.0.0.1/32"],
+        {"operator@example.com"},
+        set(),
+        lambda _: who,
+        TEST_TAILNET,
+    )
+    app = create_app(gate, runner, security_db=security_db)
+    return TestClient(app, client=("127.0.0.1", 5000))
+
+
+def _install_build_spies(monkeypatch) -> dict[str, int]:
+    counts = {"web_builds": 0, "security_builds": 0, "index_calls": 0}
+    real_web_build = web_module.build
+    real_security_build = security_module.build
+    real_index_devices = security_module.index_devices
+
+    def spy_web_build(records, now):
+        counts["web_builds"] += 1
+        return real_web_build(records, now)
+
+    def spy_security_build(records, now):
+        counts["security_builds"] += 1
+        return real_security_build(records, now)
+
+    def spy_index_devices(view):
+        counts["index_calls"] += 1
+        return real_index_devices(view)
+
+    monkeypatch.setattr(web_module, "build", spy_web_build)
+    monkeypatch.setattr(security_module, "build", spy_security_build)
+    monkeypatch.setattr(security_module, "index_devices", spy_index_devices)
+    return counts
+
+
+def _assert_generation_endpoints(
+    web: TestClient, expected_name: str, expected_critical: int
+) -> None:
+    for _ in range(2):
+        assert expected_name in web.get("/", headers=HEADERS).text
+        assert (
+            web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]["name"]
+            == expected_name
+        )
+        assert expected_name in web.get("/security", headers=HEADERS).text
+        sec_payload = web.get("/api/v1/security", headers=HEADERS).json()
+        device = sec_payload["people"][0]["devices"][0]
+        assert (device["name"], device["readings"][0]["updates_critical"]) == (
+            expected_name,
+            expected_critical,
+        )
+
+
+def test_real_runner_caches_inventory_view_and_device_index_per_generation(monkeypatch, tmp_path):
+    db_path = _security_db_with_owner(tmp_path)
+    collector = _SequenceCollector(
+        [
+            [obs("TEST-GEN-1", ref="TEST-REF-1", updates_critical=2)],
+            [obs("TEST-GEN-2", ref="TEST-REF-1", updates_critical=7)],
+        ]
+    )
+    runner = Runner([collector], 60)
+    runner.collect_once()
+    counts = _install_build_spies(monkeypatch)
+    web = _client_with_runner(runner, security_db=db_path)
+
+    _assert_generation_endpoints(web, "TEST-GEN-1", 2)
+    assert counts == {"web_builds": 1, "security_builds": 0, "index_calls": 1}
+
+    runner.collect_once()
+    _assert_generation_endpoints(web, "TEST-GEN-2", 7)
+    assert counts == {"web_builds": 2, "security_builds": 0, "index_calls": 2}
+
+
+def test_offline_last_seen_rollover_rebuilds_view_but_keeps_security_device_index(
+    monkeypatch, tmp_path
+):
+    db_path = _security_db_with_owner(tmp_path)
+    last_seen = datetime(2026, 1, 2, 12, 0, tzinfo=UTC)
+    collector = _SequenceCollector(
+        [
+            [
+                obs(
+                    "TEST-OFFLINE",
+                    ref="TEST-REF-1",
+                    online=False,
+                    last_seen=last_seen,
+                    vulns_critical=0,
+                    updates_critical=0,
+                )
+            ]
+        ]
+    )
+    runner = Runner([collector], 60)
+    runner.collect_once()
+
+    class FakeDatetime(datetime):
+        current = last_seen + timedelta(hours=12)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    monkeypatch.setattr(web_module, "datetime", FakeDatetime)
+    counts = _install_build_spies(monkeypatch)
+    web = _client_with_runner(runner, security_db=db_path)
+
+    assert "Offline, last seen 12 hours ago" in web.get("/", headers=HEADERS).text
+    assert web.get("/api/v1/security", headers=HEADERS).status_code == 200
+    assert counts == {"web_builds": 1, "security_builds": 0, "index_calls": 1}
+
+    FakeDatetime.current = last_seen + timedelta(hours=13) - timedelta(seconds=1)
+    assert "Offline, last seen 12 hours ago" in web.get("/", headers=HEADERS).text
+    assert counts["web_builds"] == 1
+
+    FakeDatetime.current = last_seen + timedelta(hours=13)
+    assert "Offline, last seen 13 hours ago" in web.get("/", headers=HEADERS).text
+    api_devices_hour13 = web.get("/api/v1/devices", headers=HEADERS).json()
+    sec_payload = web.get("/api/v1/security", headers=HEADERS).json()
+    assert (
+        api_devices_hour13["devices"][0]["findings"][0]["summary"],
+        sec_payload["people"][0]["devices"][0]["name"],
+        counts,
+    ) == (
+        "Offline, last seen 13 hours ago",
+        "TEST-OFFLINE",
+        {"web_builds": 2, "security_builds": 0, "index_calls": 1},
+    )
+
+
+def test_fake_runner_without_snapshot_with_generation_falls_back_to_direct_build(monkeypatch):
+    builds = 0
+    real_build = web_module.build
+
+    def spy_build(records, now):
+        nonlocal builds
+        builds += 1
+        return real_build(records, now)
+
+    monkeypatch.setattr(web_module, "build", spy_build)
+    web = client([ok_record(obs("TEST-FALLBACK"))])
+
+    assert "TEST-FALLBACK" in web.get("/", headers=HEADERS).text
+    assert web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]["name"] == (
+        "TEST-FALLBACK"
+    )
+    assert builds == 2
+
+
+def _run_concurrent_cache_calls(call, first_entered: threading.Event, release: threading.Event):
+    results: list[object] = [None, None]
+    second_ready = threading.Event()
+
+    def worker(slot: int, signal_ready: bool) -> None:
+        if signal_ready:
+            second_ready.set()
+        results[slot] = call()
+
+    t1 = threading.Thread(target=worker, args=(0, False))
+    t2 = threading.Thread(target=worker, args=(1, True))
+    t1.start()
+    assert first_entered.wait(timeout=2)
+    t2.start()
+    assert second_ready.wait(timeout=2)
+    threading.Event().wait(0.05)
+    release.set()
+    t1.join(timeout=2)
+    t2.join(timeout=2)
+    assert not t1.is_alive() and not t2.is_alive()
+    return results
+
+
+def test_inventory_cache_get_view_serializes_concurrent_builds(monkeypatch):
+    cache = web_module._InventoryCache()
+    records = [ok_record(obs("TEST-CONCURRENT-VIEW"))]
+    first_entered = threading.Event()
+    release = threading.Event()
+    real_build = web_module.build
+    builds = 0
+
+    def slow_build(recs, now):
+        nonlocal builds
+        builds += 1
+        first_entered.set()
+        assert release.wait(timeout=2)
+        return real_build(recs, now)
+
+    monkeypatch.setattr(web_module, "build", slow_build)
+    results = _run_concurrent_cache_calls(
+        lambda: cache.get_view(records, 1, NOW), first_entered, release
+    )
+
+    assert builds == 1
+    assert results[0] is results[1]
+
+
+def test_inventory_cache_get_device_index_serializes_concurrent_builds(monkeypatch):
+    cache = web_module._InventoryCache()
+    records = [ok_record(obs("TEST-CONCURRENT-INDEX"))]
+    first_entered = threading.Event()
+    release = threading.Event()
+    real_build = web_module.build
+    real_index = security_module.index_devices
+    builds = 0
+    indexes = 0
+
+    def slow_build(recs, now):
+        nonlocal builds
+        builds += 1
+        first_entered.set()
+        assert release.wait(timeout=2)
+        return real_build(recs, now)
+
+    def spy_index(view):
+        nonlocal indexes
+        indexes += 1
+        return real_index(view)
+
+    monkeypatch.setattr(web_module, "build", slow_build)
+    monkeypatch.setattr(security_module, "index_devices", spy_index)
+    results = _run_concurrent_cache_calls(
+        lambda: cache.get_device_index(records, 1, NOW), first_entered, release
+    )
+
+    assert builds == 1
+    assert indexes == 1
+    assert results[0] is results[1]
+
+
+def test_inventory_cache_ignores_stale_generation_writes():
+    cache = web_module._InventoryCache()
+    records_gen2 = [ok_record(obs("TEST-GEN-2", ref="TEST-REF-2"))]
+    records_gen1 = [ok_record(obs("TEST-GEN-1", ref="TEST-REF-1"))]
+
+    view2 = cache.get_view(records_gen2, 2, NOW)
+    index2 = cache.get_device_index(records_gen2, 2, NOW)
+
+    stale_view = cache.get_view(records_gen1, 1, NOW)
+    stale_index = cache.get_device_index(records_gen1, 1, NOW)
+
+    assert stale_view is not view2
+    assert stale_index is not index2
+    assert cache.get_view(records_gen2, 2, NOW) is view2
+    assert cache.get_device_index(records_gen2, 2, NOW) is index2
+
+
+def test_inventory_cache_get_device_index_builds_when_same_generation_lacks_view_and_index(
+    monkeypatch,
+):
+    cache = web_module._InventoryCache()
+    cache._generation = 1
+    assert cache._view is None
+    assert cache._device_index is None
+
+    counts = _install_build_spies(monkeypatch)
+    records = [ok_record(obs("TEST-FALLTHROUGH", ref="TEST-REF-1"))]
+
+    index = cache.get_device_index(records, 1, NOW)
+
+    assert counts == {"web_builds": 1, "security_builds": 0, "index_calls": 1}
+    assert ("action1", "test-ref-1") in index
+    rank, device = index[("action1", "test-ref-1")]
+    assert rank == 0
+    assert device.name == "TEST-FALLTHROUGH"
+
+
+class _HeadingParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.headings: list[tuple[int, str]] = []
+        self._level: int | None = None
+        self._buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if len(tag) == 2 and tag[0] == "h" and tag[1] in "123456":
+            self._level = int(tag[1])
+            self._buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._level is not None:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._level is not None and tag == f"h{self._level}":
+            self.headings.append((self._level, "".join(self._buf).strip()))
+            self._level = None
+            self._buf = []
+
+
+def _headings(html: str) -> list[tuple[int, str]]:
+    parser = _HeadingParser()
+    parser.feed(html)
+    return parser.headings
+
+
+def _assert_no_skipped_heading_levels(html: str) -> list[tuple[int, str]]:
+    headings = _headings(html)
+    assert headings and headings[0][0] == 1
+    for (prev, _), (curr, _) in zip(headings, headings[1:], strict=False):
+        assert curr <= prev + 1, f"Skipped heading level: h{prev} -> h{curr} in {headings}"
+    return headings
+
+
+def _populated_security_db(tmp_path: Path) -> Path:
+    schema = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
+    db_path = tmp_path / "security.sqlite3"
+    with closing(sqlite3.connect(db_path)) as db:
+        db.executescript(schema.read_text(encoding="ascii"))
+        db.executescript("""
+            PRAGMA foreign_keys = ON;
+            INSERT INTO people (id, name) VALUES (1, 'TEST-PERSON');
+            INSERT INTO device_owners (person_id, source, source_ref, label)
+                VALUES (1, 'Action1', '1', 'TEST-CRIT-HOST');
+            INSERT INTO services (id, name) VALUES (1, 'TEST-SERVICE');
+            INSERT INTO service_accounts (person_id, service_id) VALUES (1, 1);
+            INSERT INTO crypto_accounts (person_id, service_id) VALUES (1, 1);
+            INSERT INTO incidents (id, kind, service_id, person_id, title, severity, action,
+                                   reported_on, state, state_checked_on) VALUES
+                (1, 'vendor', 1, NULL, 'TEST-OPEN-INCIDENT', 'high', 'Update client',
+                 '2026-02-01', 'open', '2026-02-01'),
+                (2, 'breach', 1, 1, 'TEST-CLOSED-INCIDENT', 'low', 'Review sign-ins',
+                 '2026-02-02', 'done', '2026-02-03');
+        """)
+    return db_path
+
+
+def test_inventory_page_uses_semantic_heading_hierarchy():
+    records = _sample_records()
+
+    inventory_html = client(records).get("/", headers=HEADERS).text
+    inventory_headings = _assert_no_skipped_heading_levels(inventory_html)
+    assert '<span class="name">' not in inventory_html
+    assert '<h3 class="name">TEST-CRIT-HOST</h3>' in inventory_html
+    assert '<h3 class="name">TEST-HEALTHY-HOST</h3>' in inventory_html
+    assert (3, "TEST-CRIT-HOST") in inventory_headings
+    assert (3, "TEST-PHONE") in inventory_headings
+
+    style = inventory_html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert ".name{margin:0;font-size:inherit;font-weight:600;overflow-wrap:anywhere}" in style
+
+
+def test_security_people_section_uses_semantic_heading_hierarchy(tmp_path):
+    records = _sample_records()
+    db_path = _populated_security_db(tmp_path)
+
+    security_html = client(records, security_db=db_path).get("/security", headers=HEADERS).text
+    security_headings = _assert_no_skipped_heading_levels(security_html)
+    assert '<span class="name">' not in security_html
+    assert (2, "TEST-PERSON") in security_headings
+    assert (4, "TEST-CRIT-HOST") in security_headings
+    assert (4, "TEST-SERVICE") in security_headings
+    assert '<h4 class="name">TEST-CRIT-HOST</h4>' in security_html
+    assert '<h4 class="name">TEST-SERVICE</h4>' in security_html
+
+
+def test_security_incidents_section_uses_semantic_heading_hierarchy(tmp_path):
+    records = _sample_records()
+    db_path = _populated_security_db(tmp_path)
+
+    security_html = client(records, security_db=db_path).get("/security", headers=HEADERS).text
+    security_headings = _assert_no_skipped_heading_levels(security_html)
+    assert (2, "Incident feed") in security_headings
+    assert (3, "TEST-OPEN-INCIDENT") in security_headings
+    assert (3, "TEST-CLOSED-INCIDENT") in security_headings
+    assert '<h3 class="name">TEST-OPEN-INCIDENT</h3>' in security_html
+    assert '<h3 class="name">TEST-CLOSED-INCIDENT</h3>' in security_html
+
+
+def test_fallback_pages_use_semantic_heading_hierarchy(tmp_path):
+    records = _sample_records()
+
+    unconfigured_html = client([], security_db=None).get("/security", headers=HEADERS).text
+    assert _assert_no_skipped_heading_levels(unconfigured_html) == [(1, "Security")]
+
+    unavailable_html = (
+        client([], security_db=tmp_path / "missing.sqlite3").get("/security", headers=HEADERS).text
+    )
+    assert _assert_no_skipped_heading_levels(unavailable_html) == [(1, "Security")]
+
+    locked_html = client(records).get("/", headers={}).text
+    assert _assert_no_skipped_heading_levels(locked_html) == [(1, "Keep"), (2, "Sources")]
+
+
+def test_refusal_and_unavailable_pages_use_alert_role_exclusively(tmp_path):
+    records = _sample_records()
+    db_path = _populated_security_db(tmp_path)
+
+    refused = client(records).get("/", headers={})
+    assert refused.status_code == 403
+    assert '<div class="locked" role="alert">' in refused.text
+
+    unconfigured_auth = client(records, token="").get("/", headers=HEADERS)
+    assert unconfigured_auth.status_code == 403
+    assert '<div class="locked" role="alert">' in unconfigured_auth.text
+
+    unavailable = client([], security_db=tmp_path / "missing.sqlite3").get(
+        "/security", headers=HEADERS
+    )
+    assert unavailable.status_code == 503
+    assert '<p class="locked" role="alert">Security database unavailable.</p>' in unavailable.text
+
+    normal_inventory = client(records).get("/", headers=HEADERS).text
+    normal_security = client(records, security_db=db_path).get("/security", headers=HEADERS).text
+    assert 'role="alert"' not in normal_inventory
+    assert 'role="alert"' not in normal_security
+
+
+def test_inventory_status_and_empty_states_use_status_role():
+    records = _sample_records()
+
+    filtered = client(records).get("/", params={"q": "no-such-device"}, headers=HEADERS).text
+    assert '<span role="status">Showing 0 of 7 devices (q: "no-such-device")</span>' in filtered
+    assert '<p class="sub" role="status">No devices match the current filters.</p>' in filtered
+
+    healthy_only = client(records).get("/", params={"q": "TEST-HEALTHY-HOST"}, headers=HEADERS).text
+    assert (
+        '<p class="sub" role="status">No devices needing attention match the current filters.</p>'
+        in healthy_only
+    )
+
+    unread = client([SourceRecord("Action1", SourceState.PENDING)]).get("/", headers=HEADERS).text
+    assert (
+        '<p class="sub" role="status">'
+        "No source has been read yet, so this list says nothing.</p>" in unread
+    )
+
+    nothing_flagged = (
+        client([ok_record(obs("TEST-CLEAN", vulns_critical=0))]).get("/", headers=HEADERS).text
+    )
+    assert (
+        '<p class="sub" role="status">Nothing flagged by the sources read so far.</p>'
+        in nothing_flagged
+    )
+
+
+def test_security_status_and_empty_states_use_status_role(tmp_path):
+    unconfigured_sec = client([], security_db=None).get("/security", headers=HEADERS).text
+    assert (
+        '<p class="sub" role="status">Security database is not configured.</p>' in unconfigured_sec
+    )
+
+    schema = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
+    empty_db = tmp_path / "empty.sqlite3"
+    with closing(sqlite3.connect(empty_db)) as db:
+        db.executescript(schema.read_text(encoding="ascii"))
+    empty_sec = client([], security_db=empty_db).get("/security", headers=HEADERS).text
+    assert '<p class="sub" role="status">No people recorded.</p>' in empty_sec
+    assert '<p class="sub" role="status">No matched incidents recorded.</p>' in empty_sec
+
+    closed_db = _populated_security_db(tmp_path)
+    with closing(sqlite3.connect(closed_db)) as db, db:
+        db.execute(
+            "UPDATE incidents SET state = 'done', state_checked_on = '2026-02-04' WHERE id = 1"
+        )
+    no_open_sec = client([], security_db=closed_db).get("/security", headers=HEADERS).text
+    assert '<p class="sub" role="status">No open incidents.</p>' in no_open_sec
+
+
+def test_source_card_css_uses_direct_child_selector_on_inventory_and_locked_pages():
+    rec = ok_record(obs("TEST-DEVICE", source="TEST-SOURCE-A"), name="TEST-SOURCE-A")
+    responses = [
+        client([rec]).get("/", headers=HEADERS),
+        client([rec]).get("/", headers={}),
+        client([rec], token="").get("/", headers=HEADERS),
+    ]
+    for response in responses:
+        style = response.text.split("<style>", 1)[1].split("</style>", 1)[0]
+        assert ".src > div,.dev{" in style
+        assert ".src div,.dev{" not in style
+
+
+def test_inventory_page_renders_sub_day_offline_age_and_joined_details():
+    shared = mac(0x21)
+    recent_offline = datetime.now(UTC) - timedelta(hours=3)
+    rec_a = ok_record(
+        obs(
+            "TEST-WORKSTATION",
+            source="TEST-SOURCE-A",
+            macs=(shared,),
+            detail="Workstation OS 14",
+            online=False,
+            last_seen=recent_offline,
+            vulns_critical=0,
+        ),
+        name="TEST-SOURCE-A",
+    )
+    rec_b = ok_record(
+        Observation(
+            source="TEST-SOURCE-B",
+            ref="net-1",
+            observed_at=NOW,
+            kind=Kind.CLIENT,
+            name="TEST-WORKSTATION-NET",
+            macs=(shared,),
+            detail="wired <b>192.0.2.10</b>",
+            online=True,
+        ),
+        name="TEST-SOURCE-B",
+    )
+    response = client([rec_a, rec_b]).get("/", headers=HEADERS)
+    assert response.status_code == 200
+    assert "Offline, last seen 3 hours ago" in response.text
+    assert "Workstation OS 14, wired &lt;b&gt;192.0.2.10&lt;/b&gt;" in response.text
+    assert "wired <b>192.0.2.10</b>" not in response.text

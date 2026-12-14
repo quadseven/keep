@@ -254,3 +254,89 @@ def test_security_serializer_matches_jsonable_encoder_when_populated():
     expected = jsonable_encoder(data)
     assert serialized == expected
     assert json.dumps(serialized) == json.dumps(expected)
+
+
+def test_joined_device_exposes_deduplicated_sorted_identifiers():
+    # RFC 7042 documentation range (00:00:5E:00:53:xx)
+    mac_a_upper = "00-00-5E-00-53-02"
+    mac_a_lower = "00:00:5e:00:53:02"
+    mac_b = "00:00:5E:00:53:01"
+    action1 = obs(
+        "TEST-JOINED",
+        source="Action1",
+        ref="a1-1",
+        serial="  TEST-SERIAL-001  ",
+        machine_id="  TEST-MACHINE-001  ",
+        macs=(mac_a_upper, mac_b),
+    )
+    tailscale = obs(
+        "TEST-JOINED-TS",
+        source="Tailscale",
+        ref="ts-1",
+        serial="test-serial-001",
+        machine_id="test-machine-001",
+        macs=(mac_a_lower,),
+    )
+    unifi = obs(
+        "TEST-JOINED-NET",
+        source="UniFi",
+        ref="uf-1",
+        kind=Kind.CLIENT,
+        macs=(mac_b,),
+        vulns_critical=None,
+    )
+    records = [
+        ok_record(action1, name="Action1"),
+        ok_record(tailscale, name="Tailscale"),
+        ok_record(unifi, name="UniFi"),
+    ]
+    devices = client(records).get("/api/v1/devices", headers=HEADERS).json()["devices"]
+    assert len(devices) == 1
+    assert devices[0]["sources"] == ["Action1", "Tailscale", "UniFi"]
+    assert devices[0]["identifiers"] == {
+        "serials": ["TEST-SERIAL-001"],
+        "machine_ids": ["test-machine-001"],
+        # RFC 7042 documentation range (00:00:5E:00:53:xx)
+        "macs": ["00:00:5e:00:53:01", "00:00:5e:00:53:02"],
+    }
+
+
+def test_identifiers_normalize_macs_and_exclude_invalid_values():
+    reading = obs(
+        "TEST-NORM",
+        ref="norm-1",
+        serial="N/A",
+        machine_id="00000000-0000-0000-0000-000000000000",
+        macs=(
+            # RFC 7042 documentation range (00:00:5E:00:53:xx)
+            "  00-00-5E-00-53-0B  ",
+            "00:00:5e:00:53:0b",
+            "00:00:5E:00:53:0A",
+            "",
+            "   ",
+            "not-a-mac",
+            "00:00:00:00:00:00",
+            "ff:ff:ff:ff:ff:ff",
+            # RFC 7042 section 2.1.2 multicast documentation range (01:00:5E:90:10:00-FF)
+            "01:00:5e:90:10:01",
+        ),
+    )
+    devices = client([ok_record(reading)]).get("/api/v1/devices", headers=HEADERS).json()["devices"]
+    assert len(devices) == 1
+    assert devices[0]["identifiers"] == {
+        "serials": [],
+        "machine_ids": [],
+        # RFC 7042 documentation range (00:00:5E:00:53:xx)
+        "macs": ["00:00:5e:00:53:0a", "00:00:5e:00:53:0b"],
+    }
+
+
+def test_device_without_identity_keys_returns_empty_identifier_lists():
+    reading = obs("TEST-NO-IDS", ref="no-ids-1")
+    devices = client([ok_record(reading)]).get("/api/v1/devices", headers=HEADERS).json()["devices"]
+    assert len(devices) == 1
+    assert devices[0]["identifiers"] == {
+        "serials": [],
+        "machine_ids": [],
+        "macs": [],
+    }

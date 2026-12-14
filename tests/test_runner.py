@@ -4,7 +4,7 @@ import threading
 import pytest
 
 from keep.model import SourceError, SourceState
-from keep.runner import Runner
+from keep.runner import FAILURES_KEPT, Runner
 
 
 class Fake:
@@ -127,3 +127,304 @@ def test_a_credential_with_a_trailing_newline_never_reaches_the_log(caplog):
     assert record.reason == "refused: header X-API-KEY has a control character"
     assert "TEST-KEY-0001" not in caplog.text
     assert not server.thread.is_alive()
+
+
+class StepStopEvent(threading.Event):
+    """Stop event that lets a fixed number of loop passes run without sleeping."""
+
+    def __init__(self, max_passes: int):
+        super().__init__()
+        self.max_passes = max_passes
+        self.wait_timeouts: list[float | None] = []
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.wait_timeouts.append(timeout)
+        if len(self.wait_timeouts) >= self.max_passes:
+            self.set()
+            return True
+        return False
+
+
+def test_start_runs_initial_collection_and_stops_cleanly():
+    collected = threading.Event()
+
+    class SignalingCollector:
+        name = "Signaling"
+
+        def __init__(self):
+            self.calls = 0
+
+        def missing(self):
+            return []
+
+        def collect(self):
+            self.calls += 1
+            collected.set()
+            return ["reading-1"]
+
+    collector = SignalingCollector()
+    runner = Runner([collector], 60)
+    [initial], initial_failures = runner.snapshot()
+    assert initial.state is SourceState.PENDING
+    assert initial.last_attempt is None
+    assert initial.last_success is None
+    assert not initial_failures
+
+    try:
+        runner.start()
+        assert collected.wait(timeout=2.0)
+        assert runner.thread.is_alive()
+        assert runner.thread.daemon is True
+        assert runner.thread.name == "keep-runner"
+    finally:
+        runner.stop.set()
+        runner.thread.join(timeout=2.0)
+
+    assert not runner.thread.is_alive()
+    assert collector.calls == 1
+    [record], failures = runner.snapshot()
+    assert record.state is SourceState.OK
+    assert record.reason is None
+    assert record.observations == ["reading-1"]
+    assert record.last_attempt is not None
+    assert record.last_success is not None
+    assert not failures
+
+
+def test_start_skips_collection_when_already_stopped():
+    class CountingCollector:
+        name = "Counting"
+
+        def __init__(self):
+            self.calls = 0
+
+        def missing(self):
+            return []
+
+        def collect(self):
+            self.calls += 1
+            return ["reading"]
+
+    collector = CountingCollector()
+    runner = Runner([collector], 60)
+    runner.stop.set()
+    runner.start()
+    runner.thread.join(timeout=2.0)
+
+    assert not runner.thread.is_alive()
+    assert collector.calls == 0
+    [record], failures = runner.snapshot()
+    assert record.state is SourceState.PENDING
+    assert record.last_attempt is None
+    assert not failures
+
+
+def test_stop_during_in_flight_collection_exits_after_current_pass():
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingCollector:
+        name = "Blocking"
+
+        def __init__(self):
+            self.calls = 0
+
+        def missing(self):
+            return []
+
+        def collect(self):
+            self.calls += 1
+            started.set()
+            assert release.wait(timeout=2.0)
+            return ["finished"]
+
+    collector = BlockingCollector()
+    runner = Runner([collector], 60)
+    try:
+        runner.start()
+        assert started.wait(timeout=2.0)
+        runner.stop.set()
+        release.set()
+        runner.thread.join(timeout=2.0)
+    finally:
+        runner.stop.set()
+        release.set()
+        runner.thread.join(timeout=2.0)
+
+    assert not runner.thread.is_alive()
+    assert collector.calls == 1
+    [record], failures = runner.snapshot()
+    assert record.state is SourceState.OK
+    assert record.observations == ["finished"]
+    assert not failures
+
+
+def test_loop_schedules_periodic_collections_with_configured_interval():
+    class SequenceCollector:
+        name = "Periodic"
+
+        def __init__(self):
+            self.calls = 0
+
+        def missing(self):
+            return []
+
+        def collect(self):
+            self.calls += 1
+            return [f"pass-{self.calls}"]
+
+    collector = SequenceCollector()
+    runner = Runner([collector], 90.0)
+    stop = StepStopEvent(max_passes=3)
+    runner.stop = stop
+
+    try:
+        runner.start()
+        runner.thread.join(timeout=2.0)
+    finally:
+        runner.stop.set()
+        runner.thread.join(timeout=2.0)
+
+    assert not runner.thread.is_alive()
+    assert collector.calls == 3
+    assert stop.wait_timeouts == [90.0, 90.0, 90.0]
+    [record], failures = runner.snapshot()
+    assert record.state is SourceState.OK
+    assert record.observations == ["pass-3"]
+    assert not failures
+
+
+def test_loop_survives_collector_errors_and_recovers_on_next_pass():
+    flaky = Fake([SourceError("timed out"), RuntimeError("TEST-SECRET crash"), ["recovered"]])
+    flaky.name = "Flaky"
+    steady = Fake([["pass-1"], ["pass-2"], ["pass-3"]])
+    steady.name = "Steady"
+
+    runner = Runner([flaky, steady], 60.0)
+    stop = StepStopEvent(max_passes=3)
+    runner.stop = stop
+
+    try:
+        runner.start()
+        runner.thread.join(timeout=2.0)
+    finally:
+        runner.stop.set()
+        runner.thread.join(timeout=2.0)
+
+    assert not runner.thread.is_alive()
+    assert stop.wait_timeouts == [60.0, 60.0, 60.0]
+    records, failures = runner.snapshot()
+    by_name = {record.name: record for record in records}
+
+    assert by_name["Flaky"].state is SourceState.OK
+    assert by_name["Flaky"].reason is None
+    assert by_name["Flaky"].observations == ["recovered"]
+    assert by_name["Flaky"].last_success is not None
+
+    assert by_name["Steady"].state is SourceState.OK
+    assert by_name["Steady"].observations == ["pass-3"]
+
+    assert [(failure.source, failure.reason) for failure in failures] == [
+        ("Flaky", "timed out"),
+        ("Flaky", "collector error: RuntimeError"),
+    ]
+    assert all("TEST-SECRET" not in failure.reason for failure in failures)
+
+
+def test_empty_collectors_list_runs_and_stops_cleanly():
+    runner = Runner([], 60)
+    runner.collect_once()
+    assert runner.snapshot() == ([], [])
+
+    stop = StepStopEvent(max_passes=1)
+    runner.stop = stop
+    try:
+        runner.start()
+        runner.thread.join(timeout=2.0)
+    finally:
+        runner.stop.set()
+        runner.thread.join(timeout=2.0)
+
+    assert not runner.thread.is_alive()
+    assert stop.wait_timeouts == [60]
+    assert runner.snapshot() == ([], [])
+
+
+def test_failure_history_is_bounded_by_failures_kept():
+    total = FAILURES_KEPT + 5
+    runner = Runner([Fake([SourceError(f"error-{index}") for index in range(total)])], 60)
+    for _ in range(total):
+        runner.collect_once()
+
+    [record], failures = runner.snapshot()
+    assert record.state is SourceState.FAILED
+    assert len(failures) == FAILURES_KEPT
+    assert failures[0].reason == "error-5"
+    assert failures[-1].reason == f"error-{total - 1}"
+
+
+def test_snapshot_returns_isolated_copies():
+    runner = Runner([Fake([SourceError("timed out"), ["reading"]])], 60)
+    runner.collect_once()
+    runner.collect_once()
+
+    records, failures = runner.snapshot()
+    records[0].state = SourceState.FAILED
+    records[0].reason = "mutated"
+    failures.clear()
+
+    fresh_records, fresh_failures = runner.snapshot()
+    assert fresh_records[0].state is SourceState.OK
+    assert fresh_records[0].reason is None
+    assert len(fresh_failures) == 1
+
+
+def test_generation_increments_on_unconfigured_and_success():
+    collector = Fake([["reading-1"]])
+    runner = Runner([collector], 60)
+
+    records, failures, generation = runner.snapshot_with_generation()
+    assert (generation, records[0].state, failures) == (0, SourceState.PENDING, [])
+
+    collector.needed = ["KEEP_FAKE_KEY"]
+    runner.collect_once()
+    records, failures, generation = runner.snapshot_with_generation()
+    assert (generation, records[0].state, failures) == (1, SourceState.NOT_CONFIGURED, [])
+
+    collector.needed = []
+    runner.collect_once()
+    records, failures, generation = runner.snapshot_with_generation()
+    assert (generation, records[0].state, records[0].observations) == (
+        2,
+        SourceState.OK,
+        ["reading-1"],
+    )
+
+
+def test_generation_increments_on_source_error_and_crash():
+    collector = Fake([SourceError("timed out"), RuntimeError("boom")])
+    runner = Runner([collector], 60)
+
+    runner.collect_once()
+    records, failures, generation = runner.snapshot_with_generation()
+    assert (generation, records[0].state, len(failures)) == (1, SourceState.FAILED, 1)
+
+    runner.collect_once()
+    records, failures, generation = runner.snapshot_with_generation()
+    assert (generation, records[0].state, len(failures)) == (2, SourceState.FAILED, 2)
+    assert records[0].reason == "collector error: RuntimeError"
+
+
+def test_snapshot_with_generation_returns_isolated_copies():
+    collector = Fake([SourceError("timed out")])
+    runner = Runner([collector], 60)
+    runner.collect_once()
+
+    records, failures, generation = runner.snapshot_with_generation()
+    records[0].state = SourceState.OK
+    failures.clear()
+
+    fresh_records, fresh_failures, fresh_generation = runner.snapshot_with_generation()
+    assert fresh_generation == generation == 1
+    assert fresh_records[0].state is SourceState.FAILED
+    assert len(fresh_failures) == 1

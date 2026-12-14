@@ -1,8 +1,10 @@
 from datetime import UTC, datetime, timedelta
 from itertools import permutations
 
+import pytest
+
 from fixtures import mac
-from keep.inventory import Severity, build
+from keep.inventory import Device, Severity, build, relative_age, relative_age_valid_until
 from keep.model import Kind, Observation, SourceRecord, SourceState
 
 NOW = datetime(2026, 1, 2, tzinfo=UTC)
@@ -258,7 +260,7 @@ def test_representative_name_is_deterministic_across_kind_and_source_permutation
         assert len(view.healthy) == 1
         device = view.healthy[0]
         assert device.name == "host-primary"
-        assert device.detail == "Linux 6.1"
+        assert device.detail == "Linux 6.1, Switch 1.0"
         assert [(o.kind, o.source, o.name) for o in device.observations] == [
             (Kind.COMPUTER, "Action1", "host-primary"),
             (Kind.NETWORK_DEVICE, "UniFi", "switch-core"),
@@ -289,7 +291,7 @@ def test_representative_name_breaks_same_kind_ties_by_source_order():
         assert len(view.unknown) == 1
         device = view.unknown[0]
         assert device.name == "zebra-host"
-        assert device.detail == "Ubuntu 24.04"
+        assert device.detail == "Ubuntu 24.04, qemu on pve-1.example.com"
         assert device.gaps == [
             "Action1 did not report other updates",
             "Proxmox did not report critical updates",
@@ -321,3 +323,373 @@ def test_non_blank_name_outranks_blank_name_regardless_of_kind_or_order():
         assert view.healthy[0].name == "laptop-1"
         assert blank_computer.name == "   "
         assert named_client.name == "  laptop-1  "
+
+
+def test_mac_join_keys_normalize_hyphens_and_ignore_invalid_or_multicast_macs():
+    hyphen_mac = mac(0x06).replace(":", "-").upper()
+    colon_mac = mac(0x06)
+    view = build(
+        [
+            record(
+                "Action1",
+                computer("host-hyphen", macs=(hyphen_mac,)),
+                computer("host-zero-a", macs=("00:00:00:00:00:00",)),
+                # RFC 7042 section 2.1.2 multicast documentation range (01:00:5E:90:10:00-FF);
+                # multicast MACs cannot use unicast 00:00:5E:00:53:xx.
+                computer("host-mcast-a", macs=("01:00:5e:90:10:01",)),
+            ),
+            record(
+                "UniFi",
+                client(colon_mac, "client-colon"),
+                network("switch-zero-b", macs=("00-00-00-00-00-00",)),
+                # RFC 7042 section 2.1.2 multicast documentation range (01:00:5E:90:10:00-FF),
+                # hyphen-formatted variant; multicast MACs cannot use unicast 00:00:5E:00:53:xx.
+                network("switch-mcast-b", macs=("01-00-5E-90-10-01",)),
+            ),
+        ],
+        NOW,
+    )
+    assert [d.name for d in view.healthy] == [
+        "host-hyphen",
+        "host-mcast-a",
+        "host-zero-a",
+        "switch-mcast-b",
+        "switch-zero-b",
+    ]
+    assert view.healthy[0].sources == ["Action1", "UniFi"]
+    assert not view.clients
+
+
+@pytest.mark.parametrize(
+    ("last_seen", "expected_summary"),
+    [
+        (NOW + timedelta(seconds=45), "Offline, last seen just now"),
+        (NOW - timedelta(seconds=30), "Offline, last seen just now"),
+        (NOW - timedelta(seconds=90), "Offline, last seen 1 minute ago"),
+        (NOW - timedelta(minutes=15), "Offline, last seen 15 minutes ago"),
+        (NOW - timedelta(seconds=5400), "Offline, last seen 1 hour ago"),
+        (NOW - timedelta(hours=5), "Offline, last seen 5 hours ago"),
+        (NOW - timedelta(seconds=129600), "Offline, last seen 1 day ago"),
+        (NOW - timedelta(days=3), "Offline, last seen 3 days ago"),
+    ],
+)
+def test_offline_finding_formats_sub_day_and_day_ages(last_seen, expected_summary):
+    obs = computer(
+        "TEST-OFFLINE-HOST",
+        source="TEST-SOURCE-A",
+        online=False,
+        last_seen=last_seen,
+    )
+    view = build([record("TEST-SOURCE-A", obs)], NOW)
+    assert len(view.attention) == 1
+    assert view.attention[0].findings[0].summary == expected_summary
+
+
+def test_joined_device_detail_combines_distinct_non_empty_details_in_order():
+    shared = mac(0x20)
+    obs_a = computer(
+        "TEST-JOINED-HOST",
+        source="TEST-SOURCE-A",
+        macs=(shared,),
+        detail="  OS 14  ",
+    )
+    obs_b = Observation(
+        source="TEST-SOURCE-B",
+        ref="b-1",
+        observed_at=NOW,
+        kind=Kind.NETWORK_DEVICE,
+        name="TEST-JOINED-NET",
+        macs=(shared,),
+        detail="wired",
+        online=True,
+        firmware_pending=False,
+    )
+    obs_b_dup = Observation(
+        source="TEST-SOURCE-B",
+        ref="b-2",
+        observed_at=NOW,
+        kind=Kind.CLIENT,
+        name="TEST-JOINED-CLIENT",
+        macs=(shared,),
+        detail="OS 14",
+        online=True,
+    )
+    obs_c_blank = Observation(
+        source="TEST-SOURCE-C",
+        ref="c-1",
+        observed_at=NOW,
+        kind=Kind.CLIENT,
+        name="TEST-JOINED-BLANK",
+        macs=(shared,),
+        detail="   ",
+        online=True,
+    )
+    view = build(
+        [
+            record("TEST-SOURCE-A", obs_a),
+            record("TEST-SOURCE-B", obs_b, obs_b_dup),
+            record("TEST-SOURCE-C", obs_c_blank),
+        ],
+        NOW,
+    )
+    assert len(view.healthy) == 1
+    assert view.healthy[0].detail == "OS 14, wired"
+
+
+def test_device_detail_returns_none_when_all_details_are_empty_or_whitespace():
+    device = Device(
+        name="TEST-EMPTY-DETAIL",
+        kinds={Kind.COMPUTER},
+        observations=[
+            computer("TEST-EMPTY-DETAIL", source="TEST-SOURCE-A", detail=None),
+            computer("TEST-EMPTY-DETAIL", source="TEST-SOURCE-B", detail=""),
+            computer("TEST-EMPTY-DETAIL", source="TEST-SOURCE-C", detail="  \t\n "),
+        ],
+    )
+    assert device.detail is None
+
+
+@pytest.mark.parametrize(
+    ("moment", "expected_delta"),
+    [
+        (NOW + timedelta(seconds=30), timedelta(seconds=90)),
+        (NOW - timedelta(seconds=30), timedelta(seconds=90)),
+        (NOW - timedelta(seconds=90), timedelta(seconds=120)),
+        (NOW - timedelta(seconds=5399), timedelta(seconds=5400)),
+        (NOW - timedelta(seconds=5400), timedelta(seconds=7200)),
+        (NOW - timedelta(seconds=129599), timedelta(seconds=129600)),
+        (NOW - timedelta(seconds=129600), timedelta(days=2)),
+    ],
+)
+def test_relative_age_valid_until_matches_exact_text_rollover(moment, expected_delta):
+    valid_until = relative_age_valid_until(moment, NOW)
+    current = relative_age(moment, NOW)
+    assert valid_until == moment + expected_delta
+    assert relative_age(moment, valid_until - timedelta(microseconds=1)) == current
+    assert relative_age(moment, valid_until) != current
+
+
+def test_updates_and_other_vulnerability_findings_sort_by_severity_and_keep_link():
+    link = "https://console.example.com/endpoints/TEST-EP-0001"
+    view = build(
+        [
+            record(
+                "Action1",
+                computer(
+                    "host-findings",
+                    updates_critical=2,
+                    updates_other=5,
+                    vulns_other=3,
+                    reboot_required=True,
+                    link=link,
+                ),
+            )
+        ],
+        NOW,
+    )
+    assert len(view.attention) == 1
+    device = view.attention[0]
+    assert device.worst is Severity.HIGH
+    assert [(f.severity, f.kind, f.summary, f.link) for f in device.findings] == [
+        (Severity.HIGH, "updates", "2 critical updates missing", link),
+        (Severity.MEDIUM, "vulnerability", "3 other vulnerabilities", link),
+        (Severity.MEDIUM, "updates", "5 other updates missing", link),
+        (Severity.LOW, "reboot", "Reboot required", link),
+    ]
+
+
+def test_offline_finding_without_last_seen_omits_suffix():
+    view = build(
+        [record("Action1", computer("host-never", online=False, last_seen=None))],
+        NOW,
+    )
+    assert len(view.attention) == 1
+    assert view.attention[0].findings[0].summary == "Offline"
+
+
+def test_pending_firmware_without_target_omits_version_suffix():
+    view = build(
+        [record("UniFi", network("ap-1", firmware_pending=True, firmware_target=None))],
+        NOW,
+    )
+    assert len(view.attention) == 1
+    finding = view.attention[0].findings[0]
+    assert finding.severity is Severity.MEDIUM
+    assert finding.kind == "firmware"
+    assert finding.summary == "Firmware update available"
+
+
+def test_missing_online_and_network_firmware_state_are_reported_as_gaps():
+    view = build(
+        [
+            record("Action1", computer("host-no-online", online=None)),
+            record("UniFi", network("switch-no-fw", firmware_pending=None)),
+        ],
+        NOW,
+    )
+    assert not view.healthy
+    gaps_by_name = {d.name: d.gaps for d in view.unknown}
+    assert gaps_by_name == {
+        "host-no-online": ["Action1 did not report online state"],
+        "switch-no-fw": ["UniFi did not report firmware state"],
+    }
+
+
+def test_computer_missing_all_optional_signals_reports_every_gap():
+    view = build(
+        [
+            record(
+                "Action1",
+                computer(
+                    "host-blank",
+                    online=None,
+                    updates_critical=None,
+                    updates_other=None,
+                    vulns_critical=None,
+                    vulns_other=None,
+                    reboot_required=None,
+                ),
+            )
+        ],
+        NOW,
+    )
+    assert len(view.unknown) == 1
+    assert view.unknown[0].gaps == [
+        "Action1 did not report online state",
+        "Action1 did not report critical updates",
+        "Action1 did not report other updates",
+        "Action1 did not report critical vulnerabilities",
+        "Action1 did not report other vulnerabilities",
+        "Action1 did not report reboot state",
+    ]
+
+
+def test_stale_source_without_reason_uses_not_read_fallback():
+    pending = record("Action1", computer("host-pending"), state=SourceState.PENDING, reason=None)
+    view = build([pending], NOW)
+    assert len(view.unknown) == 1
+    assert view.unknown[0].gaps == ["Action1 reading is stale: not read"]
+
+
+def test_unjoined_client_stays_in_clients_bucket_even_with_finding_or_gap():
+    offline_client = Observation(
+        source="UniFi",
+        ref="client-offline",
+        observed_at=NOW,
+        kind=Kind.CLIENT,
+        name="phone-1",
+        macs=(mac(0x31),),
+        online=False,
+    )
+    unknown_client = Observation(
+        source="UniFi",
+        ref="client-unknown",
+        observed_at=NOW,
+        kind=Kind.CLIENT,
+        name="tablet-1",
+        macs=(mac(0x32),),
+        online=None,
+    )
+    view = build([record("UniFi", offline_client, unknown_client)], NOW)
+    assert not view.attention and not view.unknown and not view.healthy
+    by_name = {d.name: d for d in view.clients}
+    assert list(by_name) == ["phone-1", "tablet-1"]
+    assert by_name["phone-1"].findings[0].summary == "Offline"
+    assert by_name["tablet-1"].gaps == ["UniFi did not report online state"]
+
+
+def test_a_serial_outranks_a_shared_machine_id():
+    view = build(
+        [
+            record(
+                "Action1",
+                computer("a", serial="TEST-SERIAL-0001", machine_id="TEST-MACHINE-0001"),
+                computer("b", serial="TEST-SERIAL-0002", machine_id="TEST-MACHINE-0001"),
+            )
+        ],
+        NOW,
+    )
+    assert len(view.healthy) == 2
+
+
+def test_transitive_mac_join_respects_serial_conflict():
+    mac_a, mac_b = mac(0x21), mac(0x22)
+    obs_a = computer("a", serial="TEST-SERIAL-0001", macs=(mac_a,))
+    obs_bridge = network("bridge", macs=(mac_a, mac_b))
+    obs_c = computer("c", serial="TEST-SERIAL-0002", macs=(mac_b,))
+
+    view = build([record("Action1", obs_a, obs_c), record("UniFi", obs_bridge)], NOW)
+    assert len(view.healthy) == 2
+    by_name = {d.name: d for d in view.healthy}
+    assert sorted(o.name for o in by_name["a"].observations) == ["a", "bridge"]
+    assert [o.name for o in by_name["c"].observations] == ["c"]
+
+
+def test_multi_mac_observation_joins_multiple_peers_and_ignores_blank_macs():
+    mac_a, mac_b = mac(0x23), mac(0x24)
+    host = computer("host-multi", macs=("  ", mac_a, mac_b))
+    peer_a = client(mac_a, "peer-a")
+    peer_b = client(mac_b, "peer-b")
+
+    view = build([record("Action1", host), record("UniFi", peer_a, peer_b)], NOW)
+    assert len(view.healthy) == 1
+    assert not view.clients
+    assert view.healthy[0].sources == ["Action1", "UniFi"]
+    assert len(view.healthy[0].observations) == 3
+
+
+def test_detail_falls_back_to_next_observation_and_worst_defaults_to_low():
+    shared = mac(0x25)
+    view = build(
+        [
+            record("Action1", computer("host-1", macs=(shared,), detail=None)),
+            record("UniFi", network("switch-1", macs=(shared,), detail="Switch 2.0")),
+            record("Action1", computer("host-no-detail", detail=None)),
+        ],
+        NOW,
+    )
+    by_name = {d.name: d for d in view.healthy}
+    assert by_name["host-1"].detail == "Switch 2.0"
+    assert by_name["host-1"].worst is Severity.LOW
+    assert by_name["host-no-detail"].detail is None
+
+
+def test_all_blank_names_preserve_raw_name_and_tie_break_by_ref_and_detail():
+    shared = mac(0x26)
+    obs_2 = computer("   ", ref="ref-2", macs=(shared,), detail="Detail B")
+    obs_1 = computer("   ", ref="ref-1", macs=(shared,), detail="Detail A")
+
+    for ordered in permutations((obs_2, obs_1)):
+        view = build([record("Action1", *ordered)], NOW)
+        assert len(view.healthy) == 1
+        device = view.healthy[0]
+        assert device.name == "   "
+        assert [o.ref for o in device.observations] == ["ref-1", "ref-2"]
+        assert device.detail == "Detail A, Detail B"
+
+
+def test_sort_key_sums_critical_vulns_across_joined_observations_and_accepts_generator():
+    shared = mac(0x27)
+    records = (
+        r
+        for r in [
+            record(
+                "Action1",
+                computer("Beta", serial="TEST-SERIAL-0020", vulns_critical=2),
+                computer("alpha", vulns_critical=3),
+                computer("gamma", vulns_critical=3),
+            ),
+            record(
+                "Proxmox",
+                computer(
+                    "beta-node",
+                    source="Proxmox",
+                    serial="TEST-SERIAL-0020",
+                    macs=(shared,),
+                    vulns_critical=2,
+                ),
+            ),
+        ]
+    )
+    view = build(records, NOW)
+    assert [d.name for d in view.attention] == ["Beta", "alpha", "gamma"]

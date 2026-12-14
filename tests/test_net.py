@@ -1,3 +1,4 @@
+import errno
 import functools
 import json
 import socket
@@ -5,6 +6,7 @@ import ssl
 import threading
 import time
 from http.client import HTTPException
+from urllib.parse import urlsplit
 
 import pytest
 import trustme
@@ -438,3 +440,137 @@ def test_total_deadline_expiry_just_as_exchange_returns_raises_timed_out(monkeyp
         server.thread.join(2)
         server.listener.close()
     assert caught.value.reason == "timed out"
+
+
+def test_exchange_does_not_create_a_default_ssl_context(monkeypatch):
+    server = Server(http(200, json.dumps({"ok": 1}).encode()))
+    _context(server.pem)
+
+    def fail_default_context(*args, **kwargs):
+        raise AssertionError("unexpected default SSLContext creation")
+
+    monkeypatch.setattr(ssl, "_create_default_https_context", fail_default_context)
+    monkeypatch.setattr(ssl, "create_default_context", fail_default_context)
+    try:
+        assert fetch_json(server.url, trust_pem=server.pem) == {"ok": 1}
+    finally:
+        server.close()
+
+
+def test_verified_socket_expire_ignores_oserror_from_shutdown(monkeypatch):
+    shutdown_calls = []
+    timers = []
+
+    class FakeRawSocket:
+        def __init__(self):
+            self.timeout = None
+            self.closed = False
+
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def close(self):
+            self.closed = True
+
+    class FakeTLSSocket:
+        def __init__(self):
+            self.handshake_done = False
+            self.closed = False
+
+        def do_handshake(self):
+            self.handshake_done = True
+
+        def close(self):
+            self.closed = True
+
+    class FakeContext:
+        def __init__(self, tls_sock):
+            self.tls_sock = tls_sock
+
+        def wrap_socket(self, sock, *, server_hostname=None, do_handshake_on_connect=True):
+            assert sock is raw_sock
+            assert server_hostname == "example.com"
+            assert do_handshake_on_connect is False
+            return self.tls_sock
+
+    class FakeTimer:
+        def __init__(self, interval, function):
+            self.interval = interval
+            self.function = function
+            self.daemon = False
+            self.started = False
+            self.cancelled = False
+            timers.append(self)
+
+        def start(self):
+            self.started = True
+
+        def cancel(self):
+            self.cancelled = True
+
+    def failing_shutdown(sock, how):
+        shutdown_calls.append((sock, how))
+        raise OSError(errno.ENOTCONN, "transport endpoint is not connected")
+
+    raw_sock = FakeRawSocket()
+    tls_sock = FakeTLSSocket()
+    expired = threading.Event()
+    parts = urlsplit("https://example.com/api")
+
+    monkeypatch.setattr(net, "_connect", lambda *args, **kwargs: raw_sock)
+    monkeypatch.setattr(net, "_context", lambda trust_pem: FakeContext(tls_sock))
+    monkeypatch.setattr(threading, "Timer", FakeTimer)
+    monkeypatch.setattr(socket.socket, "shutdown", failing_shutdown)
+
+    with net._verified_socket(parts, None, Limits(), expired, time.monotonic() + 5.0) as tls:
+        assert tls is tls_sock
+        assert tls_sock.handshake_done is True
+        assert len(timers) == 1
+        assert timers[0].daemon is True
+        assert timers[0].started is True
+        assert not expired.is_set()
+        timers[0].function()
+        assert expired.is_set()
+
+    assert shutdown_calls == [(tls_sock, socket.SHUT_RDWR)]
+    assert timers[0].cancelled is True
+    assert tls_sock.closed is True
+
+
+def test_fetch_json_times_out_cleanly_when_expire_shutdown_raises_oserror(monkeypatch):
+    server = Server(http(200, json.dumps({"ok": 1}).encode()))
+    timer_fired = threading.Event()
+    timers = []
+    thread_errors = []
+    real_timer = threading.Timer
+    real_exchange = net._exchange
+
+    def capture_timer(interval, function, *args, **kwargs):
+        timer = real_timer(interval, function, *args, **kwargs)
+        timers.append(timer)
+        return timer
+
+    def failing_shutdown(self, how):
+        timer_fired.set()
+        raise OSError(errno.ENOTCONN, "transport endpoint is not connected")
+
+    def slow_return(*args, **kwargs):
+        data = real_exchange(*args, **kwargs)
+        assert timer_fired.wait(2)
+        return data
+
+    monkeypatch.setattr(threading, "Timer", capture_timer)
+    monkeypatch.setattr(threading, "excepthook", thread_errors.append)
+    monkeypatch.setattr(socket.socket, "shutdown", failing_shutdown)
+    monkeypatch.setattr(net, "_exchange", slow_return)
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=server.pem, limits=Limits(total_timeout=0.05))
+    finally:
+        for timer in timers:
+            timer.join(2)
+        server.thread.join(2)
+        server.listener.close()
+
+    assert caught.value.reason == "timed out"
+    assert thread_errors == []

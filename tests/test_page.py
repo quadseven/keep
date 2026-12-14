@@ -6,7 +6,7 @@ import pytest
 from fixtures import mac
 from keep.inventory import Device, Finding, Severity, View
 from keep.model import Kind, Observation, SourceFailure, SourceRecord, SourceState
-from keep.page import _age, inventory_page
+from keep.page import _age, _matches_query, inventory_page
 
 NOW = datetime(2026, 1, 10, 12, 0, 0, tzinfo=UTC)
 IDENTITY = "operator@example.com"
@@ -61,11 +61,11 @@ def _empty_view() -> View:
         (NOW + timedelta(seconds=30), "just now"),
         (NOW, "just now"),
         (NOW - timedelta(seconds=89), "just now"),
-        (NOW - timedelta(seconds=90), "1 minutes ago"),
+        (NOW - timedelta(seconds=90), "1 minute ago"),
         (NOW - timedelta(seconds=5399), "89 minutes ago"),
-        (NOW - timedelta(seconds=5400), "1 hours ago"),
+        (NOW - timedelta(seconds=5400), "1 hour ago"),
         (NOW - timedelta(seconds=129599), "35 hours ago"),
-        (NOW - timedelta(seconds=129600), "1 days ago"),
+        (NOW - timedelta(seconds=129600), "1 day ago"),
         (NOW - timedelta(days=3, hours=4), "3 days ago"),
     ],
 )
@@ -93,7 +93,7 @@ def test_inventory_page_omits_empty_folded_sections():
     assert "Unknown, not enough data to call" not in html
     assert "<summary>Healthy:" not in html
     assert "Other network clients, seen on the network only" not in html
-    assert "<details>" not in html
+    assert "<details" not in html
 
 
 def test_inventory_page_renders_non_empty_folded_sections_with_counts_and_devices():
@@ -127,17 +127,20 @@ def test_inventory_page_renders_non_empty_folded_sections_with_counts_and_device
 
     html = inventory_page(view, records, [], IDENTITY, NOW)
 
-    assert "<details><summary>Unknown, not enough data to call: 2</summary>" in html
+    assert '<details id="unknown"><summary>Unknown, not enough data to call: 2</summary>' in html
     assert "unknown-a.test" in html
     assert "Unknown: Action1 did not report reboot state" in html
     assert "unknown-b.test" in html
     assert "Unknown: UniFi did not report firmware state" in html
 
-    assert "<details><summary>Healthy: 1</summary>" in html
+    assert '<details id="healthy"><summary>Healthy: 1</summary>' in html
     assert "healthy-1.test" in html
     assert "192.0.2.10" in html
 
-    assert "<details><summary>Other network clients, seen on the network only: 1</summary>" in html
+    assert (
+        '<details id="clients"><summary>'
+        "Other network clients, seen on the network only: 1</summary>"
+    ) in html
     assert "client-1.test" in html
     assert "192.0.2.20" in html
 
@@ -153,7 +156,7 @@ def test_inventory_page_omits_only_empty_folded_sections_when_partially_populate
 
     html = inventory_page(view, records, [], IDENTITY, NOW)
 
-    assert "<details><summary>Healthy: 1</summary>" in html
+    assert '<details id="healthy"><summary>Healthy: 1</summary>' in html
     assert "healthy-only.test" in html
     assert "Unknown, not enough data to call" not in html
     assert "Other network clients, seen on the network only" not in html
@@ -179,9 +182,10 @@ def test_inventory_page_failures_reverse_chronological_capped_at_20_and_escaped(
 
     html = inventory_page(_empty_view(), records, failures, IDENTITY, NOW)
 
-    assert "<details><summary>Recent source failures: 25</summary>" in html
+    assert '<details id="failures"><summary>Recent source failures: 25</summary>' in html
     match = re.search(
-        r"<details><summary>Recent source failures: 25</summary><ul>(.*?)</ul></details>",
+        r'<details id="failures"><summary>Recent source failures: 25</summary>'
+        r"<ul>(.*?)</ul></details>",
         html,
     )
     assert match is not None
@@ -249,3 +253,82 @@ def test_inventory_page_links_only_https_findings():
     assert ('<li><span class="pill medium">medium</span>Firmware update available</li>') in html
     assert "javascript:alert(1)" not in html
     assert '<li><span class="pill low">low</span>Reboot required</li>' in html
+
+
+@pytest.mark.parametrize(
+    ("detail", "query", "expected"),
+    [
+        (None, "workstation", True),
+        (None, "WORKSTATION-2", True),
+        (None, "action1", True),
+        (None, "REBOOT REQUIRED", True),
+        (None, "192.0.2.42", False),
+        ("   ", "action1", True),
+        ("   ", "nonexistent", False),
+        ("192.0.2.42, Rack A", "192.0.2.42", True),
+        ("192.0.2.42, Rack A", "rack a", True),
+        ("192.0.2.42, Rack A", "RACK", True),
+        ("192.0.2.42, Rack A", "192.0.2.99", False),
+    ],
+)
+def test_matches_query_handles_empty_and_non_empty_device_detail(
+    detail: str | None,
+    query: str,
+    expected: bool,
+):
+    device = _device(
+        "workstation-2.test",
+        source="Action1",
+        detail=detail,
+        findings=[Finding(Severity.LOW, "reboot", "Reboot required")],
+        mac_octet=6,
+    )
+    if detail is None or not detail.strip():
+        assert device.detail is None
+    else:
+        assert device.detail == detail
+
+    assert _matches_query(device, query) is expected
+
+
+def test_inventory_page_query_filters_devices_with_and_without_detail():
+    no_detail = _device(
+        "sensor-1.test",
+        source="UniFi",
+        detail=None,
+        findings=[Finding(Severity.HIGH, "firmware", "Firmware update pending")],
+        mac_octet=7,
+    )
+    with_detail = _device(
+        "server-1.test",
+        source="Action1",
+        detail="192.0.2.50, Rack B",
+        findings=[Finding(Severity.MEDIUM, "updates", "2 updates pending")],
+        mac_octet=8,
+    )
+    view = View(attention=[no_detail, with_detail], unknown=[], healthy=[], clients=[])
+    records = [
+        SourceRecord("Action1", SourceState.OK, last_success=NOW),
+        SourceRecord("UniFi", SourceState.OK, last_success=NOW),
+    ]
+
+    # Match device with detail=None by name, source, and finding summary.
+    for query in ("SENSOR-1", "unifi", "FIRMWARE UPDATE"):
+        html = inventory_page(view, records, [], IDENTITY, NOW, query=query)
+        assert "sensor-1.test" in html
+        assert "server-1.test" not in html
+        assert "Showing 1 of 2 devices" in html
+
+    # Match device with non-empty detail via case-insensitive substring on detail.
+    for query in ("192.0.2.50", "rack b", "RACK"):
+        html = inventory_page(view, records, [], IDENTITY, NOW, query=query)
+        assert "server-1.test" in html
+        assert "sensor-1.test" not in html
+        assert "Showing 1 of 2 devices" in html
+
+    # Non-matching query excludes both devices (including detail=None).
+    html = inventory_page(view, records, [], IDENTITY, NOW, query="no-such-device")
+    assert "sensor-1.test" not in html
+    assert "server-1.test" not in html
+    assert "Showing 0 of 2 devices" in html
+    assert "No devices match the current filters." in html
