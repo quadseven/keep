@@ -16,6 +16,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from keep import api, security
 from keep.collectors.action1 import Action1Collector
+from keep.collectors.beszel import BeszelCollector
 from keep.collectors.kubernetes import KubernetesCollector
 from keep.collectors.proxmox import ProxmoxCollector
 from keep.collectors.tailscale import TailscaleCollector
@@ -320,6 +321,11 @@ def from_env() -> FastAPI:
             env("KEEP_KUBERNETES_BASE_URL"),
             env("KEEP_KUBERNETES_TOKEN"),
             env("KEEP_KUBERNETES_CERT_PEM"),
+        ),
+        BeszelCollector(
+            env("KEEP_BESZEL_BASE_URL"),
+            env("KEEP_BESZEL_TOKEN"),
+            env("KEEP_BESZEL_CERT_PEM"),
         ),
     ]
     interval = float(env("KEEP_COLLECT_INTERVAL_SECONDS") or DEFAULT_INTERVAL_SECONDS)
