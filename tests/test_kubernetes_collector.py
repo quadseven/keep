@@ -1,9 +1,12 @@
+import inspect
 from datetime import UTC, datetime
 
 import pytest
 
+from keep.collectors import kubernetes
 from keep.collectors.kubernetes import MAX_PAGES, KubernetesCollector
 from keep.model import Kind, SourceError, SourceState
+from keep.net import fetch_json
 from keep.runner import Runner
 
 BASE = "https://192.0.2.10:6443"
@@ -64,6 +67,15 @@ def api(*pages):
 
 def collector(fetch, cert_pem="TEST-CA-PEM"):
     return KubernetesCollector(BASE, "TEST-TOKEN", cert_pem, fetch=fetch)
+
+
+def test_fake_fetch_matches_fetch_json_signature():
+    real_sig = inspect.signature(fetch_json)
+    fake_sig = inspect.signature(api({}))
+    bound_real = real_sig.bind(f"{BASE}/api/v1/nodes", headers={}, trust_pem=None)
+    bound_fake = fake_sig.bind(f"{BASE}/api/v1/nodes", headers={}, trust_pem=None)
+    assert list(bound_real.arguments) == ["url", "headers", "trust_pem"]
+    assert list(bound_fake.arguments) == ["url", "headers", "trust_pem"]
 
 
 def test_missing_config_is_named():
@@ -237,6 +249,22 @@ def test_empty_or_omitted_continue_terminates_pagination(metadata):
     assert len(fetch.calls) == 1
 
 
+def test_missing_metadata_key_terminates_pagination():
+    fetch = api(
+        {"items": [node("node-1.example")]},
+        {"metadata": {}, "items": [node("node-2.example", uid="TEST-UID-0002")]},
+    )
+    observations = collector(fetch).collect()
+    assert [o.name for o in observations] == ["node-1.example"]
+    assert len(fetch.calls) == 1
+
+
+def test_empty_collection_returns_no_observations():
+    fetch = api({"metadata": {}, "items": []})
+    assert collector(fetch).collect() == []
+    assert len(fetch.calls) == 1
+
+
 def test_duplicate_node_names_fail_the_source():
     fetch = api(
         {"metadata": {"continue": "next"}, "items": [node("node-1.example")]},
@@ -259,6 +287,26 @@ def test_too_many_pages_fails_the_source():
     assert calls == MAX_PAGES
 
 
+def test_too_many_nodes_fails_the_source(monkeypatch):
+    monkeypatch.setattr(kubernetes, "MAX_NODES", 2)
+    fetch = api(
+        {
+            "metadata": {"continue": "next"},
+            "items": [
+                node("node-1.example", uid="TEST-UID-0001"),
+                node("node-2.example", uid="TEST-UID-0002"),
+            ],
+        },
+        {
+            "metadata": {},
+            "items": [node("node-3.example", uid="TEST-UID-0003")],
+        },
+    )
+    with pytest.raises(SourceError, match="^too many nodes$"):
+        collector(fetch).collect()
+    assert len(fetch.calls) == 2
+
+
 @pytest.mark.parametrize("reason", ["timed out", "auth refused (HTTP 401)"])
 def test_transport_and_auth_failures_propagate(reason):
     def down(*_, **__):
@@ -269,24 +317,41 @@ def test_transport_and_auth_failures_propagate(reason):
 
 
 @pytest.mark.parametrize(
-    "document",
+    ("document", "expected_message"),
     [
-        None,
-        [],
-        {},
-        {"items": "not-a-list"},
-        {"items": ["not-a-dict"]},
-        {"metadata": "bad", "items": []},
-        {"metadata": {"continue": 123}, "items": []},
-        {"items": [{"metadata": "bad"}]},
-        {"items": [{"metadata": {}}]},
-        {"items": [{"metadata": {"name": "  "}}]},
-        {"items": [{"metadata": {"name": "node-1.example"}, "status": "bad"}]},
-        {"items": [{"metadata": {"name": "node-1.example"}, "status": {"nodeInfo": "bad"}}]},
-        {"items": [{"metadata": {"name": "node-1.example"}, "status": {"conditions": "bad"}}]},
-        {"items": [{"metadata": {"name": "node-1.example"}, "status": {"conditions": ["bad"]}}]},
+        (None, "malformed payload: nodes"),
+        ([], "malformed payload: nodes"),
+        ({}, "malformed payload: nodes"),
+        ({"items": "not-a-list"}, "malformed payload: nodes"),
+        ({"items": ["not-a-dict"]}, "malformed payload: nodes"),
+        ({"metadata": "bad", "items": []}, "malformed payload: metadata"),
+        ({"metadata": {"continue": 123}, "items": []}, "malformed payload: continue"),
+        ({"items": [{"metadata": "bad"}]}, "malformed payload: metadata"),
+        ({"items": [{"metadata": {}}]}, "malformed payload: name"),
+        ({"items": [{"metadata": {"name": "  "}}]}, "malformed payload: name"),
+        (
+            {"items": [{"metadata": {"name": "node-1.example"}, "status": "bad"}]},
+            "malformed payload: status",
+        ),
+        (
+            {"items": [{"metadata": {"name": "node-1.example"}, "status": {"nodeInfo": "bad"}}]},
+            "malformed payload: nodeInfo",
+        ),
+        (
+            {"items": [{"metadata": {"name": "node-1.example"}, "status": {"conditions": "bad"}}]},
+            "malformed payload: conditions",
+        ),
+        (
+            {
+                "items": [
+                    {"metadata": {"name": "node-1.example"}, "status": {"conditions": ["bad"]}}
+                ]
+            },
+            "malformed payload: conditions",
+        ),
     ],
 )
-def test_malformed_payloads_fail_the_source(document):
-    with pytest.raises(SourceError, match="malformed payload"):
+def test_malformed_payloads_fail_the_source(document, expected_message):
+    with pytest.raises(SourceError) as exc_info:
         collector(api(document)).collect()
+    assert str(exc_info.value) == expected_message

@@ -13,6 +13,7 @@ from keep.model import Kind, Observation, SourceError
 from keep.net import fetch_json
 
 MAX_PAGES = 100
+MAX_NODES = 10_000
 
 
 def _validate_base_url(base_url: str) -> None:
@@ -148,7 +149,10 @@ class KubernetesCollector:
                     raise SourceError("malformed payload: continue") from exc
                 url = f"{url}?{query}"
             document = self.fetch(url, headers=self._headers(), trust_pem=self.cert_pem)
-            collected.extend(_items(document))
+            page_items = _items(document)
+            if len(collected) + len(page_items) > MAX_NODES:
+                raise SourceError("too many nodes")
+            collected.extend(page_items)
             token = _continue_token(document)
             if token is None:
                 return collected
