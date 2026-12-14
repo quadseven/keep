@@ -3,7 +3,8 @@ from datetime import UTC, datetime
 import pytest
 
 from keep.collectors.kubernetes import MAX_PAGES, KubernetesCollector
-from keep.model import Kind, SourceError
+from keep.model import Kind, SourceError, SourceState
+from keep.runner import Runner
 
 BASE = "https://192.0.2.10:6443"
 
@@ -71,6 +72,17 @@ def test_missing_config_is_named():
         "KEEP_KUBERNETES_TOKEN",
     ]
     assert KubernetesCollector(BASE, "TEST-TOKEN").missing() == []
+
+
+def test_runner_marks_unconfigured_collector_not_configured():
+    runner = Runner([KubernetesCollector(None, None)], 60)
+    runner.collect_once()
+    (record,), failures = runner.snapshot()
+
+    assert record.name == "Kubernetes"
+    assert record.state is SourceState.NOT_CONFIGURED
+    assert record.reason == "missing KEEP_KUBERNETES_BASE_URL, KEEP_KUBERNETES_TOKEN"
+    assert failures == []
 
 
 def test_it_reads_a_ready_node():

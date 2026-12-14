@@ -156,6 +156,8 @@ class KubernetesCollector:
         seen: set[str] = set()
         for item in self._nodes():
             observation = self._observation(item, now)
+            if observation.name is None:
+                raise SourceError("malformed payload: name")
             if observation.name in seen:
                 raise SourceError("malformed payload: duplicate node")
             seen.add(observation.name)
