@@ -1,8 +1,10 @@
 from datetime import UTC, datetime, timedelta
 from itertools import permutations
 
+import pytest
+
 from fixtures import mac
-from keep.inventory import Severity, build
+from keep.inventory import Device, Severity, build
 from keep.model import Kind, Observation, SourceRecord, SourceState
 
 NOW = datetime(2026, 1, 2, tzinfo=UTC)
@@ -258,7 +260,7 @@ def test_representative_name_is_deterministic_across_kind_and_source_permutation
         assert len(view.healthy) == 1
         device = view.healthy[0]
         assert device.name == "host-primary"
-        assert device.detail == "Linux 6.1"
+        assert device.detail == "Linux 6.1, Switch 1.0"
         assert [(o.kind, o.source, o.name) for o in device.observations] == [
             (Kind.COMPUTER, "Action1", "host-primary"),
             (Kind.NETWORK_DEVICE, "UniFi", "switch-core"),
@@ -289,7 +291,7 @@ def test_representative_name_breaks_same_kind_ties_by_source_order():
         assert len(view.unknown) == 1
         device = view.unknown[0]
         assert device.name == "zebra-host"
-        assert device.detail == "Ubuntu 24.04"
+        assert device.detail == "Ubuntu 24.04, qemu on pve-1.example.com"
         assert device.gaps == [
             "Action1 did not report other updates",
             "Proxmox did not report critical updates",
@@ -358,6 +360,95 @@ def test_mac_join_keys_normalize_hyphens_and_ignore_invalid_or_multicast_macs():
     assert not view.clients
 
 
+@pytest.mark.parametrize(
+    ("last_seen", "expected_summary"),
+    [
+        (NOW + timedelta(seconds=45), "Offline, last seen just now"),
+        (NOW - timedelta(seconds=30), "Offline, last seen just now"),
+        (NOW - timedelta(seconds=90), "Offline, last seen 1 minute ago"),
+        (NOW - timedelta(minutes=15), "Offline, last seen 15 minutes ago"),
+        (NOW - timedelta(seconds=5400), "Offline, last seen 1 hour ago"),
+        (NOW - timedelta(hours=5), "Offline, last seen 5 hours ago"),
+        (NOW - timedelta(seconds=129600), "Offline, last seen 1 day ago"),
+        (NOW - timedelta(days=3), "Offline, last seen 3 days ago"),
+    ],
+)
+def test_offline_finding_formats_sub_day_and_day_ages(last_seen, expected_summary):
+    obs = computer(
+        "TEST-OFFLINE-HOST",
+        source="TEST-SOURCE-A",
+        online=False,
+        last_seen=last_seen,
+    )
+    view = build([record("TEST-SOURCE-A", obs)], NOW)
+    assert len(view.attention) == 1
+    assert view.attention[0].findings[0].summary == expected_summary
+
+
+def test_joined_device_detail_combines_distinct_non_empty_details_in_order():
+    shared = mac(0x20)
+    obs_a = computer(
+        "TEST-JOINED-HOST",
+        source="TEST-SOURCE-A",
+        macs=(shared,),
+        detail="  OS 14  ",
+    )
+    obs_b = Observation(
+        source="TEST-SOURCE-B",
+        ref="b-1",
+        observed_at=NOW,
+        kind=Kind.NETWORK_DEVICE,
+        name="TEST-JOINED-NET",
+        macs=(shared,),
+        detail="wired",
+        online=True,
+        firmware_pending=False,
+    )
+    obs_b_dup = Observation(
+        source="TEST-SOURCE-B",
+        ref="b-2",
+        observed_at=NOW,
+        kind=Kind.CLIENT,
+        name="TEST-JOINED-CLIENT",
+        macs=(shared,),
+        detail="OS 14",
+        online=True,
+    )
+    obs_c_blank = Observation(
+        source="TEST-SOURCE-C",
+        ref="c-1",
+        observed_at=NOW,
+        kind=Kind.CLIENT,
+        name="TEST-JOINED-BLANK",
+        macs=(shared,),
+        detail="   ",
+        online=True,
+    )
+    view = build(
+        [
+            record("TEST-SOURCE-A", obs_a),
+            record("TEST-SOURCE-B", obs_b, obs_b_dup),
+            record("TEST-SOURCE-C", obs_c_blank),
+        ],
+        NOW,
+    )
+    assert len(view.healthy) == 1
+    assert view.healthy[0].detail == "OS 14, wired"
+
+
+def test_device_detail_returns_none_when_all_details_are_empty_or_whitespace():
+    device = Device(
+        name="TEST-EMPTY-DETAIL",
+        kinds={Kind.COMPUTER},
+        observations=[
+            computer("TEST-EMPTY-DETAIL", source="TEST-SOURCE-A", detail=None),
+            computer("TEST-EMPTY-DETAIL", source="TEST-SOURCE-B", detail=""),
+            computer("TEST-EMPTY-DETAIL", source="TEST-SOURCE-C", detail="  \t\n "),
+        ],
+    )
+    assert device.detail is None
+
+
 def test_updates_and_other_vulnerability_findings_sort_by_severity_and_keep_link():
     link = "https://console.example.com/endpoints/TEST-EP-0001"
     view = build(
@@ -387,24 +478,13 @@ def test_updates_and_other_vulnerability_findings_sort_by_severity_and_keep_link
     ]
 
 
-def test_offline_finding_formats_today_single_day_and_unknown_last_seen():
+def test_offline_finding_without_last_seen_omits_suffix():
     view = build(
-        [
-            record(
-                "Action1",
-                computer("host-today", online=False, last_seen=NOW - timedelta(hours=3)),
-                computer("host-one-day", online=False, last_seen=NOW - timedelta(days=1)),
-                computer("host-never", online=False, last_seen=None),
-            )
-        ],
+        [record("Action1", computer("host-never", online=False, last_seen=None))],
         NOW,
     )
-    summaries = {d.name: d.findings[0].summary for d in view.attention}
-    assert summaries == {
-        "host-today": "Offline, last seen today",
-        "host-one-day": "Offline, last seen 1 day ago",
-        "host-never": "Offline",
-    }
+    assert len(view.attention) == 1
+    assert view.attention[0].findings[0].summary == "Offline"
 
 
 def test_pending_firmware_without_target_omits_version_suffix():
@@ -565,7 +645,7 @@ def test_all_blank_names_preserve_raw_name_and_tie_break_by_ref_and_detail():
         device = view.healthy[0]
         assert device.name == "   "
         assert [o.ref for o in device.observations] == ["ref-1", "ref-2"]
-        assert device.detail == "Detail A"
+        assert device.detail == "Detail A, Detail B"
 
 
 def test_sort_key_sums_critical_vulns_across_joined_observations_and_accepts_generator():

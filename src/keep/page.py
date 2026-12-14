@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from html import escape
 
-from keep.inventory import Device, Severity, View
+from keep.inventory import Device, Severity, View, relative_age
 from keep.model import Kind, SourceFailure, SourceRecord, SourceState
 from keep.security import (
     Control,
@@ -58,7 +58,7 @@ main{max-width:880px;margin:0 auto;padding:20px 16px 48px}
 h1{font-size:22px;margin:0}h2{font-size:15px;margin:28px 0 8px}
 .sub,.note{color:var(--mute);font-size:13px}.note{margin:8px 0 0}
 .src{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin:14px 0}
-.src div,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.src > div,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .state{font-weight:600}.ok{color:var(--ok)}.bad{color:var(--crit)}.wait{color:var(--med)}
 .locked{border:1px solid var(--crit);border-radius:8px;padding:12px;margin-top:14px;background:var(--panel)}
 .dev{margin-bottom:8px}.top{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
@@ -89,14 +89,7 @@ section[id],details[id]{scroll-margin-top:12px}
 def _age(moment: datetime | None, now: datetime) -> str:
     if moment is None:
         return "never"
-    seconds = max(0, int((now - moment).total_seconds()))
-    if seconds < 90:
-        return "just now"
-    if seconds < 5400:
-        return f"{seconds // 60} minutes ago"
-    if seconds < 129600:
-        return f"{seconds // 3600} hours ago"
-    return f"{seconds // 86400} days ago"
+    return relative_age(moment, now)
 
 
 def _source(record: SourceRecord, now: datetime) -> str:
