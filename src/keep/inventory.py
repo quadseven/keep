@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import IntEnum
 
+from keep.collectors.parse import mac
 from keep.model import Kind, Observation, SourceRecord, SourceState
 
 
@@ -107,7 +108,7 @@ def _join(observations: list[Observation]) -> list[list[Observation]]:
     passes = (
         (lambda o: [k] if (k := _norm_key(o.serial)) else [], False),
         (lambda o: [k] if (k := _norm_key(o.machine_id)) else [], True),
-        (lambda o: [k for m in o.macs if (k := _norm_key(m))], True),
+        (lambda o: [k for m in o.macs if (k := mac(m))], True),
     )
     for keys_of, check_machine_id in passes:
         first_seen: dict[str, int] = {}

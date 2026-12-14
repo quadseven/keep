@@ -476,3 +476,78 @@ def test_vendor_incident_join_uses_service_accounts_index(security_with_incident
             """)
         )
     assert "idx_service_accounts_service_id" in plan
+
+
+def test_device_owners_match_case_insensitive_source_ref_and_normalized_macs(security_db):
+    # RFC 7042 documentation range (00:00:5E:00:53:xx); hyphenated literals are
+    # hyphen-formatted variants of 00:00:5E:00:53:xx to test normalization.
+    with closing(sqlite3.connect(security_db)) as db:
+        db.executescript("""
+            INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
+                (1, 'action1', '  test-endpoint-1  ', 'TEST-LABEL-1'),
+                -- RFC 7042 documentation range (00:00:5E:00:53:xx), hyphen-formatted variant
+                (1, 'UNIFI', '00-00-5E-00-53-01', 'TEST-LABEL-1'),
+                -- RFC 7042 documentation range (00:00:5E:00:53:xx)
+                (1, '  UniFi  ', '00:00:5E:00:53:02', 'TEST-LABEL-2');
+        """)
+    computer = obs(
+        "TEST-JOINED-HOST",
+        ref="TEST-ENDPOINT-1",
+        # RFC 7042 documentation range (00:00:5E:00:53:xx), hyphen-formatted variant
+        # of 00:00:5e:00:53:01 to test normalization.
+        macs=("00-00-5E-00-53-01",),
+        updates_critical=3,
+    )
+    network = SourceRecord(
+        "UniFi",
+        SourceState.OK,
+        observations=[
+            obs(
+                "TEST-JOINED-CLIENT",
+                source="UniFi",
+                kind=Kind.CLIENT,
+                # RFC 7042 documentation range (00:00:5E:00:53:xx)
+                ref="00:00:5e:00:53:01",
+                macs=("00:00:5e:00:53:01",),
+            ),
+            obs(
+                "TEST-SWITCH",
+                source="UniFi",
+                kind=Kind.NETWORK_DEVICE,
+                # RFC 7042 documentation range (00:00:5E:00:53:xx), hyphen-formatted variant
+                # of 00:00:5e:00:53:02 to test normalization.
+                ref="00-00-5e-00-53-02",
+                macs=("00-00-5e-00-53-02",),
+                firmware_pending=True,
+                vulns_critical=None,
+            ),
+        ],
+    )
+    web = client([network, ok_record(computer)], security_db=security_db)
+    adult, _ = web.get("/api/v1/security", headers=HEADERS).json()["people"]
+    assert [item["name"] for item in adult["devices"]] == ["TEST-JOINED-HOST", "TEST-SWITCH"]
+    readings = {item["source"]: item for item in adult["devices"][0]["readings"]}
+    assert set(readings) == {"Action1", "UniFi"}
+    assert readings["Action1"]["updates_critical"] == 3
+    assert adult["devices"][1]["readings"][0]["firmware_pending"] is True
+
+
+def test_device_owners_deduplicate_equivalent_unmatched_keys_and_ignore_blank_keys(security_db):
+    with closing(sqlite3.connect(security_db)) as db:
+        db.executescript("""
+            INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
+                (1, 'UniFi', '00:00:5E:00:53:09', 'TEST-OFFLINE-A'),
+                (1, 'unifi', '00-00-5e-00-53-09', 'TEST-OFFLINE-B'),
+                (1, '   ', '   ', 'TEST-BLANK-OWNER');
+        """)
+    blank_record = SourceRecord(
+        "   ",
+        SourceState.OK,
+        observations=[obs("TEST-BLANK-DEVICE", source="   ", ref="   ")],
+    )
+    web = client([blank_record], security_db=security_db)
+    adult, _ = web.get("/api/v1/security", headers=HEADERS).json()["people"]
+    assert adult["devices"] == [
+        {"name": "TEST-BLANK-OWNER", "readings": [], "av_status": None, "os_support": None},
+        {"name": "TEST-OFFLINE-A", "readings": [], "av_status": None, "os_support": None},
+    ]
