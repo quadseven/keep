@@ -48,7 +48,7 @@ CSS = """
 @media(prefers-color-scheme:dark){:root{--bg:#141517;--panel:#1c1e21;--ink:#e8e7e3;--mute:#9a9fa6;
 --line:#2e3136;--crit:#ff8a80;--high:#ffb26b;--med:#e3cc6a;--low:#8fc1e3;--ok:#86d3a0}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
+body{margin:0;background:var(--bg);color:var(--ink);font:0.9375rem/1.45 system-ui,sans-serif}
 .skip-link{position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden}
 .skip-link:focus{position:fixed;left:12px;top:12px;width:auto;height:auto;overflow:visible;
 padding:8px 12px;background:var(--panel);color:var(--ink);border:2px solid var(--ink);
@@ -59,34 +59,41 @@ header nav a{text-decoration:none}
 header nav a:hover,header nav a:focus-visible{text-decoration:underline}
 header nav a[aria-current="page"]{font-weight:600;text-decoration:underline;text-underline-offset:4px}
 main{max-width:880px;margin:0 auto;padding:20px 16px 48px}
-h1{font-size:22px;margin:0}h2{font-size:15px;margin:28px 0 8px}
-.sub,.note{color:var(--mute);font-size:13px}.note{margin:8px 0 0}
+h1{font-size:1.375rem;margin:0}h2{font-size:0.9375rem;margin:28px 0 8px}
+.sub,.note{color:var(--mute);font-size:0.8125rem}.note{margin:8px 0 0}
 .src{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin:14px 0}
-.src > div,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.src > div,.src > article,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .state{font-weight:600}.ok{color:var(--ok)}.bad{color:var(--crit)}.wait{color:var(--med)}
 .locked{border:1px solid var(--crit);border-radius:8px;padding:12px;margin-top:14px;background:var(--panel)}
 .dev{margin-bottom:8px}.top{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
-.name{margin:0;font-size:inherit;font-weight:600;overflow-wrap:anywhere}.meta{color:var(--mute);font-size:13px}
-ul{margin:6px 0 0;padding:0;list-style:none}li{padding:1px 0}
-.pill{font-size:12px;font-weight:600;min-width:58px;display:inline-block}
+.name{margin:0;font-size:inherit;font-weight:600;overflow-wrap:anywhere}.meta{color:var(--mute);font-size:0.8125rem}
+ul{margin:6px 0 0;padding:0;list-style:none}li{padding:2px 0}
+li:has(> .pill){display:flex;align-items:baseline;gap:4px}
+.pill{font-size:0.75rem;font-weight:600;min-width:4.5em;display:inline-block;flex-shrink:0}
 .critical{color:var(--crit)}.high{color:var(--high)}.medium{color:var(--med)}.low{color:var(--low)}
 details{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 12px;margin-bottom:8px}
 summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}a{color:inherit}
 header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;padding:2px 0}
-a:focus-visible,summary:focus-visible{outline:2px solid currentColor;outline-offset:2px;border-radius:3px}
+.dev li a,.filter-summary a{display:inline-block;min-height:24px;min-width:24px;padding:2px 0;overflow-wrap:anywhere}
+a:focus-visible,summary:focus-visible,.filter button:focus-visible{outline:2px solid currentColor;outline-offset:2px;border-radius:3px}
 .triage{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-top:12px}
 .triage-row,.sev-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.sev-row{gap:12px;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:13px}
-.chip{border:1px solid var(--line);border-radius:6px;padding:4px 9px;font-size:13px;text-decoration:none;display:inline-flex;gap:6px;align-items:baseline}
+.sev-row{gap:12px;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:0.8125rem}
+.chip{border:1px solid var(--line);border-radius:6px;padding:4px 9px;font-size:0.8125rem;text-decoration:none;display:inline-flex;gap:6px;align-items:baseline}
 a.chip:hover{border-color:var(--ink)}
 .chip.mute{color:var(--mute)}
 .sev{font-weight:600}
 section[id],details[id]{scroll-margin-top:12px}
 .filter{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
-.filter input,.filter select,.filter button{font:inherit;font-size:14px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+.filter input,.filter select,.filter button{font:inherit;font-size:0.875rem;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
 .filter input{flex:1 1 200px;min-width:0}
-.filter button{cursor:pointer;font-weight:600}
-.filter-summary{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;margin-top:8px;font-size:13px;color:var(--mute)}
+.filter button{cursor:pointer;font-weight:600;min-height:24px}
+.filter-summary{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;margin-top:8px;font-size:0.8125rem;color:var(--mute)}
+@media(forced-colors:active){
+.src > div,.src > article,.dev,details,.triage,.filter,.locked,.chip,.filter input,.filter select,.filter button{border:1px solid CanvasText}
+a:focus-visible,summary:focus-visible,.filter button:focus-visible{outline:2px solid Highlight;outline-offset:2px}
+.skip-link:focus{background:Canvas;color:CanvasText;border-color:Highlight}
+a.chip:hover{border-color:Highlight}}
 """
 
 
@@ -147,8 +154,9 @@ def _source(record: SourceRecord, now: datetime) -> str:
     style = {SourceState.OK: "ok", SourceState.PENDING: "wait"}.get(record.state, "bad")
     devices = len(record.observations)
     parts = [
-        f"<div><b>{escape(record.name)}</b> "
-        f'<span class="state {style}">{escape(record.state.value)}</span>'
+        '<article><div class="top">'
+        f'<h3 class="name">{escape(record.name)}</h3> '
+        f'<span class="state {style}">{escape(record.state.value)}</span></div>'
     ]
     if record.reason:
         parts.append(f'<div class="meta">{escape(record.reason)}</div>')
@@ -158,7 +166,7 @@ def _source(record: SourceRecord, now: datetime) -> str:
         )
     else:
         parts.append('<div class="meta">No successful read yet, so nothing is known here</div>')
-    parts.append("</div>")
+    parts.append("</article>")
     return "".join(parts)
 
 
@@ -206,19 +214,34 @@ def _finding_link(finding: Finding, summary_html: str, device_name: str) -> str:
     return f'<a href="{escape(finding.link)}" rel="noreferrer"{aria_attr}>{summary_html}</a>'
 
 
+def _finding_row(
+    finding: Finding,
+    device_name: str,
+    offline_seen: dict[tuple[str, str | None], list[datetime]] | None = None,
+) -> str:
+    label = SEVERITY_LABELS[finding.severity]
+    summary = (
+        _finding_summary(finding, offline_seen)
+        if offline_seen is not None
+        else escape(finding.summary)
+    )
+    summary = _finding_link(finding, summary, device_name)
+    return f'<li><span class="pill {label}">{label}</span> {summary}</li>'
+
+
+def _gap_row(gap: str) -> str:
+    return f'<li class="meta">Unknown: {escape(gap)}</li>'
+
+
 def _device(device: Device, now: datetime) -> str:
     kinds = ", ".join(sorted(kind.value for kind in device.kinds if kind is not Kind.CLIENT))
     meta = _join_meta(
         escape(part) for part in (kinds, device.detail, ", ".join(device.sources)) if part
     )
     offline_seen = _offline_last_seen_map(device, now)
-    rows = []
-    for finding in device.findings:
-        label = SEVERITY_LABELS[finding.severity]
-        summary = _finding_link(finding, _finding_summary(finding, offline_seen), device.name)
-        rows.append(f'<li><span class="pill {label}">{label}</span>{summary}</li>')
-    rows.extend(f'<li class="meta">Unknown: {escape(gap)}</li>' for gap in device.gaps)
-    body = f"<ul>{''.join(rows)}</ul>" if rows else ""
+    rows = [_finding_row(finding, device.name, offline_seen) for finding in device.findings]
+    rows.extend(_gap_row(gap) for gap in device.gaps)
+    body = f'<ul role="list">{"".join(rows)}</ul>' if rows else ""
     return (
         f'<article class="dev"><div class="top"><h3 class="name">{escape(device.name)}</h3>'
         f'<span class="meta">{meta}</span></div>{body}</article>'
@@ -439,7 +462,7 @@ def _failures_section(failures: list[SourceFailure], now: datetime) -> str:
     )
     return (
         f'<details id="failures"><summary>Recent source failures: {len(failures)}</summary>'
-        f"<ul>{rows}</ul></details>"
+        f'<ul role="list">{rows}</ul></details>'
     )
 
 
@@ -465,6 +488,7 @@ def inventory_page(
     parts = [
         "<h1>Keep</h1>",
         f'<div class="sub">Signed in as {escape(identity)}</div>',
+        "<h2>Sources</h2>",
         _sources(records, now),
         _summary(shown, failures, known),
         _filter_bar(records, clean_query, severity_name, clean_source, matched, total, active),
@@ -511,11 +535,11 @@ def _control(control: Control) -> str:
     )
 
 
-def _device_reading(reading: DeviceReading) -> str:
+def _device_reading(reading: DeviceReading, now: datetime) -> str:
     source = escape(reading.source)
     state = escape(reading.source_state.value)
-    observed = _time_moment(reading.observed_at, reading.observed_at.isoformat())
-    parts = [f'<li><span class="meta">{source} ({state}), read {observed}</span><ul>']
+    observed = _time_age(reading.observed_at, now)
+    parts = [f'<li><span class="meta">{source} ({state}), read {observed}</span><ul role="list">']
     if reading.kind is Kind.COMPUTER:
         parts.extend(
             (
@@ -530,11 +554,16 @@ def _device_reading(reading: DeviceReading) -> str:
     return "".join(parts) + "</ul></li>"
 
 
-def _device_security(device: DeviceSecurity) -> str:
-    readings = "".join(_device_reading(reading) for reading in device.readings)
+def _device_security(device: DeviceSecurity, now: datetime) -> str:
+    findings = "".join(_finding_row(finding, device.name) for finding in device.findings)
+    readings = "".join(_device_reading(reading, now) for reading in device.readings)
+    gaps = "".join(_gap_row(gap) for gap in device.unknown)
     return (
-        f'<li><h4 class="name">{escape(device.name)}</h4><ul>'
+        f'<li><div class="top"><h4 class="name">{escape(device.name)}</h4>'
+        f'<span class="meta">{escape(device.status)}</span></div><ul role="list">'
+        f"{findings}"
         f"{readings or '<li>No device reading available.</li>'}"
+        f"{gaps}"
         f"<li>Antivirus: {_known(device.av_status)}</li>"
         f"<li>OS support: {_known(device.os_support)}</li></ul></li>"
     )
@@ -542,7 +571,9 @@ def _device_security(device: DeviceSecurity) -> str:
 
 def _crypto_account(account: CryptoAccount) -> str:
     controls = "".join(_control(control) for control in account.controls)
-    return f'<li><h4 class="name">{escape(account.service)}</h4><ul>{controls}</ul></li>'
+    return (
+        f'<li><h4 class="name">{escape(account.service)}</h4><ul role="list">{controls}</ul></li>'
+    )
 
 
 def _latest_breach(breach: Breach) -> str:
@@ -557,26 +588,30 @@ def _latest_breach(breach: Breach) -> str:
     return "Unknown"
 
 
-def _posture(person: Person) -> str:
+def _posture(person: Person, now: datetime) -> str:
     breach = person.breach
     latest = _latest_breach(breach)
     last_checked = _time_date(breach.checked_on) if breach.checked_on else "Unknown"
     controls = "".join(_control(control) for control in person.controls)
-    devices = "".join(_device_security(device) for device in person.devices)
+    devices = "".join(_device_security(device, now) for device in person.devices)
     accounts = "".join(_crypto_account(account) for account in person.crypto_accounts)
     return (
         f'<article class="dev"><h2>{escape(person.name)}</h2>'
-        "<h3>Breach exposure</h3><ul>"
+        '<h3>Breach exposure</h3><ul role="list">'
         f"<li>Breach count: {_known(breach.count)}</li>"
         f"<li>Most recent breach: {latest}</li>"
         f"<li>Passwords involved: {_known(breach.passwords_involved)}</li>"
         f"<li>Last checked: {last_checked}</li></ul>"
-        f"<h3>Protective controls</h3><ul>{controls}</ul>"
+        f'<h3>Protective controls</h3><ul role="list">{controls}</ul>'
         "<h3>Device security, worst first</h3>"
-        + (f"<ul>{devices}</ul>" if devices else '<p class="sub">No devices linked.</p>')
+        + (
+            f'<ul role="list">{devices}</ul>'
+            if devices
+            else '<p class="sub">No devices linked.</p>'
+        )
         + "<h3>Custodial crypto account protections</h3>"
         + (
-            f"<ul>{accounts}</ul>"
+            f'<ul role="list">{accounts}</ul>'
             if accounts
             else '<p class="sub">No custodial accounts recorded.</p>'
         )
@@ -594,10 +629,10 @@ def _incident(incident: Incident) -> str:
     meta_parts.append(f"Reported {_time_date(incident.reported_on)}")
     return (
         '<article class="dev"><div class="top">'
-        f'<span class="pill {severity}">{severity}</span>'
+        f'<span class="pill {severity}">{severity}</span> '
         f'<h3 class="name">{escape(incident.title)}</h3></div>'
         f'<div class="meta">{_join_meta(meta_parts)}</div>'
-        f"<ul><li>Affected: {affected}</li><li>Action: {escape(incident.action)}</li>"
+        f'<ul role="list"><li>Affected: {affected}</li><li>Action: {escape(incident.action)}</li>'
         f"<li>State: {escape(incident.state.capitalize())} "
         f"(checked {_time_date(incident.state_checked_on)})</li></ul></article>"
     )
@@ -636,7 +671,7 @@ def _security_summary(data: Security, open_incidents: int) -> str:
     return f'<section class="src" aria-label="Security triage summary">{cards}</section>'
 
 
-def security_page(data: Security | None) -> str:
+def security_page(data: Security | None, now: datetime) -> str:
     nav = _header("/security")
     heading = "<h1>Security</h1>"
     if data is None:
@@ -654,7 +689,7 @@ def security_page(data: Security | None) -> str:
     open_incidents = [incident for incident in data.incidents if incident.state == "open"]
     closed_incidents = [incident for incident in data.incidents if incident.state != "open"]
     summary = _security_summary(data, len(open_incidents))
-    people = "".join(_posture(person) for person in data.people)
+    people = "".join(_posture(person, now) for person in data.people)
     if not data.incidents:
         feed = '<p class="sub" role="status">No matched incidents recorded.</p>'
     else:

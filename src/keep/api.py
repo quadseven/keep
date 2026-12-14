@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from keep.collectors import parse
-from keep.inventory import Device, View
+from keep.inventory import Device, Finding, View
 from keep.model import Observation, SourceRecord
 from keep.security import (
     Breach,
@@ -77,6 +77,15 @@ def _identifiers(device: Device) -> dict[str, list[str]]:
     }
 
 
+def _finding(f: Finding) -> dict[str, Any]:
+    return {
+        "severity": SEVERITY_NAMES[int(f.severity)],
+        "kind": f.kind,
+        "summary": f.summary,
+        "link": f.link,
+    }
+
+
 def _device(device: Device, status: str) -> dict[str, Any]:
     return {
         "name": device.name,
@@ -85,15 +94,7 @@ def _device(device: Device, status: str) -> dict[str, Any]:
         "kinds": sorted(kind.value for kind in device.kinds),
         "sources": device.sources,
         "identifiers": _identifiers(device),
-        "findings": [
-            {
-                "severity": SEVERITY_NAMES[int(f.severity)],
-                "kind": f.kind,
-                "summary": f.summary,
-                "link": f.link,
-            }
-            for f in device.findings
-        ],
+        "findings": [_finding(f) for f in device.findings],
         "unknown": list(device.gaps),
         "readings": [_reading(o) for o in device.observations],
     }
@@ -167,6 +168,10 @@ def _security_device(d: DeviceSecurity) -> dict[str, Any]:
         "readings": [_security_reading(r) for r in d.readings],
         "av_status": d.av_status,
         "os_support": d.os_support,
+        "status": d.status,
+        "worst": d.worst,
+        "findings": [_finding(f) for f in d.findings],
+        "unknown": list(d.unknown),
     }
 
 

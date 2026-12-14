@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -21,7 +22,7 @@ from keep.collectors.kubernetes import KubernetesCollector
 from keep.collectors.proxmox import ProxmoxCollector
 from keep.collectors.tailscale import TailscaleCollector
 from keep.collectors.unifi import UnifiCollector
-from keep.identity import Gate, localapi_whois
+from keep.identity import DEFAULT_WHOIS_CACHE_TTL_SECONDS, Gate, localapi_whois
 from keep.inventory import View, build, relative_age_valid_until
 from keep.model import SourceFailure, SourceRecord
 from keep.page import inventory_page, locked_page, security_page
@@ -166,11 +167,10 @@ def _inventory_view(
 
 
 def _load_security(
-    security_db: Path | None, runner: Runner, cache: _InventoryCache
+    security_db: Path | None, runner: Runner, cache: _InventoryCache, now: datetime
 ) -> security.Security | None:
     if security_db is None:
         return security.Security(configured=False)
-    now = datetime.now(UTC)
     records, _, generation = _snapshot_runner(runner)
     device_index = None if generation is None else cache.get_device_index(records, generation, now)
     try:
@@ -236,7 +236,7 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
         verdict = _check_gate(gate, request)
         if verdict.identity is None:
             return _refused_json(verdict.reason)
-        data = _load_security(security_db, runner, cache)
+        data = _load_security(security_db, runner, cache, datetime.now(UTC))
         if data is None:
             return JSONResponse({"error": "Security database unavailable"}, 503)
         return JSONResponse(api.security(data))
@@ -249,8 +249,9 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
             return HTMLResponse(
                 locked_page(verdict.reason, gate.missing, [], datetime.now(UTC)), 403
             )
-        data = _load_security(security_db, runner, cache)
-        return HTMLResponse(security_page(data), 503 if data is None else 200)
+        now = datetime.now(UTC)
+        data = _load_security(security_db, runner, cache, now)
+        return HTMLResponse(security_page(data, now), 503 if data is None else 200)
 
     @app.get("/", response_class=HTMLResponse)
     def index(
@@ -285,6 +286,22 @@ def _words(name: str) -> list[str]:
     return os.environ.get(name, "").replace(",", " ").split()
 
 
+def _whois_cache_ttl(raw: str | None) -> float:
+    if raw is None or not raw.strip():
+        return DEFAULT_WHOIS_CACHE_TTL_SECONDS
+    try:
+        ttl = float(raw.strip())
+    except ValueError:
+        raise ValueError(
+            "KEEP_WHOIS_CACHE_TTL_SECONDS must be a finite non-negative number of seconds"
+        ) from None
+    if not math.isfinite(ttl) or ttl < 0:
+        raise ValueError(
+            "KEEP_WHOIS_CACHE_TTL_SECONDS must be a finite non-negative number of seconds"
+        )
+    return ttl
+
+
 def from_env() -> FastAPI:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     env = os.environ.get
@@ -293,7 +310,10 @@ def from_env() -> FastAPI:
         trusted_proxies=_words("KEEP_TRUSTED_PROXY_CIDRS"),
         allowed_logins=set(_words("KEEP_ALLOWED_LOGINS")),
         allowed_nodes=set(_words("KEEP_ALLOWED_NODES")),
-        whois=localapi_whois(env("KEEP_TAILSCALED_SOCKET", "/var/run/tailscale/tailscaled.sock")),
+        whois=localapi_whois(
+            env("KEEP_TAILSCALED_SOCKET", "/var/run/tailscale/tailscaled.sock"),
+            ttl_seconds=_whois_cache_ttl(env("KEEP_WHOIS_CACHE_TTL_SECONDS")),
+        ),
     )
     collectors = [
         Action1Collector(

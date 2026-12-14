@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import sqlite3
 import threading
 from contextlib import closing
@@ -20,7 +21,7 @@ from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, Who
 from keep.inventory import build
 from keep.model import Kind, Observation, SourceFailure, SourceRecord, SourceState
-from keep.page import _shell, _time_age, _time_date, _time_moment, inventory_page
+from keep.page import CSS, _shell, _time_age, _time_date, _time_moment, inventory_page
 from keep.runner import Runner
 from keep.web import (
     DEFAULT_INTERVAL_SECONDS,
@@ -709,6 +710,44 @@ def test_from_env_parses_lists_interval_site_and_security_db(monkeypatch, tmp_pa
 
 
 @pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, 30.0),
+        ("", 30.0),
+        ("   ", 30.0),
+        ("12.5", 12.5),
+        ("0", 0.0),
+    ],
+)
+def test_from_env_wires_whois_cache_ttl_seconds(monkeypatch, raw, expected):
+    _clear_keep_env(monkeypatch)
+    if raw is not None:
+        monkeypatch.setenv("KEEP_WHOIS_CACHE_TTL_SECONDS", raw)
+
+    seen = {}
+    real_localapi_whois = web_module.localapi_whois
+
+    def spy_localapi_whois(socket_path, *, ttl_seconds=30.0, **kwargs):
+        seen["socket_path"] = socket_path
+        seen["ttl_seconds"] = ttl_seconds
+        return real_localapi_whois(socket_path, ttl_seconds=ttl_seconds, **kwargs)
+
+    monkeypatch.setattr(web_module, "localapi_whois", spy_localapi_whois)
+    _capture_from_env(monkeypatch)
+
+    assert seen["socket_path"] == "/var/run/tailscale/tailscaled.sock"
+    assert seen["ttl_seconds"] == expected
+
+
+@pytest.mark.parametrize("raw", ["-1", "-0.1", "not-a-number", "nan", "inf", "-inf"])
+def test_from_env_rejects_invalid_whois_cache_ttl_seconds(monkeypatch, raw):
+    _clear_keep_env(monkeypatch)
+    monkeypatch.setenv("KEEP_WHOIS_CACHE_TTL_SECONDS", raw)
+    with pytest.raises(ValueError, match="KEEP_WHOIS_CACHE_TTL_SECONDS"):
+        _capture_from_env(monkeypatch)
+
+
+@pytest.mark.parametrize(
     ("scope", "message"),
     [
         ({"type": "lifespan"}, {"type": "lifespan.startup.complete"}),
@@ -808,13 +847,77 @@ def test_duplicate_proxy_token_headers_are_refused(first, second):
 def test_html_css_includes_focus_visible_and_minimum_target_sizes():
     html = client([ok_record(obs())]).get("/", headers=HEADERS).text
     style = html.split("<style>", 1)[1].split("</style>", 1)[0]
-    assert "a:focus-visible,summary:focus-visible{" in style
+    assert "a:focus-visible,summary:focus-visible,.filter button:focus-visible{" in style
     assert "outline:2px solid currentColor" in style
     assert "summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}" in style
     assert (
         "header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;"
         in style
     )
+
+
+def test_finding_and_filter_summary_links_enforce_minimum_target_size():
+    web = client([ok_record(obs())])
+    for path in ("/", "/security"):
+        html = web.get(path, headers=HEADERS).text
+        style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+        assert (
+            ".dev li a,.filter-summary a{display:inline-block;"
+            "min-height:24px;min-width:24px;padding:2px 0;overflow-wrap:anywhere}"
+        ) in style
+        assert ".filter button{cursor:pointer;font-weight:600;min-height:24px}" in style
+
+
+def test_finding_rows_preserve_list_spacing_and_pill_flex_alignment():
+    html = client([ok_record(obs())]).get("/", headers=HEADERS).text
+    style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "li{padding:2px 0}" in style
+    assert "li:has(> .pill){display:flex;align-items:baseline;gap:4px}" in style
+    assert (
+        ".pill{font-size:0.75rem;font-weight:600;min-width:4.5em;display:inline-block;flex-shrink:0}"
+        in style
+    )
+
+
+@pytest.mark.parametrize("path", ["/", "/security"])
+def test_html_css_uses_rem_typography_on_rendered_pages(path):
+    html = client([ok_record(obs())]).get(path, headers=HEADERS).text
+    style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "body{margin:0;background:var(--bg);color:var(--ink);font:0.9375rem/1.45" in style
+    assert "h1{font-size:1.375rem;margin:0}h2{font-size:0.9375rem;margin:28px 0 8px}" in style
+    assert ".sub,.note{color:var(--mute);font-size:0.8125rem}" in style
+    assert ".filter input,.filter select,.filter button{font:inherit;font-size:0.875rem;" in style
+    assert ".pill{font-size:0.75rem;font-weight:600;min-width:4.5em;" in style
+
+
+def test_css_has_no_fixed_px_font_size_declarations():
+    assert re.search(r"font(?:-size)?:\s*\d+(?:\.\d+)?px\b", CSS) is None
+    assert ".meta{color:var(--mute);font-size:0.8125rem}" in CSS
+    assert (
+        ".sev-row{gap:12px;margin-top:8px;padding-top:8px;"
+        "border-top:1px solid var(--line);font-size:0.8125rem}"
+    ) in CSS
+    assert (
+        ".chip{border:1px solid var(--line);border-radius:6px;padding:4px 9px;font-size:0.8125rem;"
+    ) in CSS
+    assert "margin-top:8px;font-size:0.8125rem;color:var(--mute)}" in CSS
+
+
+@pytest.mark.parametrize("path", ["/", "/security"])
+def test_html_css_includes_forced_colors_active_rules(path):
+    html = client([ok_record(obs())]).get(path, headers=HEADERS).text
+    style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "@media(forced-colors:active){" in style
+    assert (
+        ".src > div,.src > article,.dev,details,.triage,.filter,.locked,.chip,"
+        ".filter input,.filter select,.filter button{border:1px solid CanvasText}"
+    ) in style
+    assert (
+        "a:focus-visible,summary:focus-visible,.filter button:focus-visible"
+        "{outline:2px solid Highlight;outline-offset:2px}"
+    ) in style
+    assert ".skip-link:focus{background:Canvas;color:CanvasText;border-color:Highlight}" in style
+    assert "a.chip:hover{border-color:Highlight}" in style
 
 
 class _SequenceCollector:
@@ -1235,7 +1338,12 @@ def test_fallback_pages_use_semantic_heading_hierarchy(tmp_path):
     assert _assert_no_skipped_heading_levels(unavailable_html) == [(1, "Security")]
 
     locked_html = client(records).get("/", headers={}).text
-    assert _assert_no_skipped_heading_levels(locked_html) == [(1, "Keep"), (2, "Sources")]
+    assert _assert_no_skipped_heading_levels(locked_html) == [
+        (1, "Keep"),
+        (2, "Sources"),
+        (3, "Action1"),
+        (3, "UniFi"),
+    ]
 
 
 def test_refusal_and_unavailable_pages_use_alert_role_exclusively(tmp_path):
@@ -1322,8 +1430,9 @@ def test_source_card_css_uses_direct_child_selector_on_inventory_and_locked_page
     ]
     for response in responses:
         style = response.text.split("<style>", 1)[1].split("</style>", 1)[0]
-        assert ".src > div,.dev{" in style
+        assert ".src > div,.src > article,.dev{" in style
         assert ".src div,.dev{" not in style
+        assert ".src article,.dev{" not in style
 
 
 def test_inventory_page_renders_sub_day_offline_age_and_joined_details():
@@ -1387,7 +1496,7 @@ def test_inventory_page_wraps_source_failure_and_offline_ages_in_time_elements()
     assert 'Offline, last seen <time datetime="2026-01-02T00:00:00Z">2 hours ago</time>' in html
 
 
-def test_security_page_wraps_dates_and_timestamps_in_semantic_time_elements(tmp_path):
+def test_security_page_wraps_dates_and_timestamps_in_semantic_time_elements(tmp_path, monkeypatch):
     db_path = _populated_security_db(tmp_path)
     with closing(sqlite3.connect(db_path)) as db, db:
         db.executescript("""
@@ -1398,9 +1507,15 @@ def test_security_page_wraps_dates_and_timestamps_in_semantic_time_elements(tmp_
                 VALUES (1, 'equifax_freeze', 'in place', '2026-01-21');
         """)
 
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW + timedelta(minutes=5)
+
+    monkeypatch.setattr(web_module, "datetime", FixedDatetime)
     html = client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
 
-    assert '<time datetime="2026-01-02T00:00:00Z">2026-01-02T00:00:00+00:00</time>' in html
+    assert '<time datetime="2026-01-02T00:00:00Z">5 minutes ago</time>' in html
     assert '<time datetime="2026-01-15">2026-01-15</time>' in html
     assert '<time datetime="2026-01-20">2026-01-20</time>' in html
     assert '<time datetime="2026-01-21">2026-01-21</time>' in html
@@ -1569,3 +1684,36 @@ def test_offline_finding_link_keeps_time_markup_and_uses_plain_text_aria_label()
         'aria-label="Offline, last seen 2 hours ago for TEST-OFFLINE">'
         'Offline, last seen <time datetime="2026-01-02T00:00:00Z">2 hours ago</time></a>'
     ) in html
+
+
+def test_inventory_and_locked_routes_add_list_role_and_sources_heading():
+    failures = [SourceFailure("TEST-SOURCE-A", NOW, "timed out")]
+    web = client(_sample_records(), failures=failures)
+
+    inventory_html = web.get("/", headers=HEADERS).text
+    assert "<ul>" not in inventory_html
+    assert '<ul role="list">' in inventory_html
+    assert inventory_html.count("<h2>Sources</h2>") == 1
+    assert '<span class="pill critical">critical</span> <a href=' in inventory_html
+
+    locked_html = web.get("/", headers={}).text
+    assert "<ul>" not in locked_html
+    assert locked_html.count("<h2>Sources</h2>") == 1
+
+
+def test_security_route_adds_list_role_and_incident_pill_spacing(tmp_path):
+    db_path = _populated_security_db(tmp_path)
+    security_html = (
+        client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
+    )
+
+    assert "<ul>" not in security_html
+    assert '<ul role="list">' in security_html
+    assert (
+        '<span class="pill high">high</span> <h3 class="name">TEST-OPEN-INCIDENT</h3>'
+        in security_html
+    )
+    assert (
+        '<span class="pill low">low</span> <h3 class="name">TEST-CLOSED-INCIDENT</h3>'
+        in security_html
+    )

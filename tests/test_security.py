@@ -1,12 +1,14 @@
 import shutil
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from fixtures import mac
 from keep import inventory, security
+from keep import web as web_module
 from keep.model import Kind, SourceRecord, SourceState
 from test_web import HEADERS, NOW, client, obs, ok_record
 
@@ -610,6 +612,287 @@ def test_device_owners_deduplicate_equivalent_unmatched_keys_and_ignore_blank_ke
     web = client([blank_record], security_db=security_db)
     adult, _ = web.get("/api/v1/security", headers=HEADERS).json()["people"]
     assert adult["devices"] == [
-        {"name": "TEST-BLANK-OWNER", "readings": [], "av_status": None, "os_support": None},
-        {"name": "TEST-OFFLINE-A", "readings": [], "av_status": None, "os_support": None},
+        {
+            "name": "TEST-BLANK-OWNER",
+            "readings": [],
+            "av_status": None,
+            "os_support": None,
+            "status": "unknown",
+            "worst": None,
+            "findings": [],
+            "unknown": [],
+        },
+        {
+            "name": "TEST-OFFLINE-A",
+            "readings": [],
+            "av_status": None,
+            "os_support": None,
+            "status": "unknown",
+            "worst": None,
+            "findings": [],
+            "unknown": [],
+        },
     ]
+
+
+def _seed_owners(security_db: Path, rows: list[tuple[int, str, str, str]]) -> None:
+    with closing(sqlite3.connect(security_db)) as db:
+        db.executemany(
+            "INSERT INTO device_owners (person_id, source, source_ref, label) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+        db.commit()
+
+
+def _freeze_web_now(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(web_module, "datetime", FixedDatetime)
+
+
+def _posture_client(security_db: Path, monkeypatch: pytest.MonkeyPatch):
+    _seed_owners(
+        security_db,
+        [
+            (1, "TEST-SOURCE-A", "TEST-REF-ATTN", "TEST-LABEL-ATTN"),
+            (1, "TEST-SOURCE-A", "TEST-REF-UNK", "TEST-LABEL-UNK"),
+            (1, "TEST-SOURCE-A", "TEST-REF-OK", "TEST-LABEL-OK"),
+            (1, "TEST-SOURCE-B", "00:00:5e:00:53:44", "TEST-LABEL-CLIENT"),
+            (1, "TEST-SOURCE-A", "TEST-REF-NONE", "TEST-UNMATCHED"),
+        ],
+    )
+    _freeze_web_now(monkeypatch)
+    records = [
+        ok_record(
+            obs(
+                "TEST-ATTN",
+                source="TEST-SOURCE-A",
+                ref="TEST-REF-ATTN",
+                vulns_critical=2,
+                reboot_required=True,
+                updates_other=None,
+                link="https://console.example.com/attn",
+            ),
+            obs(
+                "TEST-UNK",
+                source="TEST-SOURCE-A",
+                ref="TEST-REF-UNK",
+                vulns_critical=0,
+                reboot_required=None,
+            ),
+            obs(
+                "TEST-OK",
+                source="TEST-SOURCE-A",
+                ref="TEST-REF-OK",
+                vulns_critical=0,
+            ),
+            name="TEST-SOURCE-A",
+        ),
+        ok_record(
+            obs(
+                "TEST-CLIENT",
+                source="TEST-SOURCE-B",
+                kind=Kind.CLIENT,
+                ref="00:00:5e:00:53:44",
+                macs=(mac(0x44),),
+                vulns_critical=None,
+            ),
+            name="TEST-SOURCE-B",
+        ),
+    ]
+    return client(records, security_db=security_db)
+
+
+def test_security_page_renders_findings_pills_and_https_links(security_db, monkeypatch):
+    _seed_owners(security_db, [(1, "TEST-SOURCE-A", "TEST-REF-1", "TEST-LABEL-1")])
+    _freeze_web_now(monkeypatch)
+    compromised = obs(
+        "TEST-WORKSTATION",
+        source="TEST-SOURCE-A",
+        ref="TEST-REF-1",
+        observed_at=NOW,
+        online=False,
+        last_seen=NOW - timedelta(minutes=15),
+        vulns_critical=3,
+        reboot_required=True,
+        link="https://console.example.com/endpoint?id=1&tab=vulns",
+    )
+    records = [ok_record(compromised, name="TEST-SOURCE-A")]
+    response = client(records, security_db=security_db).get("/security", headers=HEADERS)
+    assert response.status_code == 200
+    assert (
+        response.headers["content-security-policy"]
+        == "default-src 'none'; style-src 'unsafe-inline'"
+    )
+    assert response.headers["cache-control"] == "no-store"
+    html = response.text
+    assert "<script" not in html.lower()
+
+    href = 'href="https://console.example.com/endpoint?id=1&amp;tab=vulns" rel="noreferrer"'
+    assert (
+        f'<li><span class="pill critical">critical</span> '
+        f'<a {href} aria-label="3 critical vulnerabilities for TEST-WORKSTATION">'
+        "3 critical vulnerabilities</a></li>"
+    ) in html
+    assert (
+        f'<li><span class="pill high">high</span> '
+        f'<a {href} aria-label="Offline, last seen 15 minutes ago for TEST-WORKSTATION">'
+        "Offline, last seen 15 minutes ago</a></li>"
+    ) in html
+    assert (
+        f'<li><span class="pill low">low</span> '
+        f'<a {href} aria-label="Reboot required for TEST-WORKSTATION">Reboot required</a></li>'
+    ) in html
+
+
+def test_security_page_omits_non_https_finding_links(security_db, monkeypatch):
+    _seed_owners(
+        security_db,
+        [
+            (1, "TEST-SOURCE-B", "TEST-REF-2", "TEST-LABEL-2"),
+            (1, "TEST-SOURCE-B", "TEST-REF-3", "TEST-LABEL-3"),
+        ],
+    )
+    _freeze_web_now(monkeypatch)
+    http_only = obs(
+        "TEST-HTTP-HOST",
+        source="TEST-SOURCE-B",
+        ref="TEST-REF-2",
+        observed_at=NOW,
+        vulns_critical=0,
+        updates_other=2,
+        link="http://console.example.com/endpoint/2",
+    )
+    js_link = obs(
+        "TEST-JS-HOST",
+        source="TEST-SOURCE-B",
+        ref="TEST-REF-3",
+        observed_at=NOW,
+        vulns_critical=0,
+        reboot_required=True,
+        link="javascript:alert(1)",
+    )
+    records = [ok_record(http_only, js_link, name="TEST-SOURCE-B")]
+    html = client(records, security_db=security_db).get("/security", headers=HEADERS).text
+    assert '<li><span class="pill medium">medium</span> 2 other updates missing</li>' in html
+    assert "http://console.example.com" not in html
+    assert '<li><span class="pill low">low</span> Reboot required</li>' in html
+    assert "javascript:alert(1)" not in html
+
+
+def test_security_page_formats_device_reading_timestamps_as_relative_ages(security_db, monkeypatch):
+    _seed_owners(
+        security_db,
+        [
+            (1, "TEST-SOURCE-A", "TEST-REF-NOW", "TEST-LABEL-NOW"),
+            (1, "TEST-SOURCE-A", "TEST-REF-5M", "TEST-LABEL-5M"),
+        ],
+    )
+    _freeze_web_now(monkeypatch)
+    recent = NOW - timedelta(seconds=20)
+    five_min = NOW - timedelta(minutes=5)
+    records = [
+        ok_record(
+            obs("TEST-NOW-HOST", source="TEST-SOURCE-A", ref="TEST-REF-NOW", observed_at=recent),
+            obs("TEST-5M-HOST", source="TEST-SOURCE-A", ref="TEST-REF-5M", observed_at=five_min),
+            name="TEST-SOURCE-A",
+        )
+    ]
+    html = client(records, security_db=security_db).get("/security", headers=HEADERS).text
+    assert 'TEST-SOURCE-A (ok), read <time datetime="2026-01-01T23:59:40Z">just now</time>' in html
+    assert (
+        'TEST-SOURCE-A (ok), read <time datetime="2026-01-01T23:55:00Z">5 minutes ago</time>'
+        in html
+    )
+    assert recent.isoformat() not in html
+    assert five_min.isoformat() not in html
+
+
+def test_failed_source_device_surfaces_stale_gap_and_never_appears_healthy(security_db):
+    _seed_owners(security_db, [(1, "TEST-SOURCE-A", "TEST-REF-STALE", "TEST-STALE-CLEAN")])
+    stale = SourceRecord(
+        "TEST-SOURCE-A",
+        SourceState.FAILED,
+        reason="timed out",
+        last_success=NOW,
+        observations=[
+            obs(
+                "TEST-STALE-CLEAN",
+                source="TEST-SOURCE-A",
+                ref="TEST-REF-STALE",
+                vulns_critical=0,
+                updates_critical=0,
+                updates_other=0,
+            )
+        ],
+    )
+    web = client([stale], security_db=security_db)
+    device = web.get("/api/v1/security", headers=HEADERS).json()["people"][0]["devices"][0]
+    assert {
+        "status": device["status"],
+        "worst": device["worst"],
+        "findings": device["findings"],
+        "updates_critical": device["readings"][0]["updates_critical"],
+        "updates_other": device["readings"][0]["updates_other"],
+    } == {
+        "status": "unknown",
+        "worst": None,
+        "findings": [],
+        "updates_critical": None,
+        "updates_other": None,
+    }
+    assert "TEST-SOURCE-A reading is stale: timed out" in device["unknown"]
+
+    html = web.get("/security", headers=HEADERS).text
+    assert "Critical patches pending: Unknown" in html
+    assert "Other patches pending: Unknown" in html
+    assert '<li class="meta">Unknown: TEST-SOURCE-A reading is stale: timed out</li>' in html
+
+
+def test_security_api_exposes_posture_statuses_and_unmatched_order(security_db, monkeypatch):
+    web = _posture_client(security_db, monkeypatch)
+    devices = web.get("/api/v1/security", headers=HEADERS).json()["people"][0]["devices"]
+    assert [(d["name"], d["status"], d["worst"]) for d in devices] == [
+        ("TEST-ATTN", "attention", "critical"),
+        ("TEST-UNK", "unknown", None),
+        ("TEST-OK", "healthy", None),
+        ("TEST-CLIENT", "client", None),
+        ("TEST-UNMATCHED", "unknown", None),
+    ]
+    assert (devices[2]["findings"], devices[2]["unknown"]) == ([], [])
+    assert (devices[4]["readings"], devices[4]["findings"], devices[4]["unknown"]) == ([], [], [])
+
+
+def test_security_api_exposes_findings_and_unknown_gaps(security_db, monkeypatch):
+    web = _posture_client(security_db, monkeypatch)
+    devices = web.get("/api/v1/security", headers=HEADERS).json()["people"][0]["devices"]
+    assert devices[0]["findings"] == [
+        {
+            "severity": "critical",
+            "kind": "vulnerability",
+            "summary": "2 critical vulnerabilities",
+            "link": "https://console.example.com/attn",
+        },
+        {
+            "severity": "low",
+            "kind": "reboot",
+            "summary": "Reboot required",
+            "link": "https://console.example.com/attn",
+        },
+    ]
+    assert devices[0]["unknown"] == ["TEST-SOURCE-A did not report other updates"]
+    assert devices[0]["av_status"] is None
+    assert devices[0]["os_support"] is None
+    assert len(devices[0]["readings"]) == 1
+    assert devices[1]["unknown"] == ["TEST-SOURCE-A did not report reboot state"]
+
+
+def test_security_page_renders_unknown_gaps_and_unmatched_placeholder(security_db, monkeypatch):
+    web = _posture_client(security_db, monkeypatch)
+    html = web.get("/security", headers=HEADERS).text
+    assert '<li class="meta">Unknown: TEST-SOURCE-A did not report other updates</li>' in html
+    assert '<li class="meta">Unknown: TEST-SOURCE-A did not report reboot state</li>' in html
+    assert "No device reading available." in html

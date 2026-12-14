@@ -1,32 +1,222 @@
 """Runs the collectors and holds the latest reading of each source.
 
-The reading lives in memory. A failed read keeps the last good observations,
-which inventory marks stale, and records the failure.
+Readings live in memory, with an optional atomic local JSON snapshot cache so
+last-known observations survive restarts while staying fail-closed until a live
+poll succeeds. A failed read keeps the last good observations, which inventory
+marks stale, and records the failure.
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 import logging
 import math
+import os
+import tempfile
 import threading
 from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 from keep.collectors import Collector
-from keep.model import SourceError, SourceFailure, SourceRecord, SourceState
+from keep.model import Kind, Observation, SourceError, SourceFailure, SourceRecord, SourceState
 
 log = logging.getLogger("keep.runner")
 FAILURES_KEPT = 200
 # Each pass takes a fresh token and reads every source in full, so a shorter
 # interval only adds load on the vendors' APIs.
 MIN_INTERVAL_SECONDS = 60.0
+_CACHE_VERSION = 1
+_CACHED_REASON = "cached reading; awaiting live poll"
+
+
+def _format_dt(moment: datetime | None) -> str | None:
+    return moment.isoformat() if moment is not None else None
+
+
+def _parse_dt(value: Any, *, required: bool) -> datetime | None:
+    if value is None:
+        if required:
+            raise ValueError("missing required timestamp")
+        return None
+    if not isinstance(value, str):
+        raise ValueError("timestamp must be a string")
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError("timestamp must include timezone offset")
+    return parsed
+
+
+def _req_str(data: dict[str, Any], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be a string")
+    return value
+
+
+def _opt_str(data: dict[str, Any], key: str) -> str | None:
+    value = data.get(key)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{key} must be a string or null")
+    return value
+
+
+def _opt_bool(data: dict[str, Any], key: str) -> bool | None:
+    value = data.get(key)
+    if value is not None and not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean or null")
+    return value
+
+
+def _opt_int(data: dict[str, Any], key: str) -> int | None:
+    value = data.get(key)
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+        raise ValueError(f"{key} must be an integer or null")
+    return value
+
+
+def _parse_macs(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError("macs must be a list of strings")
+    return tuple(value)
+
+
+def _serialize_observation(obs: Observation) -> dict[str, Any]:
+    return {
+        "source": obs.source,
+        "ref": obs.ref,
+        "observed_at": obs.observed_at.isoformat(),
+        "kind": obs.kind.value,
+        "name": obs.name,
+        "detail": obs.detail,
+        "serial": obs.serial,
+        "machine_id": obs.machine_id,
+        "macs": list(obs.macs),
+        "online": obs.online,
+        "last_seen": _format_dt(obs.last_seen),
+        "updates_critical": obs.updates_critical,
+        "updates_other": obs.updates_other,
+        "vulns_critical": obs.vulns_critical,
+        "vulns_other": obs.vulns_other,
+        "reboot_required": obs.reboot_required,
+        "firmware_pending": obs.firmware_pending,
+        "firmware_target": obs.firmware_target,
+        "link": obs.link,
+    }
+
+
+def _deserialize_observation(raw: Any, expected_source: str) -> Observation:
+    if not isinstance(raw, dict):
+        raise ValueError("observation must be an object")
+    source = _req_str(raw, "source")
+    if source != expected_source:
+        raise ValueError("observation source does not match enclosing source")
+    observed_at = _parse_dt(raw.get("observed_at"), required=True)
+    if observed_at is None:
+        raise ValueError("observed_at is required")
+    kind = Kind(_req_str(raw, "kind"))
+    return Observation(
+        source=source,
+        ref=_req_str(raw, "ref"),
+        observed_at=observed_at,
+        kind=kind,
+        name=_req_str(raw, "name"),
+        detail=_opt_str(raw, "detail"),
+        serial=_opt_str(raw, "serial"),
+        machine_id=_opt_str(raw, "machine_id"),
+        macs=_parse_macs(raw.get("macs", [])),
+        online=_opt_bool(raw, "online"),
+        last_seen=_parse_dt(raw.get("last_seen"), required=False),
+        updates_critical=_opt_int(raw, "updates_critical"),
+        updates_other=_opt_int(raw, "updates_other"),
+        vulns_critical=_opt_int(raw, "vulns_critical"),
+        vulns_other=_opt_int(raw, "vulns_other"),
+        reboot_required=_opt_bool(raw, "reboot_required"),
+        firmware_pending=_opt_bool(raw, "firmware_pending"),
+        firmware_target=_opt_str(raw, "firmware_target"),
+        link=_opt_str(raw, "link"),
+    )
+
+
+def _serialize_snapshot(records: dict[str, SourceRecord]) -> dict[str, Any]:
+    sources: dict[str, Any] = {}
+    for name, record in records.items():
+        if record.last_success is None and not record.observations:
+            continue
+        sources[name] = {
+            "last_success": _format_dt(record.last_success),
+            "observations": [_serialize_observation(obs) for obs in record.observations],
+        }
+    return {"version": _CACHE_VERSION, "sources": sources}
+
+
+def _deserialize_source(
+    source_name: str, raw_entry: Any
+) -> tuple[datetime | None, list[Observation]]:
+    if not isinstance(raw_entry, dict):
+        raise ValueError("source entry must be an object")
+    last_success = _parse_dt(raw_entry.get("last_success"), required=False)
+    raw_observations = raw_entry.get("observations")
+    if not isinstance(raw_observations, list):
+        raise ValueError("observations must be a list")
+    observations = [_deserialize_observation(item, source_name) for item in raw_observations]
+    return last_success, observations
+
+
+def _deserialize_snapshot(raw: Any) -> dict[str, tuple[datetime | None, list[Observation]]]:
+    if not isinstance(raw, dict):
+        raise ValueError("snapshot root must be an object")
+    version = raw.get("version")
+    if type(version) is not int or version != _CACHE_VERSION:
+        raise ValueError("unsupported snapshot version")
+    sources = raw.get("sources")
+    if not isinstance(sources, dict):
+        raise ValueError("snapshot sources must be an object")
+    restored: dict[str, tuple[datetime | None, list[Observation]]] = {}
+    for name, entry in sources.items():
+        if not isinstance(name, str):
+            raise ValueError("source name must be a string")
+        restored[name] = _deserialize_source(name, entry)
+    return restored
+
+
+def _write_snapshot_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
 
 
 class Runner:
-    def __init__(self, collectors: Sequence[Collector], interval_seconds: float):
+    def __init__(
+        self,
+        collectors: Sequence[Collector],
+        interval_seconds: float,
+        cache_path: Path | None = None,
+    ):
         # Zero, negative and nan make Event.wait return at once, so the loop
         # would call every source back to back; inf makes wait raise and stops
         # collection after one pass. Refuse both at startup.
@@ -37,12 +227,47 @@ class Runner:
             )
         self.collectors = list(collectors)
         self.interval = interval_seconds
+        self.cache_path = Path(cache_path) if cache_path is not None else None
         self.lock = threading.Lock()
+        self._cache_lock = threading.Lock()
         self.records = {c.name: SourceRecord(name=c.name) for c in self.collectors}
         self.failures: deque[SourceFailure] = deque(maxlen=FAILURES_KEPT)
         self.generation = 0
         self.stop = threading.Event()
+        if self.cache_path is not None:
+            self._load_cache()
         self.thread = threading.Thread(target=self._loop, name="keep-runner", daemon=True)
+
+    def _load_cache(self) -> None:
+        if self.cache_path is None:
+            return
+        try:
+            raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            restored = _deserialize_snapshot(raw)
+        except (OSError, ValueError, TypeError) as error:
+            log.warning("cache_load_failed path=%s error=%s", self.cache_path, type(error).__name__)
+            return
+        for name, (last_success, observations) in restored.items():
+            record = self.records.get(name)
+            if record is None or (last_success is None and not observations):
+                continue
+            record.state = SourceState.PENDING
+            record.reason = _CACHED_REASON
+            record.last_success = last_success
+            record.observations = observations
+
+    def _save_cache(self) -> None:
+        if self.cache_path is None:
+            return
+        with self._cache_lock:
+            with self.lock:
+                payload = _serialize_snapshot(self.records)
+            try:
+                _write_snapshot_atomic(self.cache_path, payload)
+            except OSError as error:
+                log.warning(
+                    "cache_save_failed path=%s error=%s", self.cache_path, type(error).__name__
+                )
 
     def snapshot(self) -> tuple[list[SourceRecord], list[SourceFailure]]:
         with self.lock:
@@ -94,6 +319,7 @@ class Runner:
             record.last_success = now
             record.observations = observations
             self.generation += 1
+        self._save_cache()
         log.info("source_ok source=%s observations=%d", collector.name, len(observations))
 
     def collect_once(self) -> None:
