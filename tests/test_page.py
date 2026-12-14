@@ -93,7 +93,7 @@ def test_inventory_page_omits_empty_folded_sections():
     assert "Unknown, not enough data to call" not in html
     assert "<summary>Healthy:" not in html
     assert "Other network clients, seen on the network only" not in html
-    assert "<details>" not in html
+    assert "<details" not in html
 
 
 def test_inventory_page_renders_non_empty_folded_sections_with_counts_and_devices():
@@ -127,17 +127,20 @@ def test_inventory_page_renders_non_empty_folded_sections_with_counts_and_device
 
     html = inventory_page(view, records, [], IDENTITY, NOW)
 
-    assert "<details><summary>Unknown, not enough data to call: 2</summary>" in html
+    assert '<details id="unknown"><summary>Unknown, not enough data to call: 2</summary>' in html
     assert "unknown-a.test" in html
     assert "Unknown: Action1 did not report reboot state" in html
     assert "unknown-b.test" in html
     assert "Unknown: UniFi did not report firmware state" in html
 
-    assert "<details><summary>Healthy: 1</summary>" in html
+    assert '<details id="healthy"><summary>Healthy: 1</summary>' in html
     assert "healthy-1.test" in html
     assert "192.0.2.10" in html
 
-    assert "<details><summary>Other network clients, seen on the network only: 1</summary>" in html
+    assert (
+        '<details id="clients"><summary>'
+        "Other network clients, seen on the network only: 1</summary>"
+    ) in html
     assert "client-1.test" in html
     assert "192.0.2.20" in html
 
@@ -153,7 +156,7 @@ def test_inventory_page_omits_only_empty_folded_sections_when_partially_populate
 
     html = inventory_page(view, records, [], IDENTITY, NOW)
 
-    assert "<details><summary>Healthy: 1</summary>" in html
+    assert '<details id="healthy"><summary>Healthy: 1</summary>' in html
     assert "healthy-only.test" in html
     assert "Unknown, not enough data to call" not in html
     assert "Other network clients, seen on the network only" not in html
@@ -179,9 +182,10 @@ def test_inventory_page_failures_reverse_chronological_capped_at_20_and_escaped(
 
     html = inventory_page(_empty_view(), records, failures, IDENTITY, NOW)
 
-    assert "<details><summary>Recent source failures: 25</summary>" in html
+    assert '<details id="failures"><summary>Recent source failures: 25</summary>' in html
     match = re.search(
-        r"<details><summary>Recent source failures: 25</summary><ul>(.*?)</ul></details>",
+        r'<details id="failures"><summary>Recent source failures: 25</summary>'
+        r"<ul>(.*?)</ul></details>",
         html,
     )
     assert match is not None
