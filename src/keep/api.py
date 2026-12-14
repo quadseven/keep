@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from keep.collectors import parse
 from keep.inventory import Device, View
 from keep.model import Observation, SourceRecord
 from keep.security import (
@@ -52,6 +53,30 @@ def _reading(o: Observation) -> dict[str, Any]:
     }
 
 
+def _identifiers(device: Device) -> dict[str, list[str]]:
+    raw_serials: list[str] = []
+    machine_ids: set[str] = set()
+    macs: set[str] = set()
+    for observation in device.observations:
+        if (serial := parse.serial(observation.serial)) is not None:
+            raw_serials.append(serial)
+        if (machine_id := parse.machine_id(observation.machine_id)) is not None:
+            machine_ids.add(machine_id)
+        for address in observation.macs:
+            if (normalized := parse.mac(address)) is not None:
+                macs.add(normalized)
+
+    serials_by_key: dict[str, str] = {}
+    for serial in sorted(raw_serials, key=lambda value: (value.casefold(), value)):
+        serials_by_key.setdefault(serial.casefold(), serial)
+
+    return {
+        "serials": list(serials_by_key.values()),
+        "machine_ids": sorted(machine_ids),
+        "macs": sorted(macs),
+    }
+
+
 def _device(device: Device, status: str) -> dict[str, Any]:
     return {
         "name": device.name,
@@ -59,6 +84,7 @@ def _device(device: Device, status: str) -> dict[str, Any]:
         "worst": SEVERITY_NAMES[int(device.worst)] if device.findings else None,
         "kinds": sorted(kind.value for kind in device.kinds),
         "sources": device.sources,
+        "identifiers": _identifiers(device),
         "findings": [
             {
                 "severity": SEVERITY_NAMES[int(f.severity)],

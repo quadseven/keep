@@ -54,7 +54,7 @@ For a linked custodial crypto account, record passkey or 2FA and withdrawal cont
 
 All routes take the same sign-in as the page and answer 403 with a reason to anyone the page refuses. The API is read-only.
 
-- `GET /api/v1/devices`: every device in page order (needs attention worst first, then unknown, healthy, and network-only clients). Each has a `status`, its findings, what is unknown about it, and the raw reading from each source.
+- `GET /api/v1/devices`: every device in page order (needs attention worst first, then unknown, healthy, and network-only clients). Each has a `status`, its normalized `identifiers`, its findings, what is unknown about it, and the raw reading from each source.
 - `GET /api/v1/sources`: each source's state and reason, matching the page's source panel.
 - `GET /api/v1/security`: the Security page's per-person breach summary, dated protective controls, device roll-up, custodial account protections, and matched incident feed. Unknown readings, counts, and dates are `null`.
 
