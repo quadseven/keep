@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import sqlite3
 import threading
 from contextlib import closing
@@ -20,7 +21,7 @@ from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, Who
 from keep.inventory import build
 from keep.model import Kind, Observation, SourceFailure, SourceRecord, SourceState
-from keep.page import _shell, _time_age, _time_date, _time_moment, inventory_page
+from keep.page import CSS, _shell, _time_age, _time_date, _time_moment, inventory_page
 from keep.runner import Runner
 from keep.web import (
     DEFAULT_INTERVAL_SECONDS,
@@ -835,9 +836,50 @@ def test_finding_rows_preserve_list_spacing_and_pill_flex_alignment():
     assert "li{padding:2px 0}" in style
     assert "li:has(> .pill){display:flex;align-items:baseline;gap:4px}" in style
     assert (
-        ".pill{font-size:12px;font-weight:600;min-width:58px;display:inline-block;flex-shrink:0}"
+        ".pill{font-size:0.75rem;font-weight:600;min-width:4.5em;display:inline-block;flex-shrink:0}"
         in style
     )
+
+
+@pytest.mark.parametrize("path", ["/", "/security"])
+def test_html_css_uses_rem_typography_on_rendered_pages(path):
+    html = client([ok_record(obs())]).get(path, headers=HEADERS).text
+    style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "body{margin:0;background:var(--bg);color:var(--ink);font:0.9375rem/1.45" in style
+    assert "h1{font-size:1.375rem;margin:0}h2{font-size:0.9375rem;margin:28px 0 8px}" in style
+    assert ".sub,.note{color:var(--mute);font-size:0.8125rem}" in style
+    assert ".filter input,.filter select,.filter button{font:inherit;font-size:0.875rem;" in style
+    assert ".pill{font-size:0.75rem;font-weight:600;min-width:4.5em;" in style
+
+
+def test_css_has_no_fixed_px_font_size_declarations():
+    assert re.search(r"font(?:-size)?:\s*\d+(?:\.\d+)?px\b", CSS) is None
+    assert ".meta{color:var(--mute);font-size:0.8125rem}" in CSS
+    assert (
+        ".sev-row{gap:12px;margin-top:8px;padding-top:8px;"
+        "border-top:1px solid var(--line);font-size:0.8125rem}"
+    ) in CSS
+    assert (
+        ".chip{border:1px solid var(--line);border-radius:6px;padding:4px 9px;font-size:0.8125rem;"
+    ) in CSS
+    assert "margin-top:8px;font-size:0.8125rem;color:var(--mute)}" in CSS
+
+
+@pytest.mark.parametrize("path", ["/", "/security"])
+def test_html_css_includes_forced_colors_active_rules(path):
+    html = client([ok_record(obs())]).get(path, headers=HEADERS).text
+    style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "@media(forced-colors:active){" in style
+    assert (
+        ".src > div,.src > article,.dev,details,.triage,.filter,.locked,.chip,"
+        ".filter input,.filter select,.filter button{border:1px solid CanvasText}"
+    ) in style
+    assert (
+        "a:focus-visible,summary:focus-visible,.filter button:focus-visible"
+        "{outline:2px solid Highlight;outline-offset:2px}"
+    ) in style
+    assert ".skip-link:focus{background:Canvas;color:CanvasText;border-color:Highlight}" in style
+    assert "a.chip:hover{border-color:Highlight}" in style
 
 
 class _SequenceCollector:
