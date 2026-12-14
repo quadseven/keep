@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from fastapi.encoders import jsonable_encoder
 
 from keep import api
+from keep.inventory import Finding, Severity
 from keep.model import Kind, SourceRecord, SourceState
 from keep.security import (
     Breach,
@@ -340,3 +341,42 @@ def test_device_without_identity_keys_returns_empty_identifier_lists():
         "machine_ids": [],
         "macs": [],
     }
+
+
+def test_security_serializer_encodes_finding_severities_as_lowercase_strings():
+    data = Security(
+        configured=True,
+        people=[
+            Person(
+                name="TEST-PERSON-1",
+                breach=Breach(None, None, None, None, None),
+                controls=[],
+                devices=[
+                    DeviceSecurity(
+                        name="TEST-HOST",
+                        status="attention",
+                        worst="critical",
+                        findings=[
+                            Finding(Severity.CRITICAL, "vulnerability", "2 critical vulns", None),
+                            Finding(Severity.HIGH, "offline", "Offline", None),
+                            Finding(Severity.MEDIUM, "updates", "1 other update missing", None),
+                            Finding(Severity.LOW, "reboot", "Reboot required", None),
+                        ],
+                        unknown=["TEST-SOURCE-A did not report other updates"],
+                    )
+                ],
+                crypto_accounts=[],
+            )
+        ],
+        incidents=[],
+    )
+    device = api.security(data)["people"][0]["devices"][0]
+    assert device["status"] == "attention"
+    assert device["worst"] == "critical"
+    assert [finding["severity"] for finding in device["findings"]] == [
+        "critical",
+        "high",
+        "medium",
+        "low",
+    ]
+    assert device["unknown"] == ["TEST-SOURCE-A did not report other updates"]

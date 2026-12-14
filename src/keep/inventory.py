@@ -640,12 +640,21 @@ def _device(
     )
 
 
-def _bucket(device: Device, view: View) -> list[Device]:
+def device_status(device: Device) -> str:
     if len(device.kinds) == 1 and Kind.CLIENT in device.kinds:
-        return view.clients
+        return "client"
     if device.findings:
+        return "attention"
+    return "unknown" if device.gaps else "healthy"
+
+
+def _bucket(device: Device, view: View) -> list[Device]:
+    status = device_status(device)
+    if status == "client":
+        return view.clients
+    if status == "attention":
         return view.attention
-    return view.unknown if device.gaps else view.healthy
+    return view.unknown if status == "unknown" else view.healthy
 
 
 def build(records: Iterable[SourceRecord], now: datetime) -> View:
