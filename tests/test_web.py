@@ -953,16 +953,25 @@ def test_offline_last_seen_rollover_rebuilds_view_but_keeps_security_device_inde
     counts = _install_build_spies(monkeypatch)
     web = _client_with_runner(runner, security_db=db_path)
 
-    assert "Offline, last seen 12 hours ago" in web.get("/", headers=HEADERS).text
+    assert (
+        'Offline, last seen <time datetime="2026-01-02T12:00:00Z">12 hours ago</time>'
+        in web.get("/", headers=HEADERS).text
+    )
     assert web.get("/api/v1/security", headers=HEADERS).status_code == 200
     assert counts == {"web_builds": 1, "security_builds": 0, "index_calls": 1}
 
     FakeDatetime.current = last_seen + timedelta(hours=13) - timedelta(seconds=1)
-    assert "Offline, last seen 12 hours ago" in web.get("/", headers=HEADERS).text
+    assert (
+        'Offline, last seen <time datetime="2026-01-02T12:00:00Z">12 hours ago</time>'
+        in web.get("/", headers=HEADERS).text
+    )
     assert counts["web_builds"] == 1
 
     FakeDatetime.current = last_seen + timedelta(hours=13)
-    assert "Offline, last seen 13 hours ago" in web.get("/", headers=HEADERS).text
+    assert (
+        'Offline, last seen <time datetime="2026-01-02T12:00:00Z">13 hours ago</time>'
+        in web.get("/", headers=HEADERS).text
+    )
     api_devices_hour13 = web.get("/api/v1/devices", headers=HEADERS).json()
     sec_payload = web.get("/api/v1/security", headers=HEADERS).json()
     assert (
