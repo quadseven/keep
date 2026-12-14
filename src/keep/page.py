@@ -62,7 +62,7 @@ main{max-width:880px;margin:0 auto;padding:20px 16px 48px}
 h1{font-size:22px;margin:0}h2{font-size:15px;margin:28px 0 8px}
 .sub,.note{color:var(--mute);font-size:13px}.note{margin:8px 0 0}
 .src{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin:14px 0}
-.src > div,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.src > div,.src > article,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .state{font-weight:600}.ok{color:var(--ok)}.bad{color:var(--crit)}.wait{color:var(--med)}
 .locked{border:1px solid var(--crit);border-radius:8px;padding:12px;margin-top:14px;background:var(--panel)}
 .dev{margin-bottom:8px}.top{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
@@ -149,8 +149,9 @@ def _source(record: SourceRecord, now: datetime) -> str:
     style = {SourceState.OK: "ok", SourceState.PENDING: "wait"}.get(record.state, "bad")
     devices = len(record.observations)
     parts = [
-        f"<div><b>{escape(record.name)}</b> "
-        f'<span class="state {style}">{escape(record.state.value)}</span>'
+        '<article><div class="top">'
+        f'<h3 class="name">{escape(record.name)}</h3> '
+        f'<span class="state {style}">{escape(record.state.value)}</span></div>'
     ]
     if record.reason:
         parts.append(f'<div class="meta">{escape(record.reason)}</div>')
@@ -160,7 +161,7 @@ def _source(record: SourceRecord, now: datetime) -> str:
         )
     else:
         parts.append('<div class="meta">No successful read yet, so nothing is known here</div>')
-    parts.append("</div>")
+    parts.append("</article>")
     return "".join(parts)
 
 
@@ -218,9 +219,9 @@ def _device(device: Device, now: datetime) -> str:
     for finding in device.findings:
         label = SEVERITY_LABELS[finding.severity]
         summary = _finding_link(finding, _finding_summary(finding, offline_seen), device.name)
-        rows.append(f'<li><span class="pill {label}">{label}</span>{summary}</li>')
+        rows.append(f'<li><span class="pill {label}">{label}</span> {summary}</li>')
     rows.extend(f'<li class="meta">Unknown: {escape(gap)}</li>' for gap in device.gaps)
-    body = f"<ul>{''.join(rows)}</ul>" if rows else ""
+    body = f'<ul role="list">{"".join(rows)}</ul>' if rows else ""
     return (
         f'<article class="dev"><div class="top"><h3 class="name">{escape(device.name)}</h3>'
         f'<span class="meta">{meta}</span></div>{body}</article>'
@@ -441,7 +442,7 @@ def _failures_section(failures: list[SourceFailure], now: datetime) -> str:
     )
     return (
         f'<details id="failures"><summary>Recent source failures: {len(failures)}</summary>'
-        f"<ul>{rows}</ul></details>"
+        f'<ul role="list">{rows}</ul></details>'
     )
 
 
@@ -467,6 +468,7 @@ def inventory_page(
     parts = [
         "<h1>Keep</h1>",
         f'<div class="sub">Signed in as {escape(identity)}</div>',
+        "<h2>Sources</h2>",
         _sources(records, now),
         _summary(shown, failures, known),
         _filter_bar(records, clean_query, severity_name, clean_source, matched, total, active),
@@ -517,7 +519,7 @@ def _device_reading(reading: DeviceReading) -> str:
     source = escape(reading.source)
     state = escape(reading.source_state.value)
     observed = _time_moment(reading.observed_at, reading.observed_at.isoformat())
-    parts = [f'<li><span class="meta">{source} ({state}), read {observed}</span><ul>']
+    parts = [f'<li><span class="meta">{source} ({state}), read {observed}</span><ul role="list">']
     if reading.kind is Kind.COMPUTER:
         parts.extend(
             (
@@ -535,7 +537,7 @@ def _device_reading(reading: DeviceReading) -> str:
 def _device_security(device: DeviceSecurity) -> str:
     readings = "".join(_device_reading(reading) for reading in device.readings)
     return (
-        f'<li><h4 class="name">{escape(device.name)}</h4><ul>'
+        f'<li><h4 class="name">{escape(device.name)}</h4><ul role="list">'
         f"{readings or '<li>No device reading available.</li>'}"
         f"<li>Antivirus: {_known(device.av_status)}</li>"
         f"<li>OS support: {_known(device.os_support)}</li></ul></li>"
@@ -544,7 +546,9 @@ def _device_security(device: DeviceSecurity) -> str:
 
 def _crypto_account(account: CryptoAccount) -> str:
     controls = "".join(_control(control) for control in account.controls)
-    return f'<li><h4 class="name">{escape(account.service)}</h4><ul>{controls}</ul></li>'
+    return (
+        f'<li><h4 class="name">{escape(account.service)}</h4><ul role="list">{controls}</ul></li>'
+    )
 
 
 def _latest_breach(breach: Breach) -> str:
@@ -568,17 +572,21 @@ def _posture(person: Person) -> str:
     accounts = "".join(_crypto_account(account) for account in person.crypto_accounts)
     return (
         f'<article class="dev"><h2>{escape(person.name)}</h2>'
-        "<h3>Breach exposure</h3><ul>"
+        '<h3>Breach exposure</h3><ul role="list">'
         f"<li>Breach count: {_known(breach.count)}</li>"
         f"<li>Most recent breach: {latest}</li>"
         f"<li>Passwords involved: {_known(breach.passwords_involved)}</li>"
         f"<li>Last checked: {last_checked}</li></ul>"
-        f"<h3>Protective controls</h3><ul>{controls}</ul>"
+        f'<h3>Protective controls</h3><ul role="list">{controls}</ul>'
         "<h3>Device security, worst first</h3>"
-        + (f"<ul>{devices}</ul>" if devices else '<p class="sub">No devices linked.</p>')
+        + (
+            f'<ul role="list">{devices}</ul>'
+            if devices
+            else '<p class="sub">No devices linked.</p>'
+        )
         + "<h3>Custodial crypto account protections</h3>"
         + (
-            f"<ul>{accounts}</ul>"
+            f'<ul role="list">{accounts}</ul>'
             if accounts
             else '<p class="sub">No custodial accounts recorded.</p>'
         )
@@ -596,10 +604,10 @@ def _incident(incident: Incident) -> str:
     meta_parts.append(f"Reported {_time_date(incident.reported_on)}")
     return (
         '<article class="dev"><div class="top">'
-        f'<span class="pill {severity}">{severity}</span>'
+        f'<span class="pill {severity}">{severity}</span> '
         f'<h3 class="name">{escape(incident.title)}</h3></div>'
         f'<div class="meta">{_join_meta(meta_parts)}</div>'
-        f"<ul><li>Affected: {affected}</li><li>Action: {escape(incident.action)}</li>"
+        f'<ul role="list"><li>Affected: {affected}</li><li>Action: {escape(incident.action)}</li>'
         f"<li>State: {escape(incident.state.capitalize())} "
         f"(checked {_time_date(incident.state_checked_on)})</li></ul></article>"
     )
