@@ -158,12 +158,50 @@ def _join_single_key(keys: list[str | None], groups: _Groups, *, check_machine_i
             groups.union(prev, index, check_machine_id=check_machine_id)
 
 
+def _mac_conflicts(roots: set[int], groups: _Groups) -> bool:
+    if len(roots) < 2:
+        return False
+    serial_roots = 0
+    machine_roots = 0
+    for root in roots:
+        if groups.serials[root] is not None:
+            serial_roots += 1
+            if serial_roots >= 2:
+                return True
+        if groups.machine_ids[root] is not None:
+            machine_roots += 1
+            if machine_roots >= 2:
+                return True
+    return False
+
+
+def _quarantined_macs(obs_macs: list[list[str]], groups: _Groups) -> set[str]:
+    first_root: dict[str, int] = {}
+    roots_by_mac: dict[str, set[int]] = {}
+    for index, macs in enumerate(obs_macs):
+        if not macs:
+            continue
+        root = groups.find(index)
+        for key in macs:
+            prev = first_root.get(key)
+            if prev is None:
+                first_root[key] = root
+            elif prev != root:
+                roots = roots_by_mac.get(key)
+                if roots is None:
+                    roots_by_mac[key] = {prev, root}
+                else:
+                    roots.add(root)
+    return {key for key, roots in roots_by_mac.items() if _mac_conflicts(roots, groups)}
+
+
 def _join_macs(observations: list[Observation], groups: _Groups) -> None:
+    obs_macs = [[k for raw in o.macs if (k := mac(raw))] for o in observations]
+    quarantined = _quarantined_macs(obs_macs, groups)
     first_seen: dict[str, int] = {}
-    for index, observation in enumerate(observations):
-        for raw_mac in observation.macs:
-            key = mac(raw_mac)
-            if not key:
+    for index, macs in enumerate(obs_macs):
+        for key in macs:
+            if key in quarantined:
                 continue
             prev = first_seen.get(key)
             if prev is None:
@@ -173,14 +211,15 @@ def _join_macs(observations: list[Observation], groups: _Groups) -> None:
 
 
 def _join(observations: list[Observation]) -> list[list[Observation]]:
-    serials = [_norm_key(o.serial) for o in observations]
-    machine_ids = [_norm_key(o.machine_id) for o in observations]
+    ordered = sorted(observations, key=_observation_key)
+    serials = [_norm_key(o.serial) for o in ordered]
+    machine_ids = [_norm_key(o.machine_id) for o in ordered]
     groups = _Groups(serials, machine_ids)
     _join_single_key(serials, groups, check_machine_id=False)
     _join_single_key(machine_ids, groups, check_machine_id=True)
-    _join_macs(observations, groups)
+    _join_macs(ordered, groups)
     joined: dict[int, list[Observation]] = {}
-    for index, observation in enumerate(observations):
+    for index, observation in enumerate(ordered):
         root = groups.find(index)
         bucket = joined.get(root)
         if bucket is None:
@@ -290,9 +329,26 @@ _KIND_PRIORITY = {
 
 def _observation_key(
     observation: Observation,
-) -> tuple[bool, int, str, str, str, str, str, str, str]:
+) -> tuple[
+    bool,
+    int,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    tuple[str, ...],
+    tuple[str, ...],
+]:
     name = observation.name.strip()
     detail = observation.detail or ""
+    serial = _norm_key(observation.serial) or ""
+    machine_id = _norm_key(observation.machine_id) or ""
+    normalized_macs = tuple(sorted(k for m in observation.macs if (k := mac(m))))
     return (
         not name,
         _KIND_PRIORITY.get(observation.kind, len(_KIND_PRIORITY)),
@@ -303,7 +359,15 @@ def _observation_key(
         str(observation.ref),
         detail.casefold(),
         detail,
+        serial,
+        machine_id,
+        normalized_macs,
+        observation.macs,
     )
+
+
+def _finding_key(finding: Finding) -> tuple[int, str, str, str]:
+    return (-int(finding.severity), finding.kind, finding.summary, finding.link or "")
 
 
 def _device(group: list[Observation], by_source: dict[str, SourceRecord], now: datetime) -> Device:
@@ -311,7 +375,7 @@ def _device(group: list[Observation], by_source: dict[str, SourceRecord], now: d
         observation = group[0]
         findings = _findings(observation, now)
         if len(findings) > 1:
-            findings.sort(key=lambda finding: -int(finding.severity))
+            findings.sort(key=_finding_key)
         return Device(
             name=observation.name.strip() or observation.name,
             kinds={observation.kind},
@@ -327,7 +391,7 @@ def _device(group: list[Observation], by_source: dict[str, SourceRecord], now: d
         findings.extend(_findings(observation, now))
         gaps.extend(_gaps(observation, by_source[observation.source]))
     if len(findings) > 1:
-        findings.sort(key=lambda finding: -int(finding.severity))
+        findings.sort(key=_finding_key)
     return Device(
         name=name,
         kinds={o.kind for o in ordered},

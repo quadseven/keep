@@ -492,8 +492,8 @@ def test_updates_and_other_vulnerability_findings_sort_by_severity_and_keep_link
     assert device.worst is Severity.HIGH
     assert [(f.severity, f.kind, f.summary, f.link) for f in device.findings] == [
         (Severity.HIGH, "updates", "2 critical updates missing", link),
-        (Severity.MEDIUM, "vulnerability", "3 other vulnerabilities", link),
         (Severity.MEDIUM, "updates", "5 other updates missing", link),
+        (Severity.MEDIUM, "vulnerability", "3 other vulnerabilities", link),
         (Severity.LOW, "reboot", "Reboot required", link),
     ]
 
@@ -772,6 +772,7 @@ def test_serial_join_merges_multiple_machine_ids_and_enforces_mac_conflict():
 
 
 def test_join_precedence_serial_then_machine_id_then_macs():
+    mac_unique = mac(0x47)
     mac_shared = mac(0x43)
     obs_serial_1 = computer("host-a", serial="TEST-SERIAL-0060", machine_id="TEST-MACHINE-0060")
     obs_serial_2 = computer(
@@ -784,9 +785,9 @@ def test_join_precedence_serial_then_machine_id_then_macs():
         "host-c",
         source="Tailscale",
         machine_id="TEST-MACHINE-0061",
-        macs=(mac_shared,),
+        macs=(mac_unique, mac_shared),
     )
-    obs_mac_client = client(mac_shared, "client-alias")
+    obs_mac_client = client(mac_unique, "client-alias")
     obs_mac_conflict = computer(
         "host-other",
         source="Other",
@@ -890,4 +891,219 @@ def test_multi_finding_device_worst_and_sort_key_ordering():
         (-int(Severity.CRITICAL), -5, "joined-crit"),
         (-int(Severity.CRITICAL), -2, "single-crit"),
         (-int(Severity.HIGH), 0, "single-high"),
+    ]
+
+
+def _synthetic_client(address: str, name: str, ref: str = "TEST-CLIENT-0001") -> Observation:
+    return Observation(
+        source="TEST-SOURCE-NET",
+        ref=ref,
+        observed_at=NOW,
+        kind=Kind.CLIENT,
+        name=name,
+        macs=(address,),
+        online=True,
+    )
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_shared_mac_quarantined_across_conflicting_serials_in_all_permutations(order):
+    # RFC 7042 section 2.1.2 unicast documentation MAC (00:00:5E:00:53:00-FF).
+    shared_mac = "00:00:5e:00:53:40"
+    entries = [
+        record(
+            "TEST-SOURCE-A",
+            computer(
+                "host-a.example",
+                source="TEST-SOURCE-A",
+                serial="TEST-SERIAL-0001",
+                macs=(shared_mac,),
+            ),
+        ),
+        record(
+            "TEST-SOURCE-B",
+            computer(
+                "host-b.example",
+                source="TEST-SOURCE-B",
+                serial="TEST-SERIAL-0002",
+                macs=(shared_mac,),
+            ),
+        ),
+        record("TEST-SOURCE-NET", _synthetic_client(shared_mac, "dock-client.example")),
+    ]
+    view = build([entries[i] for i in order], NOW)
+    assert [d.name for d in view.healthy] == ["host-a.example", "host-b.example"]
+    assert [d.name for d in view.clients] == ["dock-client.example"]
+    assert not view.attention and not view.unknown
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_shared_mac_quarantined_across_conflicting_machine_ids_in_all_permutations(order):
+    # RFC 7042 section 2.1.2 unicast documentation MAC (00:00:5E:00:53:00-FF).
+    shared_mac = "00:00:5e:00:53:41"
+    entries = [
+        record(
+            "TEST-SOURCE-A",
+            computer(
+                "vm-a.example",
+                source="TEST-SOURCE-A",
+                machine_id="TEST-MID-0001",
+                macs=(shared_mac,),
+            ),
+        ),
+        record(
+            "TEST-SOURCE-B",
+            computer(
+                "vm-b.example",
+                source="TEST-SOURCE-B",
+                machine_id="TEST-MID-0002",
+                macs=(shared_mac,),
+            ),
+        ),
+        record("TEST-SOURCE-NET", _synthetic_client(shared_mac, "bridge-client.example")),
+    ]
+    view = build([entries[i] for i in order], NOW)
+    assert [d.name for d in view.healthy] == ["vm-a.example", "vm-b.example"]
+    assert [d.name for d in view.clients] == ["bridge-client.example"]
+    assert not view.attention and not view.unknown
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2, 3), (3, 2, 1, 0), (2, 3, 0, 1)])
+def test_transitive_phase1_serial_group_quarantines_shared_mac(order):
+    # RFC 7042 section 2.1.2 unicast documentation MAC (00:00:5E:00:53:00-FF).
+    shared_mac = "00:00:5e:00:53:42"
+    entries = [
+        record(
+            "TEST-SOURCE-A",
+            computer("host-1.example", source="TEST-SOURCE-A", serial="TEST-SERIAL-0001"),
+        ),
+        record(
+            "TEST-SOURCE-B",
+            network(
+                "nic-1.example",
+                source="TEST-SOURCE-B",
+                serial="TEST-SERIAL-0001",
+                macs=(shared_mac,),
+            ),
+        ),
+        record(
+            "TEST-SOURCE-C",
+            computer(
+                "host-2.example",
+                source="TEST-SOURCE-C",
+                serial="TEST-SERIAL-0002",
+                macs=(shared_mac,),
+            ),
+        ),
+        record("TEST-SOURCE-NET", _synthetic_client(shared_mac, "shared-client.example")),
+    ]
+    view = build([entries[i] for i in order], NOW)
+    assert [d.name for d in view.healthy] == ["host-1.example", "host-2.example"]
+    assert view.healthy[0].sources == ["TEST-SOURCE-A", "TEST-SOURCE-B"]
+    assert view.healthy[1].sources == ["TEST-SOURCE-C"]
+    assert [d.name for d in view.clients] == ["shared-client.example"]
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_unique_mac_joins_managed_host_and_client_in_both_orders(order):
+    # RFC 7042 section 2.1.2 unicast documentation MAC (00:00:5E:00:53:00-FF).
+    unique_mac = "00:00:5e:00:53:43"
+    entries = [
+        record(
+            "TEST-SOURCE-A",
+            computer(
+                "workstation.example",
+                source="TEST-SOURCE-A",
+                serial="TEST-SERIAL-0003",
+                macs=(unique_mac,),
+            ),
+        ),
+        record("TEST-SOURCE-NET", _synthetic_client(unique_mac, "client-alias.example")),
+    ]
+    view = build([entries[i] for i in order], NOW)
+    assert [d.name for d in view.healthy] == ["workstation.example"]
+    assert view.healthy[0].sources == ["TEST-SOURCE-A", "TEST-SOURCE-NET"]
+    assert not view.clients
+
+
+def test_serial_joined_dual_machine_id_host_still_joins_client_on_unique_mac():
+    # RFC 7042 section 2.1.2 unicast documentation MAC (00:00:5E:00:53:00-FF).
+    unique_mac = "00:00:5e:00:53:44"
+    entries = [
+        record(
+            "TEST-SOURCE-A",
+            computer(
+                "reimaged.example",
+                source="TEST-SOURCE-A",
+                serial="TEST-SERIAL-0004",
+                machine_id="TEST-MID-0001",
+                macs=(unique_mac,),
+            ),
+        ),
+        record(
+            "TEST-SOURCE-B",
+            network(
+                "reimaged-net.example",
+                source="TEST-SOURCE-B",
+                serial="TEST-SERIAL-0004",
+                machine_id="TEST-MID-0002",
+                macs=(unique_mac,),
+            ),
+        ),
+        record("TEST-SOURCE-NET", _synthetic_client(unique_mac, "reimaged-client.example")),
+    ]
+    view = build(entries, NOW)
+    assert [d.name for d in view.healthy] == ["reimaged.example"]
+    assert len(view.healthy[0].observations) == 3
+    assert not view.clients
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_equal_severity_findings_sort_deterministically_across_permutations(order):
+    entries = [
+        record(
+            "TEST-SOURCE-C",
+            computer(
+                "host-findings.example",
+                source="TEST-SOURCE-C",
+                serial="TEST-SERIAL-0005",
+                vulns_other=2,
+                updates_other=4,
+                link="https://console.example/z",
+            ),
+        ),
+        record(
+            "TEST-SOURCE-B",
+            network(
+                "host-findings-net.example",
+                source="TEST-SOURCE-B",
+                serial="TEST-SERIAL-0005",
+                firmware_pending=True,
+                firmware_target="9.9.9",
+                link="https://console.example/b",
+            ),
+        ),
+        record(
+            "TEST-SOURCE-A",
+            computer(
+                "host-findings-alt.example",
+                source="TEST-SOURCE-A",
+                serial="TEST-SERIAL-0005",
+                updates_other=1,
+                link="https://console.example/a",
+            ),
+        ),
+    ]
+    view = build([entries[i] for i in order], NOW)
+    assert len(view.attention) == 1
+    assert [(f.severity, f.kind, f.summary, f.link) for f in view.attention[0].findings] == [
+        (
+            Severity.MEDIUM,
+            "firmware",
+            "Firmware update available: 9.9.9",
+            "https://console.example/b",
+        ),
+        (Severity.MEDIUM, "updates", "1 other updates missing", "https://console.example/a"),
+        (Severity.MEDIUM, "updates", "4 other updates missing", "https://console.example/z"),
+        (Severity.MEDIUM, "vulnerability", "2 other vulnerabilities", "https://console.example/z"),
     ]

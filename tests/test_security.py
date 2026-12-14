@@ -92,9 +92,10 @@ def test_security_page_shows_dated_verified_posture_and_unknowns(security_db):
     assert "TEST-ADULT &lt;b&gt;" in page and "TEST-ADULT <b>" not in page
     assert "TEST-SECOND" in page
     assert "Breach count: 2" in page and "Passwords involved: Yes" in page
-    assert "Last checked: 2026-01-02" in page
+    assert 'Last checked: <time datetime="2026-01-02">2026-01-02</time>' in page
     assert (
-        'Equifax credit freeze: <span class="state ok">In place</span> (checked 2026-01-03)' in page
+        'Equifax credit freeze: <span class="state ok">In place</span> '
+        '(checked <time datetime="2026-01-03">2026-01-03</time>)' in page
     )
     assert (
         'Experian credit freeze: <span class="state wait">Unknown</span> (check date unknown)'
@@ -115,7 +116,10 @@ def test_breach_summary_names_the_latest_notice_and_preserves_confirmed_zero(sec
     assert adult["breach"]["latest_breach_name"] == "TEST-BREACH <b>"
     assert second["breach"]["count"] == 0 and second["breach"]["passwords_involved"] is False
     page = web.get("/security", headers=HEADERS).text
-    assert "Most recent breach: TEST-BREACH &lt;b&gt; (2026-01-01)" in page
+    assert (
+        'Most recent breach: TEST-BREACH &lt;b&gt; (<time datetime="2026-01-01">2026-01-01</time>)'
+        in page
+    )
     assert "Most recent breach: None reported" in page
     assert "Passwords involved: No" in page
 
@@ -295,8 +299,8 @@ def test_security_page_shows_matching_incidents_and_dated_states(security_with_i
     assert "TEST-VENDOR" in page and "Action: Update &lt;version&gt;" in page
     assert "TEST-UNMATCHED" not in page
     assert "Affected: TEST-ADULT &lt;b&gt;, TEST-SECOND" in page
-    assert "State: Done (checked 2026-02-03)" in page
-    assert "State: Dismissed (checked 2026-02-03)" in page
+    assert 'State: Done (checked <time datetime="2026-02-03">2026-02-03</time>)' in page
+    assert 'State: Dismissed (checked <time datetime="2026-02-03">2026-02-03</time>)' in page
 
 
 def test_incident_feed_reads_updated_state_from_database(security_with_incidents):
@@ -365,8 +369,14 @@ def test_security_page_shows_custodial_control_states(security_with_custodial_ac
     web = client([], security_db=security_with_custodial_accounts)
     page = web.get("/security", headers=HEADERS).text
     assert "TEST-CUSTODY &lt;b&gt;" in page and "TEST-REGULAR" not in page
-    assert 'Passkey or 2FA: <span class="state ok">In place</span> (checked 2026-01-04)' in page
-    assert 'Withdrawal controls: <span class="meta">Not offered</span> (checked 2026-01-05)' in page
+    assert (
+        'Passkey or 2FA: <span class="state ok">In place</span> '
+        '(checked <time datetime="2026-01-04">2026-01-04</time>)' in page
+    )
+    assert (
+        'Withdrawal controls: <span class="meta">Not offered</span> '
+        '(checked <time datetime="2026-01-05">2026-01-05</time>)' in page
+    )
     assert (
         'Withdrawal controls: <span class="state wait">Unknown</span> (check date unknown)' in page
     )
@@ -440,11 +450,17 @@ def test_security_page_shows_triage_summary_and_control_status_styles(
     assert '<b>Missing controls</b> <span class="state bad">2</span>' in page
     assert '<b>Unknown controls</b> <span class="state wait">14</span>' in page
     assert (
-        'Experian credit freeze: <span class="state bad">Missing</span> (checked 2026-01-04)'
-        in page
+        'Experian credit freeze: <span class="state bad">Missing</span> '
+        '(checked <time datetime="2026-01-04">2026-01-04</time>)' in page
     )
-    assert 'Passkey or 2FA: <span class="state bad">Missing</span> (checked 2026-01-05)' in page
-    assert 'Withdrawal controls: <span class="meta">Not offered</span> (checked 2026-01-05)' in page
+    assert (
+        'Passkey or 2FA: <span class="state bad">Missing</span> '
+        '(checked <time datetime="2026-01-05">2026-01-05</time>)' in page
+    )
+    assert (
+        'Withdrawal controls: <span class="meta">Not offered</span> '
+        '(checked <time datetime="2026-01-05">2026-01-05</time>)' in page
+    )
 
     unconfigured = client([]).get("/security", headers=HEADERS).text
     assert 'aria-label="Security triage summary"' not in unconfigured
@@ -477,6 +493,29 @@ def test_vendor_incident_join_uses_service_accounts_index(security_with_incident
             """)
         )
     assert "idx_service_accounts_service_id" in plan
+
+
+def test_load_returns_unconfigured_security_when_path_is_none(monkeypatch):
+    def fail_build(*args, **kwargs):
+        raise AssertionError("inventory.build should not run when path is None")
+
+    monkeypatch.setattr(security, "build", fail_build)
+
+    empty_result = security.load(None, [], NOW)
+    assert empty_result == security.Security(configured=False)
+    assert empty_result.configured is False
+    assert empty_result.people == []
+    assert empty_result.incidents == []
+
+    indexed_result = security.load(
+        None,
+        [ok_record(obs("TEST-HOST", ref="TEST-ENDPOINT-1"))],
+        NOW,
+        device_index={},
+    )
+    assert indexed_result == security.Security(configured=False)
+    assert indexed_result.people == []
+    assert indexed_result.incidents == []
 
 
 def test_load_reuses_supplied_device_index_and_matches_standalone_output(monkeypatch, security_db):
