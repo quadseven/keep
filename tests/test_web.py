@@ -41,12 +41,29 @@ HEADERS = {
 SECURITY_SCHEMA = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
 
 
+def _load_security_schema(schema_path: Path = SECURITY_SCHEMA) -> str:
+    expected = SECURITY_SCHEMA.resolve()
+    resolved = schema_path.resolve()
+    if schema_path.is_symlink() or resolved != expected:
+        raise ValueError("unexpected security schema path")
+    if not resolved.is_file():
+        raise ValueError("security schema must be a regular file")
+    try:
+        sql = resolved.read_bytes().decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError("security schema must be ASCII") from exc
+    if not sql.strip() or not sqlite3.complete_statement(sql):
+        raise ValueError("security schema must contain complete SQL statements")
+    return sql
+
+
 @pytest.fixture(scope="module")
 def _empty_security_db_template(tmp_path_factory):
     path = tmp_path_factory.mktemp("security_db") / "empty.sqlite3"
+    schema_sql = _load_security_schema()
     with closing(sqlite3.connect(path)) as db:
         db.execute("PRAGMA synchronous = OFF")
-        db.executescript(SECURITY_SCHEMA.read_text(encoding="ascii"))
+        db.executescript(schema_sql)
     return path
 
 
@@ -1760,3 +1777,44 @@ def test_security_route_adds_list_role_and_incident_pill_spacing(populated_secur
         '<span class="pill low">low</span> <h3 class="name">TEST-CLOSED-INCIDENT</h3>'
         in security_html
     )
+
+
+def test_load_security_schema_rejects_unexpected_paths(tmp_path):
+    other = tmp_path / "other.sql"
+    other.write_text("CREATE TABLE t (id INTEGER);\n", encoding="ascii")
+    symlink = tmp_path / "link.sql"
+    symlink.symlink_to(SECURITY_SCHEMA)
+
+    with pytest.raises(ValueError):
+        _load_security_schema(other)
+    with pytest.raises(ValueError):
+        _load_security_schema(symlink)
+
+
+@pytest.mark.parametrize(
+    "bad_bytes",
+    [
+        b"",
+        b"   \n",
+        b"CREATE TABLE broken (",
+        b"CREATE TABLE bad (\xff);\n",
+    ],
+)
+def test_load_security_schema_rejects_bad_content(tmp_path, monkeypatch, bad_bytes):
+    bad_schema = tmp_path / "security.sql"
+    bad_schema.write_bytes(bad_bytes)
+    monkeypatch.setitem(globals(), "SECURITY_SCHEMA", bad_schema)
+
+    with pytest.raises(ValueError):
+        _load_security_schema(bad_schema)
+
+
+def test_load_security_schema_rejects_non_file(tmp_path, monkeypatch):
+    missing = tmp_path / "missing.sql"
+    monkeypatch.setitem(globals(), "SECURITY_SCHEMA", missing)
+    with pytest.raises(ValueError):
+        _load_security_schema(missing)
+
+    monkeypatch.setitem(globals(), "SECURITY_SCHEMA", tmp_path)
+    with pytest.raises(ValueError):
+        _load_security_schema(tmp_path)
