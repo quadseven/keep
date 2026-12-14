@@ -808,11 +808,34 @@ def test_duplicate_proxy_token_headers_are_refused(first, second):
 def test_html_css_includes_focus_visible_and_minimum_target_sizes():
     html = client([ok_record(obs())]).get("/", headers=HEADERS).text
     style = html.split("<style>", 1)[1].split("</style>", 1)[0]
-    assert "a:focus-visible,summary:focus-visible{" in style
+    assert "a:focus-visible,summary:focus-visible,.filter button:focus-visible{" in style
     assert "outline:2px solid currentColor" in style
     assert "summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}" in style
     assert (
         "header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;"
+        in style
+    )
+
+
+def test_finding_and_filter_summary_links_enforce_minimum_target_size():
+    web = client([ok_record(obs())])
+    for path in ("/", "/security"):
+        html = web.get(path, headers=HEADERS).text
+        style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+        assert (
+            ".dev li a,.filter-summary a{display:inline-block;"
+            "min-height:24px;min-width:24px;padding:2px 0;overflow-wrap:anywhere}"
+        ) in style
+        assert ".filter button{cursor:pointer;font-weight:600;min-height:24px}" in style
+
+
+def test_finding_rows_preserve_list_spacing_and_pill_flex_alignment():
+    html = client([ok_record(obs())]).get("/", headers=HEADERS).text
+    style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "li{padding:2px 0}" in style
+    assert "li:has(> .pill){display:flex;align-items:baseline;gap:4px}" in style
+    assert (
+        ".pill{font-size:12px;font-weight:600;min-width:58px;display:inline-block;flex-shrink:0}"
         in style
     )
 

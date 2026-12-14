@@ -67,13 +67,15 @@ h1{font-size:22px;margin:0}h2{font-size:15px;margin:28px 0 8px}
 .locked{border:1px solid var(--crit);border-radius:8px;padding:12px;margin-top:14px;background:var(--panel)}
 .dev{margin-bottom:8px}.top{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
 .name{margin:0;font-size:inherit;font-weight:600;overflow-wrap:anywhere}.meta{color:var(--mute);font-size:13px}
-ul{margin:6px 0 0;padding:0;list-style:none}li{padding:1px 0}
-.pill{font-size:12px;font-weight:600;min-width:58px;display:inline-block}
+ul{margin:6px 0 0;padding:0;list-style:none}li{padding:2px 0}
+li:has(> .pill){display:flex;align-items:baseline;gap:4px}
+.pill{font-size:12px;font-weight:600;min-width:58px;display:inline-block;flex-shrink:0}
 .critical{color:var(--crit)}.high{color:var(--high)}.medium{color:var(--med)}.low{color:var(--low)}
 details{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 12px;margin-bottom:8px}
 summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}a{color:inherit}
 header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;padding:2px 0}
-a:focus-visible,summary:focus-visible{outline:2px solid currentColor;outline-offset:2px;border-radius:3px}
+.dev li a,.filter-summary a{display:inline-block;min-height:24px;min-width:24px;padding:2px 0;overflow-wrap:anywhere}
+a:focus-visible,summary:focus-visible,.filter button:focus-visible{outline:2px solid currentColor;outline-offset:2px;border-radius:3px}
 .triage{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-top:12px}
 .triage-row,.sev-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .sev-row{gap:12px;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:13px}
@@ -85,7 +87,7 @@ section[id],details[id]{scroll-margin-top:12px}
 .filter{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .filter input,.filter select,.filter button{font:inherit;font-size:14px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
 .filter input{flex:1 1 200px;min-width:0}
-.filter button{cursor:pointer;font-weight:600}
+.filter button{cursor:pointer;font-weight:600;min-height:24px}
 .filter-summary{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;margin-top:8px;font-size:13px;color:var(--mute)}
 """
 
