@@ -40,12 +40,21 @@ class Runner:
         self.lock = threading.Lock()
         self.records = {c.name: SourceRecord(name=c.name) for c in self.collectors}
         self.failures: deque[SourceFailure] = deque(maxlen=FAILURES_KEPT)
+        self.generation = 0
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._loop, name="keep-runner", daemon=True)
 
     def snapshot(self) -> tuple[list[SourceRecord], list[SourceFailure]]:
         with self.lock:
             return [copy(record) for record in self.records.values()], list(self.failures)
+
+    def snapshot_with_generation(self) -> tuple[list[SourceRecord], list[SourceFailure], int]:
+        with self.lock:
+            return (
+                [copy(record) for record in self.records.values()],
+                list(self.failures),
+                self.generation,
+            )
 
     def _fail(self, collector: Collector, now: datetime, reason: str) -> None:
         log.warning("source_failed source=%s reason=%s", collector.name, reason)
@@ -55,6 +64,7 @@ class Runner:
             record.reason = reason
             record.last_attempt = now
             self.failures.append(SourceFailure(collector.name, now, reason))
+            self.generation += 1
 
     def _collect_one(self, collector: Collector) -> None:
         now = datetime.now(UTC)
@@ -65,6 +75,7 @@ class Runner:
                 record.state = SourceState.NOT_CONFIGURED
                 record.reason = "missing " + ", ".join(missing)
                 record.last_attempt = now
+                self.generation += 1
             return
         try:
             observations = collector.collect()
@@ -82,6 +93,7 @@ class Runner:
             record.last_attempt = now
             record.last_success = now
             record.observations = observations
+            self.generation += 1
         log.info("source_ok source=%s observations=%d", collector.name, len(observations))
 
     def collect_once(self) -> None:

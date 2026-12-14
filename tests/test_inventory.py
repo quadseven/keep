@@ -4,7 +4,7 @@ from itertools import permutations
 import pytest
 
 from fixtures import mac
-from keep.inventory import Device, Severity, build
+from keep.inventory import Device, Severity, build, relative_age, relative_age_valid_until
 from keep.model import Kind, Observation, SourceRecord, SourceState
 
 NOW = datetime(2026, 1, 2, tzinfo=UTC)
@@ -447,6 +447,26 @@ def test_device_detail_returns_none_when_all_details_are_empty_or_whitespace():
         ],
     )
     assert device.detail is None
+
+
+@pytest.mark.parametrize(
+    ("moment", "expected_delta"),
+    [
+        (NOW + timedelta(seconds=30), timedelta(seconds=90)),
+        (NOW - timedelta(seconds=30), timedelta(seconds=90)),
+        (NOW - timedelta(seconds=90), timedelta(seconds=120)),
+        (NOW - timedelta(seconds=5399), timedelta(seconds=5400)),
+        (NOW - timedelta(seconds=5400), timedelta(seconds=7200)),
+        (NOW - timedelta(seconds=129599), timedelta(seconds=129600)),
+        (NOW - timedelta(seconds=129600), timedelta(days=2)),
+    ],
+)
+def test_relative_age_valid_until_matches_exact_text_rollover(moment, expected_delta):
+    valid_until = relative_age_valid_until(moment, NOW)
+    current = relative_age(moment, NOW)
+    assert valid_until == moment + expected_delta
+    assert relative_age(moment, valid_until - timedelta(microseconds=1)) == current
+    assert relative_age(moment, valid_until) != current
 
 
 def test_updates_and_other_vulnerability_findings_sort_by_severity_and_keep_link():
