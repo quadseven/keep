@@ -1,9 +1,12 @@
+import json
 import math
 import threading
+from datetime import UTC, datetime
 
 import pytest
 
-from keep.model import SourceError, SourceState
+from keep import inventory
+from keep.model import Kind, Observation, SourceError, SourceState
 from keep.runner import FAILURES_KEPT, Runner
 
 
@@ -428,3 +431,258 @@ def test_snapshot_with_generation_returns_isolated_copies():
     assert fresh_generation == generation == 1
     assert fresh_records[0].state is SourceState.FAILED
     assert len(fresh_failures) == 1
+
+
+def _sample_observations(source: str = "Fake") -> list[Observation]:
+    observed = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    seen = datetime(2026, 6, 1, 11, 45, tzinfo=UTC)
+    return [
+        Observation(
+            source=source,
+            ref="ep-0001",
+            observed_at=observed,
+            kind=Kind.COMPUTER,
+            name="workstation.example",
+            detail="Linux 6.12",
+            serial="TEST-SERIAL-0001",
+            machine_id="TEST-MID-0001",
+            macs=("00:00:5e:00:53:01", "00:00:5e:00:53:02"),
+            online=True,
+            last_seen=seen,
+            updates_critical=0,
+            updates_other=None,
+            vulns_critical=0,
+            vulns_other=2,
+            reboot_required=False,
+            firmware_pending=None,
+            firmware_target=None,
+            link="https://console.example/devices/ep-0001",
+        ),
+        Observation(
+            source=source,
+            ref="ap-0001",
+            observed_at=observed,
+            kind=Kind.NETWORK_DEVICE,
+            name="ap-office.example",
+            detail="Access Point",
+            serial="TEST-SERIAL-0002",
+            machine_id=None,
+            macs=("00:00:5e:00:53:10",),
+            online=False,
+            last_seen=None,
+            updates_critical=None,
+            updates_other=None,
+            vulns_critical=None,
+            vulns_other=None,
+            reboot_required=None,
+            firmware_pending=True,
+            firmware_target="7.1.0",
+            link="https://console.example/devices/ap-0001",
+        ),
+    ]
+
+
+def test_snapshot_cache_round_trips_all_observation_fields(tmp_path):
+    cache_path = tmp_path / "snapshot.json"
+    expected = _sample_observations("Fake")
+    first = Runner([Fake([expected])], 60, cache_path=cache_path)
+    first.collect_once()
+    [saved_record], _ = first.snapshot()
+    assert cache_path.exists()
+    assert [p.name for p in tmp_path.iterdir()] == ["snapshot.json"]
+
+    restarted = Runner([Fake([])], 60, cache_path=cache_path)
+    [restored], failures = restarted.snapshot()
+    assert not failures
+    assert restored.state is not SourceState.OK
+    assert restored.reason == "cached reading; awaiting live poll"
+    assert restored.last_success == saved_record.last_success
+    assert restored.last_attempt is None
+    assert restored.observations == expected
+    assert isinstance(restored.observations[0].macs, tuple)
+    assert restored.observations[0].updates_critical == 0
+    assert restored.observations[0].updates_other is None
+
+
+def test_restored_snapshot_is_fail_closed_until_live_poll_succeeds(tmp_path):
+    cache_path = tmp_path / "snapshot.json"
+    now = datetime(2026, 6, 1, 12, 5, tzinfo=UTC)
+    clean_computer = Observation(
+        source="Fake",
+        ref="ep-clean",
+        observed_at=datetime(2026, 6, 1, 12, 0, tzinfo=UTC),
+        kind=Kind.COMPUTER,
+        name="clean.example",
+        serial="TEST-SERIAL-0010",
+        machine_id="TEST-MID-0010",
+        macs=("00:00:5e:00:53:20",),
+        online=True,
+        last_seen=datetime(2026, 6, 1, 12, 0, tzinfo=UTC),
+        updates_critical=0,
+        updates_other=0,
+        vulns_critical=0,
+        vulns_other=0,
+        reboot_required=False,
+    )
+    failing_computer = Observation(
+        source="Fake",
+        ref="ep-attn",
+        observed_at=datetime(2026, 6, 1, 12, 0, tzinfo=UTC),
+        kind=Kind.COMPUTER,
+        name="attn.example",
+        serial="TEST-SERIAL-0011",
+        machine_id="TEST-MID-0011",
+        macs=("00:00:5e:00:53:21",),
+        online=True,
+        last_seen=datetime(2026, 6, 1, 12, 0, tzinfo=UTC),
+        updates_critical=1,
+        updates_other=0,
+        vulns_critical=0,
+        vulns_other=0,
+        reboot_required=False,
+    )
+
+    first = Runner([Fake([[clean_computer, failing_computer]])], 60, cache_path=cache_path)
+    first.collect_once()
+
+    restarted = Runner([Fake([[clean_computer, failing_computer]])], 60, cache_path=cache_path)
+    restored_records, _ = restarted.snapshot()
+    assert restored_records[0].state is not SourceState.OK
+    view_before = inventory.build(restored_records, now)
+    assert not view_before.healthy
+    assert [d.name for d in view_before.unknown] == ["clean.example"]
+    assert any("stale" in gap for gap in view_before.unknown[0].gaps)
+    assert [d.name for d in view_before.attention] == ["attn.example"]
+    assert any("stale" in gap for gap in view_before.attention[0].gaps)
+
+    restarted.collect_once()
+    live_records, _ = restarted.snapshot()
+    assert live_records[0].state is SourceState.OK
+    assert live_records[0].reason is None
+    view_after = inventory.build(live_records, now)
+    assert [d.name for d in view_after.healthy] == ["clean.example"]
+    assert not view_after.unknown
+    assert [d.name for d in view_after.attention] == ["attn.example"]
+    assert not view_after.attention[0].gaps
+
+
+@pytest.mark.parametrize(
+    "raw_text",
+    [
+        "{not-valid-json",
+        json.dumps([]),
+        json.dumps({"version": 2, "sources": {}}),
+        json.dumps({"version": True, "sources": {}}),
+        json.dumps({"version": 1, "sources": []}),
+        json.dumps({"version": 1, "sources": {"Fake": "bad"}}),
+        json.dumps(
+            {
+                "version": 1,
+                "sources": {
+                    "Fake": {
+                        "last_success": "2026-06-01T12:00:00",
+                        "observations": [],
+                    }
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "version": 1,
+                "sources": {
+                    "Fake": {
+                        "last_success": "2026-06-01T12:00:00+00:00",
+                        "observations": [
+                            {
+                                "source": "Fake",
+                                "ref": "ep-1",
+                                "observed_at": "2026-06-01T12:00:00+00:00",
+                                "kind": "computer",
+                                "name": "host.example",
+                                "updates_critical": True,
+                            }
+                        ],
+                    }
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "version": 1,
+                "sources": {
+                    "Fake": {
+                        "last_success": "2026-06-01T12:00:00+00:00",
+                        "observations": [
+                            {
+                                "source": "Other",
+                                "ref": "ep-1",
+                                "observed_at": "2026-06-01T12:00:00+00:00",
+                                "kind": "computer",
+                                "name": "host.example",
+                            }
+                        ],
+                    }
+                },
+            }
+        ),
+    ],
+)
+def test_corrupt_or_malformed_cache_logs_warning_and_starts_empty(tmp_path, caplog, raw_text):
+    cache_path = tmp_path / "snapshot.json"
+    cache_path.write_text(raw_text, encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        runner = Runner([Fake([])], 60, cache_path=cache_path)
+
+    [record], failures = runner.snapshot()
+    assert record.state is SourceState.PENDING
+    assert record.reason is None
+    assert record.observations == []
+    assert record.last_success is None
+    assert not failures
+    assert "cache_load_failed" in caplog.text
+
+
+def test_missing_cache_file_logs_warning_and_creates_parent_dirs_on_save(tmp_path, caplog):
+    cache_path = tmp_path / "nested" / "state" / "snapshot.json"
+    obs = _sample_observations("Fake")
+
+    with caplog.at_level("WARNING"):
+        runner = Runner([Fake([obs])], 60, cache_path=cache_path)
+
+    assert "cache_load_failed" in caplog.text
+    [initial], _ = runner.snapshot()
+    assert initial.observations == []
+
+    runner.collect_once()
+    assert cache_path.is_file()
+    restarted = Runner([Fake([])], 60, cache_path=cache_path)
+    [restored], _ = restarted.snapshot()
+    assert restored.observations == obs
+
+
+def test_cache_path_none_writes_nothing_and_preserves_default_behavior(tmp_path):
+    runner = Runner([Fake([["reading"]])], 60)
+    assert runner.cache_path is None
+    runner.collect_once()
+    [record], failures = runner.snapshot()
+    assert record.state is SourceState.OK
+    assert record.observations == ["reading"]
+    assert not failures
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cache_write_error_logs_warning_without_failing_collection(tmp_path, caplog):
+    unwritable = tmp_path / "existing_dir"
+    unwritable.mkdir()
+    obs = _sample_observations("Fake")
+    runner = Runner([Fake([obs])], 60, cache_path=unwritable)
+
+    with caplog.at_level("WARNING"):
+        runner.collect_once()
+
+    [record], failures = runner.snapshot()
+    assert record.state is SourceState.OK
+    assert record.observations == obs
+    assert not failures
+    assert "cache_save_failed" in caplog.text
