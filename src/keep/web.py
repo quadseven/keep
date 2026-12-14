@@ -113,19 +113,6 @@ class _InventoryCache:
             self._view = view
             self._valid_until = valid_until
 
-    def _build_and_store_index_locked(
-        self, records: list[SourceRecord], generation: int, now: datetime
-    ) -> security.DeviceIndex:
-        view = build(records, now)
-        valid_until = _view_valid_until(records, now)
-        index = security.index_devices(view)
-        if self._is_newer_generation(generation):
-            self._generation = generation
-            self._view = view
-            self._valid_until = valid_until
-            self._device_index = index
-        return index
-
     def get_view(self, records: list[SourceRecord], generation: int, now: datetime) -> View:
         with self._lock:
             if self._view is not None and self._is_view_fresh(generation, now):
@@ -144,7 +131,15 @@ class _InventoryCache:
                 if self._view is not None:
                     self._device_index = security.index_devices(self._view)
                     return self._device_index
-            return self._build_and_store_index_locked(records, generation, now)
+            view = build(records, now)
+            valid_until = _view_valid_until(records, now)
+            index = security.index_devices(view)
+            if self._is_newer_generation(generation):
+                self._generation = generation
+                self._view = view
+                self._valid_until = valid_until
+                self._device_index = index
+            return index
 
 
 def _snapshot_runner(
