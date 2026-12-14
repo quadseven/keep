@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable
 from datetime import UTC, date, datetime
@@ -89,6 +90,7 @@ section[id],details[id]{scroll-margin-top:12px}
 """
 
 
+logger = logging.getLogger(__name__)
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _META_SEPARATOR = ' <span aria-hidden="true">|</span> '
 
@@ -123,6 +125,7 @@ def _is_iso_date(value: str) -> bool:
     try:
         date.fromisoformat(value)
     except ValueError:
+        logger.warning("Ignoring invalid ISO date value %r when rendering <time>", value)
         return False
     return True
 

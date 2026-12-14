@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import sqlite3
 from contextlib import closing
@@ -15,8 +16,9 @@ from fixtures import TAILNET_CLIENT, TEST_TAILNET, mac
 from keep import web as web_module
 from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, Who
+from keep.inventory import build
 from keep.model import Kind, Observation, SourceFailure, SourceRecord, SourceState
-from keep.page import _shell, _time_age, _time_date, _time_moment
+from keep.page import _shell, _time_age, _time_date, _time_moment, inventory_page
 from keep.runner import Runner
 from keep.web import (
     DEFAULT_INTERVAL_SECONDS,
@@ -1043,65 +1045,27 @@ def test_inventory_page_renders_sub_day_offline_age_and_joined_details():
     assert "wired <b>192.0.2.10</b>" not in response.text
 
 
-class _TimeAndMetaParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.times: list[tuple[str | None, str]] = []
-        self._in_time = False
-        self._time_dt: str | None = None
-        self._time_buf: list[str] = []
-        self._aria_hidden_depth = 0
-        self.accessible_text: list[str] = []
-        self.visible_text: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr_map = dict(attrs)
-        if tag == "time":
-            self._in_time = True
-            self._time_dt = attr_map.get("datetime")
-            self._time_buf = []
-        if attr_map.get("aria-hidden") == "true" or self._aria_hidden_depth > 0:
-            self._aria_hidden_depth += 1
-
-    def handle_data(self, data: str) -> None:
-        self.visible_text.append(data)
-        if self._aria_hidden_depth == 0:
-            self.accessible_text.append(data)
-        if self._in_time:
-            self._time_buf.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "time" and self._in_time:
-            self.times.append((self._time_dt, "".join(self._time_buf)))
-            self._in_time = False
-            self._time_dt = None
-            self._time_buf = []
-        if self._aria_hidden_depth > 0:
-            self._aria_hidden_depth -= 1
-
-
-def _parse_time_and_meta(html: str) -> _TimeAndMetaParser:
-    parser = _TimeAndMetaParser()
-    parser.feed(html)
-    return parser
-
-
 def test_inventory_page_wraps_source_failure_and_offline_ages_in_time_elements():
-    offline_at = datetime.now(UTC) - timedelta(hours=2)
-    offline_iso = offline_at.isoformat(timespec="seconds").replace("+00:00", "Z")
-    record = ok_record(
-        obs("TEST-OFFLINE", ref="off-1", online=False, last_seen=offline_at, vulns_critical=0)
+    now = datetime(2026, 1, 2, 2, 0, tzinfo=UTC)
+    offline_at = datetime(2026, 1, 2, 0, 0, tzinfo=UTC)
+    record = SourceRecord(
+        "Action1",
+        SourceState.OK,
+        last_success=datetime(2026, 1, 2, 1, 55, tzinfo=UTC),
+        observations=[
+            obs("TEST-OFFLINE", ref="off-1", online=False, last_seen=offline_at, vulns_critical=0)
+        ],
     )
-    failures = [SourceFailure("Action1", NOW, "timed out")]
+    failures = [SourceFailure("Action1", datetime(2026, 1, 2, 1, 30, tzinfo=UTC), "timed out")]
 
-    html = client([record], failures=failures).get("/", headers=HEADERS).text
-    parsed = _parse_time_and_meta(html)
-    datetimes = [dt for dt, _ in parsed.times]
+    html = inventory_page(build([record], now), [record], failures, "operator@example.com", now)
 
-    assert "2026-01-02T00:00:00Z" in datetimes
-    assert offline_iso in datetimes
-    assert (offline_iso, "2 hours ago") in parsed.times
-    assert all(dt and dt.endswith("Z") for dt in datetimes)
+    assert 'read <time datetime="2026-01-02T01:55:00Z">5 minutes ago</time>' in html
+    assert (
+        '<li><time datetime="2026-01-02T01:30:00Z">30 minutes ago</time>: Action1, timed out</li>'
+        in html
+    )
+    assert 'Offline, last seen <time datetime="2026-01-02T00:00:00Z">2 hours ago</time>' in html
 
 
 def test_security_page_wraps_dates_and_timestamps_in_semantic_time_elements(tmp_path):
@@ -1116,24 +1080,29 @@ def test_security_page_wraps_dates_and_timestamps_in_semantic_time_elements(tmp_
         """)
 
     html = client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
-    parsed = _parse_time_and_meta(html)
-    times = dict(parsed.times)
 
-    assert times["2026-01-02T00:00:00Z"] == NOW.isoformat()
-    assert times["2026-01-15"] == "2026-01-15"
-    assert times["2026-01-20"] == "2026-01-20"
-    assert times["2026-01-21"] == "2026-01-21"
-    assert times["2026-02-01"] == "2026-02-01"
-    assert times["2026-02-02"] == "2026-02-02"
-    assert times["2026-02-03"] == "2026-02-03"
+    assert '<time datetime="2026-01-02T00:00:00Z">2026-01-02T00:00:00+00:00</time>' in html
+    assert '<time datetime="2026-01-15">2026-01-15</time>' in html
+    assert '<time datetime="2026-01-20">2026-01-20</time>' in html
+    assert '<time datetime="2026-01-21">2026-01-21</time>' in html
+    assert '<time datetime="2026-02-01">2026-02-01</time>' in html
+    assert '<time datetime="2026-02-02">2026-02-02</time>' in html
+    assert '<time datetime="2026-02-03">2026-02-03</time>' in html
 
 
-def test_time_helpers_fall_back_safely_for_missing_or_non_iso_values():
+def test_time_helpers_fall_back_safely_for_missing_or_non_iso_values(caplog):
     assert _time_age(None, NOW) == "never"
     assert _time_moment(None, "unknown") == "unknown"
     assert _time_date(None) == "Unknown"
-    assert _time_date("2026-02-30") == "2026-02-30"
+
+    with caplog.at_level(logging.WARNING, logger="keep.page"):
+        invalid_calendar = _time_date("2026-02-30")
+    assert invalid_calendar == "2026-02-30"
+    assert "<time datetime=" not in invalid_calendar
+    assert any("2026-02-30" in record.getMessage() for record in caplog.records)
+
     assert _time_date("not-a-date") == "not-a-date"
+    assert "<time" not in _time_date("not-a-date")
     assert _time_date("<b>2026-01-02</b>") == "&lt;b&gt;2026-01-02&lt;/b&gt;"
     assert _time_date("2026-01-02") == '<time datetime="2026-01-02">2026-01-02</time>'
 
@@ -1145,15 +1114,14 @@ def test_decorative_metadata_separators_are_aria_hidden_on_inventory_and_securit
         client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
     )
 
-    assert '<span aria-hidden="true">|</span>' in inventory_html
-    assert '<span aria-hidden="true">|</span>' in security_html
-
-    inv_parsed = _parse_time_and_meta(inventory_html)
-    sec_parsed = _parse_time_and_meta(security_html)
-
-    assert "computer | Workstation OS 14 | Action1" in "".join(inv_parsed.visible_text)
-    assert " | " not in "".join(inv_parsed.accessible_text)
-    assert "Vendor incident | TEST-SERVICE | Reported 2026-02-01" in "".join(
-        sec_parsed.visible_text
+    assert (
+        'computer <span aria-hidden="true">|</span> Workstation OS 14 '
+        '<span aria-hidden="true">|</span> Action1' in inventory_html
     )
-    assert " | " not in "".join(sec_parsed.accessible_text)
+    assert (
+        'Vendor incident <span aria-hidden="true">|</span> TEST-SERVICE '
+        '<span aria-hidden="true">|</span> Reported '
+        '<time datetime="2026-02-01">2026-02-01</time>' in security_html
+    )
+    assert " | " not in inventory_html
+    assert " | " not in security_html
