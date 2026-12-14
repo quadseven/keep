@@ -194,10 +194,36 @@ def _gaps(observation: Observation, record: SourceRecord) -> list[str]:
     return gaps
 
 
+_KIND_PRIORITY = {
+    Kind.COMPUTER: 0,
+    Kind.NETWORK_DEVICE: 1,
+    Kind.CLIENT: 2,
+}
+
+
+def _observation_key(
+    observation: Observation,
+) -> tuple[bool, int, str, str, str, str, str, str, str]:
+    name = observation.name.strip()
+    detail = observation.detail or ""
+    return (
+        not name,
+        _KIND_PRIORITY.get(observation.kind, len(_KIND_PRIORITY)),
+        observation.source.casefold(),
+        observation.source,
+        name.casefold(),
+        name,
+        str(observation.ref),
+        detail.casefold(),
+        detail,
+    )
+
+
 def _device(group: list[Observation], by_source: dict[str, SourceRecord], now: datetime) -> Device:
-    managed = sorted(group, key=lambda o: o.kind is Kind.CLIENT)
-    device = Device(name=managed[0].name, kinds={o.kind for o in group}, observations=group)
-    for observation in group:
+    ordered = sorted(group, key=_observation_key)
+    name = ordered[0].name.strip() or ordered[0].name
+    device = Device(name=name, kinds={o.kind for o in ordered}, observations=ordered)
+    for observation in ordered:
         device.findings.extend(_findings(observation, now))
         device.gaps.extend(_gaps(observation, by_source[observation.source]))
     device.findings.sort(key=lambda finding: -int(finding.severity))
