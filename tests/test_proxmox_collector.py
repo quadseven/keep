@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 import keep.collectors.proxmox as proxmox
@@ -46,10 +48,12 @@ def lxc_resource(**over):
 
 def api(resources=None, apt_updates=None):
     calls = []
+    lock = threading.Lock()
     updates_by_node = apt_updates if apt_updates is not None else {}
 
     def fetch(url, headers=None, trust_pem=None, limits=None):
-        calls.append((url, headers, trust_pem, limits))
+        with lock:
+            calls.append((url, headers, trust_pem, limits))
         if url.endswith("/api2/json/cluster/resources"):
             return {"data": resources if resources is not None else []}
         prefix = f"{BASE}/api2/json/nodes/"
@@ -273,3 +277,117 @@ def test_too_many_online_nodes_fails_the_source(monkeypatch):
     )
     with pytest.raises(SourceError, match="too many nodes"):
         collector(fetch).collect()
+
+
+def test_multiple_online_nodes_fetch_apt_updates_concurrently():
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def fetch(url, headers=None, trust_pem=None, limits=None):
+        if url.endswith("/api2/json/cluster/resources"):
+            return {
+                "data": [
+                    node_resource(id="node/pve-1.example.com", node="pve-1.example.com"),
+                    node_resource(id="node/pve-2.example.com", node="pve-2.example.com"),
+                ]
+            }
+        if url.endswith("/nodes/pve-1.example.com/apt/update"):
+            barrier.wait()
+            return {"data": [{"Package": "pkg-a"}]}
+        if url.endswith("/nodes/pve-2.example.com/apt/update"):
+            barrier.wait()
+            return {"data": [{"Package": "pkg-b"}, {"Package": "pkg-c"}]}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    observations = collector(fetch).collect()
+    assert [(obs.ref, obs.updates_other) for obs in observations] == [
+        ("node/pve-1.example.com", 1),
+        ("node/pve-2.example.com", 2),
+    ]
+    assert len({obs.observed_at for obs in observations}) == 1
+
+
+def test_multiple_online_nodes_preserve_resource_order_and_timestamp():
+    later_done = threading.Event()
+
+    def fetch(url, headers=None, trust_pem=None, limits=None):
+        if url.endswith("/api2/json/cluster/resources"):
+            return {
+                "data": [
+                    node_resource(id="node/pve-1.example.com", node="pve-1.example.com"),
+                    qemu_resource(id="qemu/100", name="vm-1.example.com"),
+                    node_resource(
+                        id="node/pve-offline.example.com",
+                        node="pve-offline.example.com",
+                        status="offline",
+                    ),
+                    node_resource(id="node/pve-2.example.com", node="pve-2.example.com"),
+                    lxc_resource(id="lxc/200", name="ct-1.example.com"),
+                    node_resource(id="node/pve-3.example.com", node="pve-3.example.com"),
+                ]
+            }
+        if url.endswith("/nodes/pve-1.example.com/apt/update"):
+            assert later_done.wait(timeout=2.0)
+            return {"data": [{"Package": "pkg-a"}]}
+        if url.endswith("/nodes/pve-2.example.com/apt/update"):
+            return {"data": [{"Package": "pkg-b"}, {"Package": "pkg-c"}]}
+        if url.endswith("/nodes/pve-3.example.com/apt/update"):
+            later_done.set()
+            return {"data": []}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    observations = collector(fetch).collect()
+    assert [(obs.ref, obs.updates_other) for obs in observations] == [
+        ("node/pve-1.example.com", 1),
+        ("qemu/100", None),
+        ("node/pve-offline.example.com", None),
+        ("node/pve-2.example.com", 2),
+        ("lxc/200", None),
+        ("node/pve-3.example.com", 0),
+    ]
+    assert len({obs.observed_at for obs in observations}) == 1
+
+
+@pytest.mark.parametrize("failing_node", ["pve-1.example.com", "pve-2.example.com"])
+@pytest.mark.parametrize(
+    ("error", "match"),
+    [
+        (SourceError("timed out"), "timed out"),
+        (RuntimeError("unexpected boom"), "unexpected boom"),
+    ],
+)
+def test_partial_node_apt_failure_fails_closed(failing_node, error, match):
+    def fetch(url, headers=None, trust_pem=None, limits=None):
+        if url.endswith("/api2/json/cluster/resources"):
+            return {
+                "data": [
+                    node_resource(id="node/pve-1.example.com", node="pve-1.example.com"),
+                    node_resource(id="node/pve-2.example.com", node="pve-2.example.com"),
+                ]
+            }
+        if url.endswith(f"/nodes/{failing_node}/apt/update"):
+            raise error
+        if url.endswith("/apt/update"):
+            return {"data": [{"Package": "pkg-a"}]}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with pytest.raises(type(error), match=match):
+        collector(fetch).collect()
+
+
+def test_malformed_resource_fails_before_fetching_apt_updates():
+    seen_urls = []
+
+    def fetch(url, headers=None, trust_pem=None, limits=None):
+        seen_urls.append(url)
+        if url.endswith("/api2/json/cluster/resources"):
+            return {
+                "data": [
+                    node_resource(id="node/pve-1.example.com", node="pve-1.example.com"),
+                    {"id": "qemu/100", "type": "qemu", "status": "running"},
+                ]
+            }
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with pytest.raises(SourceError, match="malformed payload: name"):
+        collector(fetch).collect()
+    assert not any("/apt/update" in url for url in seen_urls)
