@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import IntEnum
 
 from keep.collectors.parse import mac
@@ -141,6 +141,19 @@ def relative_age(moment: datetime, now: datetime) -> str:
     if seconds < 129600:
         return _unit(seconds // 3600, "hour")
     return _unit(seconds // 86400, "day")
+
+
+def relative_age_valid_until(moment: datetime, now: datetime) -> datetime:
+    seconds = max(0, int((now - moment).total_seconds()))
+    if seconds < 90:
+        next_seconds = 90
+    elif seconds < 5400:
+        next_seconds = (seconds // 60 + 1) * 60
+    elif seconds < 129600:
+        next_seconds = (seconds // 3600 + 1) * 3600
+    else:
+        next_seconds = (seconds // 86400 + 1) * 86400
+    return moment + timedelta(seconds=next_seconds)
 
 
 def _findings(observation: Observation, now: datetime) -> list[Finding]:
