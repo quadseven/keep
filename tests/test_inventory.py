@@ -323,6 +323,41 @@ def test_non_blank_name_outranks_blank_name_regardless_of_kind_or_order():
         assert named_client.name == "  laptop-1  "
 
 
+def test_mac_join_keys_normalize_hyphens_and_ignore_invalid_or_multicast_macs():
+    hyphen_mac = mac(0x06).replace(":", "-").upper()
+    colon_mac = mac(0x06)
+    view = build(
+        [
+            record(
+                "Action1",
+                computer("host-hyphen", macs=(hyphen_mac,)),
+                computer("host-zero-a", macs=("00:00:00:00:00:00",)),
+                # RFC 7042 section 2.1.2 multicast documentation range (01:00:5E:90:10:00-FF);
+                # multicast MACs cannot use unicast 00:00:5E:00:53:xx.
+                computer("host-mcast-a", macs=("01:00:5e:90:10:01",)),
+            ),
+            record(
+                "UniFi",
+                client(colon_mac, "client-colon"),
+                network("switch-zero-b", macs=("00-00-00-00-00-00",)),
+                # RFC 7042 section 2.1.2 multicast documentation range (01:00:5E:90:10:00-FF),
+                # hyphen-formatted variant; multicast MACs cannot use unicast 00:00:5E:00:53:xx.
+                network("switch-mcast-b", macs=("01-00-5E-90-10-01",)),
+            ),
+        ],
+        NOW,
+    )
+    assert [d.name for d in view.healthy] == [
+        "host-hyphen",
+        "host-mcast-a",
+        "host-zero-a",
+        "switch-mcast-b",
+        "switch-zero-b",
+    ]
+    assert view.healthy[0].sources == ["Action1", "UniFi"]
+    assert not view.clients
+
+
 def test_updates_and_other_vulnerability_findings_sort_by_severity_and_keep_link():
     link = "https://console.example.com/endpoints/TEST-EP-0001"
     view = build(
