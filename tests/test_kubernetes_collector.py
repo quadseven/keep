@@ -74,6 +74,30 @@ def test_missing_config_is_named():
     assert KubernetesCollector(BASE, "TEST-TOKEN").missing() == []
 
 
+def test_repr_redacts_token():
+    rendered = repr(KubernetesCollector(BASE, "TEST-TOKEN", "TEST-CA-PEM"))
+    assert "TEST-TOKEN" not in rendered
+    assert "***" in rendered
+    assert "token=None" in repr(KubernetesCollector(BASE, None))
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "ftp://192.0.2.10:6443",
+        "https://",
+        "http:///api/v1/nodes",
+        "",
+    ],
+)
+def test_invalid_base_url_fails_closed(bad_url):
+    fetch = api({"items": [node()]})
+    with pytest.raises(SourceError, match="^invalid base URL$"):
+        KubernetesCollector(bad_url, "TEST-TOKEN", fetch=fetch).collect()
+    assert fetch.calls == []
+
+
 def test_runner_marks_unconfigured_collector_not_configured():
     runner = Runner([KubernetesCollector(None, None)], 60)
     runner.collect_once()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from keep.collectors import Fetch
 from keep.collectors.parse import required, text
@@ -13,6 +13,15 @@ from keep.model import Kind, Observation, SourceError
 from keep.net import fetch_json
 
 MAX_PAGES = 100
+
+
+def _validate_base_url(base_url: str) -> None:
+    try:
+        parsed = urlparse(base_url)
+    except ValueError as exc:
+        raise SourceError("invalid base URL") from exc
+    if parsed.scheme not in {"https", "http"} or not parsed.hostname:
+        raise SourceError("invalid base URL")
 
 
 def _items(document: Any) -> list[dict[str, Any]]:
@@ -106,6 +115,10 @@ class KubernetesCollector:
         self.cert_pem = cert_pem or None
         self.fetch = fetch
 
+    def __repr__(self) -> str:
+        token = "***" if self.token else None
+        return f"KubernetesCollector(base_url={self.base_url!r}, token={token!r})"
+
     def missing(self) -> list[str]:
         needed = {
             "KEEP_KUBERNETES_BASE_URL": self.base_url,
@@ -113,11 +126,14 @@ class KubernetesCollector:
         }
         return [key for key, value in needed.items() if not value]
 
-    def _nodes(self) -> list[dict[str, Any]]:
-        headers = {
+    def _headers(self) -> dict[str, str]:
+        return {
             "Authorization": f"Bearer {self.token}",
             "Accept": "application/json",
         }
+
+    def _nodes(self) -> list[dict[str, Any]]:
+        _validate_base_url(self.base_url)
         collected: list[dict[str, Any]] = []
         token: str | None = None
         for _ in range(MAX_PAGES):
@@ -131,7 +147,7 @@ class KubernetesCollector:
                     )
                     raise SourceError("malformed payload: continue") from exc
                 url = f"{url}?{query}"
-            document = self.fetch(url, headers=headers, trust_pem=self.cert_pem)
+            document = self.fetch(url, headers=self._headers(), trust_pem=self.cert_pem)
             collected.extend(_items(document))
             token = _continue_token(document)
             if token is None:
