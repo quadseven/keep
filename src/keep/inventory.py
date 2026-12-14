@@ -175,6 +175,16 @@ def _mac_conflicts(roots: set[int], groups: _Groups) -> bool:
     return False
 
 
+def _record_mac_conflict_root(
+    roots_by_mac: dict[str, set[int]], key: str, prev: int, root: int
+) -> None:
+    roots = roots_by_mac.get(key)
+    if roots is None:
+        roots_by_mac[key] = {prev, root}
+    else:
+        roots.add(root)
+
+
 def _quarantined_macs(obs_macs: list[list[str]], groups: _Groups) -> set[str]:
     first_root: dict[str, int] = {}
     roots_by_mac: dict[str, set[int]] = {}
@@ -187,11 +197,7 @@ def _quarantined_macs(obs_macs: list[list[str]], groups: _Groups) -> set[str]:
             if prev is None:
                 first_root[key] = root
             elif prev != root:
-                roots = roots_by_mac.get(key)
-                if roots is None:
-                    roots_by_mac[key] = {prev, root}
-                else:
-                    roots.add(root)
+                _record_mac_conflict_root(roots_by_mac, key, prev, root)
     return {key for key, roots in roots_by_mac.items() if _mac_conflicts(roots, groups)}
 
 

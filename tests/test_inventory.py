@@ -696,7 +696,8 @@ def test_sort_key_sums_critical_vulns_across_joined_observations_and_accepts_gen
 
 
 def test_transitive_serial_conflict_via_machine_id_and_mac_blocks_merge():
-    shared_mac = mac(0x40)
+    # RFC 7042 section 2.1.2 unicast documentation MAC (00:00:5E:00:53:00-FF).
+    shared_mac = "00:00:5e:00:53:40"
     obs_no_serial = computer("bridge-host", machine_id="TEST-MACHINE-0040", macs=(shared_mac,))
     obs_serial_a = computer(
         "host-s1",
@@ -727,7 +728,8 @@ def test_transitive_serial_conflict_via_machine_id_and_mac_blocks_merge():
 
 
 def test_serial_join_merges_multiple_machine_ids_and_enforces_mac_conflict():
-    mac_a, mac_b = mac(0x41), mac(0x42)
+    # RFC 7042 section 2.1.2 unicast documentation MACs (00:00:5E:00:53:00-FF).
+    mac_a, mac_b = "00:00:5e:00:53:41", "00:00:5e:00:53:42"
     obs_1 = computer(
         "host-1",
         serial="TEST-SERIAL-0050",
@@ -772,8 +774,9 @@ def test_serial_join_merges_multiple_machine_ids_and_enforces_mac_conflict():
 
 
 def test_join_precedence_serial_then_machine_id_then_macs():
-    mac_unique = mac(0x47)
-    mac_shared = mac(0x43)
+    # RFC 7042 section 2.1.2 unicast documentation MACs (00:00:5E:00:53:00-FF).
+    mac_unique = "00:00:5e:00:53:47"
+    mac_shared = "00:00:5e:00:53:43"
     obs_serial_1 = computer("host-a", serial="TEST-SERIAL-0060", machine_id="TEST-MACHINE-0060")
     obs_serial_2 = computer(
         "host-b",
@@ -818,8 +821,9 @@ def test_join_precedence_serial_then_machine_id_then_macs():
 
 
 def test_all_client_vs_mixed_kind_group_name_selection_and_bucketing():
-    mac_clients = mac(0x44)
-    mac_mixed = mac(0x45)
+    # RFC 7042 section 2.1.2 unicast documentation MACs (00:00:5E:00:53:00-FF).
+    mac_clients = "00:00:5e:00:53:44"
+    mac_mixed = "00:00:5e:00:53:45"
     client_z = client(mac_clients, "zebra-client")
     client_a = Observation(
         source="UniFi",
@@ -847,7 +851,8 @@ def test_all_client_vs_mixed_kind_group_name_selection_and_bucketing():
 
 
 def test_multi_finding_device_worst_and_sort_key_ordering():
-    shared = mac(0x46)
+    # RFC 7042 section 2.1.2 unicast documentation MAC (00:00:5E:00:53:00-FF).
+    shared = "00:00:5e:00:53:46"
     single_critical = computer(
         "single-crit",
         vulns_critical=2,
