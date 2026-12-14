@@ -693,3 +693,201 @@ def test_sort_key_sums_critical_vulns_across_joined_observations_and_accepts_gen
     )
     view = build(records, NOW)
     assert [d.name for d in view.attention] == ["Beta", "alpha", "gamma"]
+
+
+def test_transitive_serial_conflict_via_machine_id_and_mac_blocks_merge():
+    shared_mac = mac(0x40)
+    obs_no_serial = computer("bridge-host", machine_id="TEST-MACHINE-0040", macs=(shared_mac,))
+    obs_serial_a = computer(
+        "host-s1",
+        source="Proxmox",
+        serial="TEST-SERIAL-0040",
+        machine_id="TEST-MACHINE-0040",
+    )
+    obs_serial_b = computer("host-s2", serial="TEST-SERIAL-0041", macs=(shared_mac,))
+
+    for ordered in (
+        [obs_no_serial, obs_serial_a, obs_serial_b],
+        [obs_serial_a, obs_no_serial, obs_serial_b],
+    ):
+        view = build(
+            [
+                record("Action1", *[o for o in ordered if o.source == "Action1"]),
+                record("Proxmox", *[o for o in ordered if o.source == "Proxmox"]),
+            ],
+            NOW,
+        )
+        assert len(view.healthy) == 2
+        by_name = {d.name: d for d in view.healthy}
+        assert sorted(o.name for o in by_name["bridge-host"].observations) == [
+            "bridge-host",
+            "host-s1",
+        ]
+        assert [o.name for o in by_name["host-s2"].observations] == ["host-s2"]
+
+
+def test_serial_join_merges_multiple_machine_ids_and_enforces_mac_conflict():
+    mac_a, mac_b = mac(0x41), mac(0x42)
+    obs_1 = computer(
+        "host-1",
+        serial="TEST-SERIAL-0050",
+        machine_id="TEST-MACHINE-0050",
+        macs=(mac_a, mac_b),
+    )
+    obs_2 = computer(
+        "host-2",
+        source="Proxmox",
+        serial="TEST-SERIAL-0050",
+        machine_id="TEST-MACHINE-0051",
+    )
+    obs_matching_mid = computer(
+        "host-match",
+        source="Tailscale",
+        machine_id="TEST-MACHINE-0051",
+        macs=(mac_a,),
+    )
+    obs_conflicting_mid = computer(
+        "host-conflict",
+        source="Tailscale",
+        machine_id="TEST-MACHINE-0052",
+        macs=(mac_b,),
+    )
+
+    view = build(
+        [
+            record("Action1", obs_1),
+            record("Proxmox", obs_2),
+            record("Tailscale", obs_matching_mid, obs_conflicting_mid),
+        ],
+        NOW,
+    )
+    assert len(view.healthy) == 2
+    by_name = {d.name: d for d in view.healthy}
+    assert sorted(o.name for o in by_name["host-1"].observations) == [
+        "host-1",
+        "host-2",
+        "host-match",
+    ]
+    assert [o.name for o in by_name["host-conflict"].observations] == ["host-conflict"]
+
+
+def test_join_precedence_serial_then_machine_id_then_macs():
+    mac_shared = mac(0x43)
+    obs_serial_1 = computer("host-a", serial="TEST-SERIAL-0060", machine_id="TEST-MACHINE-0060")
+    obs_serial_2 = computer(
+        "host-b",
+        source="Proxmox",
+        serial="TEST-SERIAL-0060",
+        machine_id="TEST-MACHINE-0061",
+    )
+    obs_mid_peer = computer(
+        "host-c",
+        source="Tailscale",
+        machine_id="TEST-MACHINE-0061",
+        macs=(mac_shared,),
+    )
+    obs_mac_client = client(mac_shared, "client-alias")
+    obs_mac_conflict = computer(
+        "host-other",
+        source="Other",
+        serial="TEST-SERIAL-0061",
+        macs=(mac_shared,),
+    )
+
+    view = build(
+        [
+            record("Action1", obs_serial_1),
+            record("Proxmox", obs_serial_2),
+            record("Tailscale", obs_mid_peer),
+            record("UniFi", obs_mac_client),
+            record("Other", obs_mac_conflict),
+        ],
+        NOW,
+    )
+    assert not view.clients
+    assert len(view.healthy) == 2
+    by_name = {d.name: d for d in view.healthy}
+    assert sorted(o.name for o in by_name["host-a"].observations) == [
+        "client-alias",
+        "host-a",
+        "host-b",
+        "host-c",
+    ]
+    assert [o.name for o in by_name["host-other"].observations] == ["host-other"]
+
+
+def test_all_client_vs_mixed_kind_group_name_selection_and_bucketing():
+    mac_clients = mac(0x44)
+    mac_mixed = mac(0x45)
+    client_z = client(mac_clients, "zebra-client")
+    client_a = Observation(
+        source="UniFi",
+        ref="client-a",
+        observed_at=NOW,
+        kind=Kind.CLIENT,
+        name="alpha-client",
+        macs=(mac_clients,),
+        online=True,
+    )
+    mixed_client = client(mac_mixed, "aaa-client")
+    mixed_host = computer("zzz-host", macs=(mac_mixed,))
+
+    view = build(
+        [
+            record("UniFi", client_z, client_a, mixed_client),
+            record("Action1", mixed_host),
+        ],
+        NOW,
+    )
+    assert [d.name for d in view.clients] == ["alpha-client"]
+    assert len(view.clients[0].observations) == 2
+    assert [d.name for d in view.healthy] == ["zzz-host"]
+    assert len(view.healthy[0].observations) == 2
+
+
+def test_multi_finding_device_worst_and_sort_key_ordering():
+    shared = mac(0x46)
+    single_critical = computer(
+        "single-crit",
+        vulns_critical=2,
+        updates_critical=1,
+        reboot_required=True,
+    )
+    joined_a = computer(
+        "joined-crit",
+        macs=(shared,),
+        vulns_critical=2,
+        vulns_other=4,
+    )
+    joined_b = computer(
+        "joined-crit-peer",
+        source="Proxmox",
+        macs=(shared,),
+        vulns_critical=3,
+        reboot_required=True,
+    )
+    single_high = computer(
+        "single-high",
+        updates_critical=5,
+        updates_other=2,
+        reboot_required=True,
+    )
+
+    view = build(
+        [
+            record("Action1", single_high, single_critical, joined_a),
+            record("Proxmox", joined_b),
+        ],
+        NOW,
+    )
+    assert [d.name for d in view.attention] == ["joined-crit", "single-crit", "single-high"]
+    assert [d.worst for d in view.attention] == [
+        Severity.CRITICAL,
+        Severity.CRITICAL,
+        Severity.HIGH,
+    ]
+    assert [d.sort_key for d in view.attention] == [
+        (-int(Severity.CRITICAL), -5, "joined-crit"),
+        (-int(Severity.CRITICAL), -2, "single-crit"),
+        (-int(Severity.HIGH), 0, "single-high"),
+    ]
