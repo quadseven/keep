@@ -729,9 +729,8 @@ def _populated_security_db(tmp_path: Path) -> Path:
     return db_path
 
 
-def test_pages_use_semantic_heading_hierarchy_without_skipped_levels(tmp_path):
+def test_inventory_page_uses_semantic_heading_hierarchy():
     records = _sample_records()
-    db_path = _populated_security_db(tmp_path)
 
     inventory_html = client(records).get("/", headers=HEADERS).text
     inventory_headings = _assert_no_skipped_heading_levels(inventory_html)
@@ -744,19 +743,36 @@ def test_pages_use_semantic_heading_hierarchy_without_skipped_levels(tmp_path):
     style = inventory_html.split("<style>", 1)[1].split("</style>", 1)[0]
     assert ".name{margin:0;font-size:inherit;font-weight:600;overflow-wrap:anywhere}" in style
 
+
+def test_security_people_section_uses_semantic_heading_hierarchy(tmp_path):
+    records = _sample_records()
+    db_path = _populated_security_db(tmp_path)
+
     security_html = client(records, security_db=db_path).get("/security", headers=HEADERS).text
     security_headings = _assert_no_skipped_heading_levels(security_html)
     assert '<span class="name">' not in security_html
     assert (2, "TEST-PERSON") in security_headings
     assert (4, "TEST-CRIT-HOST") in security_headings
     assert (4, "TEST-SERVICE") in security_headings
+    assert '<h4 class="name">TEST-CRIT-HOST</h4>' in security_html
+    assert '<h4 class="name">TEST-SERVICE</h4>' in security_html
+
+
+def test_security_incidents_section_uses_semantic_heading_hierarchy(tmp_path):
+    records = _sample_records()
+    db_path = _populated_security_db(tmp_path)
+
+    security_html = client(records, security_db=db_path).get("/security", headers=HEADERS).text
+    security_headings = _assert_no_skipped_heading_levels(security_html)
     assert (2, "Incident feed") in security_headings
     assert (3, "TEST-OPEN-INCIDENT") in security_headings
     assert (3, "TEST-CLOSED-INCIDENT") in security_headings
-    assert '<h4 class="name">TEST-CRIT-HOST</h4>' in security_html
-    assert '<h4 class="name">TEST-SERVICE</h4>' in security_html
     assert '<h3 class="name">TEST-OPEN-INCIDENT</h3>' in security_html
     assert '<h3 class="name">TEST-CLOSED-INCIDENT</h3>' in security_html
+
+
+def test_fallback_pages_use_semantic_heading_hierarchy(tmp_path):
+    records = _sample_records()
 
     unconfigured_html = client([], security_db=None).get("/security", headers=HEADERS).text
     assert _assert_no_skipped_heading_levels(unconfigured_html) == [(1, "Security")]
@@ -794,7 +810,7 @@ def test_refusal_and_unavailable_pages_use_alert_role_exclusively(tmp_path):
     assert 'role="alert"' not in normal_security
 
 
-def test_status_and_empty_state_messages_use_status_role(tmp_path):
+def test_inventory_status_and_empty_states_use_status_role():
     records = _sample_records()
 
     filtered = client(records).get("/", params={"q": "no-such-device"}, headers=HEADERS).text
@@ -821,6 +837,8 @@ def test_status_and_empty_state_messages_use_status_role(tmp_path):
         in nothing_flagged
     )
 
+
+def test_security_status_and_empty_states_use_status_role(tmp_path):
     unconfigured_sec = client([], security_db=None).get("/security", headers=HEADERS).text
     assert (
         '<p class="sub" role="status">Security database is not configured.</p>' in unconfigured_sec
