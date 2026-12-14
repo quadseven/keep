@@ -332,12 +332,16 @@ def test_mac_join_keys_normalize_hyphens_and_ignore_invalid_or_multicast_macs():
                 "Action1",
                 computer("host-hyphen", macs=(hyphen_mac,)),
                 computer("host-zero-a", macs=("00:00:00:00:00:00",)),
+                # RFC 7042 section 2.1.2 multicast documentation range (01:00:5E:90:10:00-FF);
+                # multicast MACs cannot use unicast 00:00:5E:00:53:xx.
                 computer("host-mcast-a", macs=("01:00:5e:90:10:01",)),
             ),
             record(
                 "UniFi",
                 client(colon_mac, "client-colon"),
                 network("switch-zero-b", macs=("00-00-00-00-00-00",)),
+                # RFC 7042 section 2.1.2 multicast documentation range (01:00:5E:90:10:00-FF),
+                # hyphen-formatted variant; multicast MACs cannot use unicast 00:00:5E:00:53:xx.
                 network("switch-mcast-b", macs=("01-00-5E-90-10-01",)),
             ),
         ],
