@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from itertools import permutations
 
 from fixtures import mac
 from keep.inventory import Severity, build
@@ -227,3 +228,96 @@ def test_an_unjoined_client_is_never_called_healthy():
 def test_no_data_gives_an_empty_view():
     view = build([record("Action1", state=SourceState.NOT_CONFIGURED)], NOW)
     assert not (view.attention or view.unknown or view.healthy or view.clients)
+
+
+def test_representative_name_is_deterministic_across_kind_and_source_permutations():
+    shared_mac = mac(0x10)
+    records = [
+        record(
+            "UniFi",
+            network(
+                "switch-core",
+                serial="TEST-SERIAL-0010",
+                macs=(shared_mac,),
+                detail="Switch 1.0",
+            ),
+            client(shared_mac, "client-alias"),
+        ),
+        record(
+            "Action1",
+            computer(
+                "host-primary",
+                serial="TEST-SERIAL-0010",
+                detail="Linux 6.1",
+            ),
+        ),
+    ]
+
+    for ordered_records in permutations(records):
+        view = build(ordered_records, NOW)
+        assert len(view.healthy) == 1
+        device = view.healthy[0]
+        assert device.name == "host-primary"
+        assert device.detail == "Linux 6.1"
+        assert [(o.kind, o.source, o.name) for o in device.observations] == [
+            (Kind.COMPUTER, "Action1", "host-primary"),
+            (Kind.NETWORK_DEVICE, "UniFi", "switch-core"),
+            (Kind.CLIENT, "UniFi", "client-alias"),
+        ]
+
+
+def test_representative_name_breaks_same_kind_ties_by_source_order():
+    shared = mac(0x11)
+    proxmox_obs = computer(
+        "alpha-vm",
+        source="Proxmox",
+        macs=(shared,),
+        detail="qemu on pve-1.example.com",
+        updates_critical=None,
+    )
+    action1_obs = computer(
+        "zebra-host",
+        source="Action1",
+        macs=(shared,),
+        detail="Ubuntu 24.04",
+        updates_other=None,
+    )
+    records = [record("Proxmox", proxmox_obs), record("Action1", action1_obs)]
+
+    for ordered_records in permutations(records):
+        view = build(ordered_records, NOW)
+        assert len(view.unknown) == 1
+        device = view.unknown[0]
+        assert device.name == "zebra-host"
+        assert device.detail == "Ubuntu 24.04"
+        assert device.gaps == [
+            "Action1 did not report other updates",
+            "Proxmox did not report critical updates",
+        ]
+
+
+def test_representative_name_breaks_same_source_ties_deterministically():
+    shared = mac(0x12)
+    obs_b = computer("host-b", macs=(shared,))
+    obs_a_lower = computer("host-a", macs=(shared,))
+    obs_a_upper = computer("Host-A", macs=(shared,))
+
+    for ordered_obs in permutations((obs_b, obs_a_lower, obs_a_upper)):
+        view = build([record("Action1", *ordered_obs)], NOW)
+        assert len(view.healthy) == 1
+        assert view.healthy[0].name == "Host-A"
+
+
+def test_non_blank_name_outranks_blank_name_regardless_of_kind_or_order():
+    shared = mac(0x13)
+    blank_computer = computer("   ", macs=(shared,))
+    named_client = client(shared, "  laptop-1  ")
+
+    for ordered_records in permutations(
+        [record("Action1", blank_computer), record("UniFi", named_client)]
+    ):
+        view = build(ordered_records, NOW)
+        assert len(view.healthy) == 1
+        assert view.healthy[0].name == "laptop-1"
+        assert blank_computer.name == "   "
+        assert named_client.name == "  laptop-1  "
