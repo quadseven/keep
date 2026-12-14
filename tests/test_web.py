@@ -1458,7 +1458,7 @@ def test_inventory_page_wraps_source_failure_and_offline_ages_in_time_elements()
     assert 'Offline, last seen <time datetime="2026-01-02T00:00:00Z">2 hours ago</time>' in html
 
 
-def test_security_page_wraps_dates_and_timestamps_in_semantic_time_elements(tmp_path):
+def test_security_page_wraps_dates_and_timestamps_in_semantic_time_elements(tmp_path, monkeypatch):
     db_path = _populated_security_db(tmp_path)
     with closing(sqlite3.connect(db_path)) as db, db:
         db.executescript("""
@@ -1469,9 +1469,15 @@ def test_security_page_wraps_dates_and_timestamps_in_semantic_time_elements(tmp_
                 VALUES (1, 'equifax_freeze', 'in place', '2026-01-21');
         """)
 
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW + timedelta(minutes=5)
+
+    monkeypatch.setattr(web_module, "datetime", FixedDatetime)
     html = client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
 
-    assert '<time datetime="2026-01-02T00:00:00Z">2026-01-02T00:00:00+00:00</time>' in html
+    assert '<time datetime="2026-01-02T00:00:00Z">5 minutes ago</time>' in html
     assert '<time datetime="2026-01-15">2026-01-15</time>' in html
     assert '<time datetime="2026-01-20">2026-01-20</time>' in html
     assert '<time datetime="2026-01-21">2026-01-21</time>' in html
