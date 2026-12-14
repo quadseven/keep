@@ -569,3 +569,80 @@ def test_missing_config_reports_empty_base_url(base_url):
     assert Action1Collector(base_url, "TEST-ID", "TEST-SECRET").missing() == [
         "KEEP_ACTION1_BASE_URL"
     ]
+
+
+@pytest.mark.parametrize(
+    "field,raw,expected",
+    [
+        ("machine_id", "TEST-MACHINE-0001", "test-machine-0001"),
+        (
+            "system_uuid",
+            "  11111111-2222-3333-4444-ABCDEFABCDEF  ",
+            "11111111-2222-3333-4444-abcdefabcdef",
+        ),
+        (
+            "bios_uuid",
+            "11111111-2222-3333-4444-555555555555",
+            "11111111-2222-3333-4444-555555555555",
+        ),
+        ("uuid", "  TEST-UUID-0001\t", "test-uuid-0001"),
+        ("UUID", "TEST-UUID-0002", "test-uuid-0002"),
+        ("OS_id", "  TEST-OS-ID-0001  ", "test-os-id-0001"),
+    ],
+)
+def test_machine_id_extracts_and_normalizes_supported_fields(field, raw, expected):
+    [o] = collector(FakeApi(pages=[([endpoint(**{field: raw})], None)])).collect()
+    assert o.machine_id == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        "",
+        "   ",
+        123,
+        False,
+        [],
+        {},
+        "0",
+        "none",
+        "N/A",
+        "Unknown",
+        "Default String",
+        "To Be Filled By O.E.M.",
+        "00000000-0000-0000-0000-000000000000",
+        "00000000000000000000000000000000",
+        "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+    ],
+)
+def test_machine_id_rejects_blank_placeholder_and_all_zero_or_all_f_values(raw):
+    [o] = collector(FakeApi(pages=[([endpoint(system_uuid=raw)], None)])).collect()
+    assert o.machine_id is None
+
+
+def test_machine_id_falls_back_past_rejected_higher_precedence_fields():
+    item = endpoint(
+        machine_id="00000000-0000-0000-0000-000000000000",
+        system_uuid="Unknown",
+        bios_uuid="   ",
+        OS_id="  11111111-2222-3333-4444-ABCDEFABCDEF  ",
+    )
+    [o] = collector(FakeApi(pages=[([item], None)])).collect()
+    assert o.machine_id == "11111111-2222-3333-4444-abcdefabcdef"
+
+
+def test_machine_id_prefers_higher_precedence_field_when_multiple_are_valid():
+    item = endpoint(
+        machine_id="TEST-MACHINE-0001",
+        system_uuid="11111111-2222-3333-4444-555555555555",
+        OS_id="TEST-OS-ID-0001",
+    )
+    [o] = collector(FakeApi(pages=[([item], None)])).collect()
+    assert o.machine_id == "test-machine-0001"
+
+
+def test_missing_machine_id_fields_leave_machine_id_none():
+    [o] = collector(FakeApi(pages=[([endpoint()], None)])).collect()
+    assert o.machine_id is None

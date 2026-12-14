@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from keep.collectors import Fetch
-from keep.collectors.parse import count, mac, required, serial, text
+from keep.collectors.parse import count, mac, machine_id, required, serial, text
 from keep.model import Kind, Observation, SourceError
 from keep.net import fetch_json
 
@@ -18,6 +18,22 @@ MAX_PAGES = 100
 MAX_ORG_WORKERS = 4
 LAST_SEEN_FORMAT = "%Y-%m-%d_%H-%M-%S"
 _MAC_SPLIT = re.compile(r"[,;\s]+")
+_MACHINE_ID_FIELDS = (
+    "machine_id",
+    "system_uuid",
+    "bios_uuid",
+    "uuid",
+    "UUID",
+    "OS_id",
+)
+
+
+def _machine_id(item: dict[str, Any]) -> str | None:
+    for field in _MACHINE_ID_FIELDS:
+        found = machine_id(item.get(field))
+        if found is not None:
+            return found
+    return None
 
 
 def _macs(value: Any) -> tuple[str, ...]:
@@ -150,6 +166,7 @@ class Action1Collector:
             name=text(item.get("name")) or text(item.get("device_name")) or required(item, "id"),
             detail=text(item.get("OS")) or text(item.get("platform")),
             serial=serial(item.get("serial")),
+            machine_id=_machine_id(item),
             macs=_macs(item.get("MAC")),
             online=_online(item.get("status")),
             last_seen=_last_seen(item.get("last_seen")),
