@@ -99,6 +99,7 @@ class Security:
 
 
 type DeviceKey = tuple[str, str]
+type DeviceIndex = dict[DeviceKey, tuple[int, Device]]
 
 
 def _reading(observation: Observation, state: SourceState) -> DeviceReading:
@@ -115,8 +116,8 @@ def _reading(observation: Observation, state: SourceState) -> DeviceReading:
     )
 
 
-def _index_devices(view: View) -> dict[DeviceKey, tuple[int, Device]]:
-    index: dict[DeviceKey, tuple[int, Device]] = {}
+def index_devices(view: View) -> DeviceIndex:
+    index: DeviceIndex = {}
     for rank, device in enumerate(chain(view.attention, view.unknown, view.healthy, view.clients)):
         for item in device.observations:
             index.setdefault((item.source, item.ref), (rank, device))
@@ -125,7 +126,7 @@ def _index_devices(view: View) -> dict[DeviceKey, tuple[int, Device]]:
 
 def _devices(
     owners: dict[DeviceKey, str],
-    device_index: dict[DeviceKey, tuple[int, Device]],
+    device_index: DeviceIndex,
     states: dict[str, SourceState],
 ) -> list[DeviceSecurity]:
     matched_by_rank: dict[int, Device] = {}
@@ -221,7 +222,13 @@ def _incidents(db: sqlite3.Connection) -> list[Incident]:
     return list(incidents.values())
 
 
-def load(path: Path | None, records: list[SourceRecord], now: datetime) -> Security:
+def load(
+    path: Path | None,
+    records: list[SourceRecord],
+    now: datetime,
+    *,
+    device_index: DeviceIndex | None = None,
+) -> Security:
     if path is None:
         return Security(configured=False)
 
@@ -241,13 +248,16 @@ def load(path: Path | None, records: list[SourceRecord], now: datetime) -> Secur
             ORDER BY label, source, source_ref
         """):
             owners.setdefault(row["person_id"], {})[row["source"], row["source_ref"]] = row["label"]
-        device_index = _index_devices(build(records, now)) if owners else {}
+        if owners:
+            index = index_devices(build(records, now)) if device_index is None else device_index
+        else:
+            index = {}
         accounts = _crypto_accounts(db)
         people = [
             _person(
                 row,
                 saved.get(row["id"], {}),
-                _devices(owners.get(row["id"], {}), device_index, states),
+                _devices(owners.get(row["id"], {}), index, states),
                 accounts.get(row["id"], []),
             )
             for row in db.execute("""

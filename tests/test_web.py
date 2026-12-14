@@ -2,7 +2,7 @@ import asyncio
 import os
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from ipaddress import ip_network
 from pathlib import Path
 
@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from fixtures import TAILNET_CLIENT, TEST_TAILNET
+from keep import security as security_module
 from keep import web as web_module
 from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, Who
@@ -666,3 +667,209 @@ def test_html_css_includes_focus_visible_and_minimum_target_sizes():
         "header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;"
         in style
     )
+
+
+class _SequenceCollector:
+    name = "Action1"
+
+    def __init__(self, batches):
+        self._batches = list(batches)
+
+    def missing(self):
+        return []
+
+    def collect(self):
+        return self._batches.pop(0)
+
+
+def _security_db_with_owner(tmp_path: Path) -> Path:
+    schema = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
+    db_path = tmp_path / "security.sqlite3"
+    with closing(sqlite3.connect(db_path)) as db:
+        db.executescript(schema.read_text(encoding="ascii"))
+        db.executescript("""
+            INSERT INTO people (id, name) VALUES (1, 'TEST-OPERATOR');
+            INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
+                (1, 'Action1', 'TEST-REF-1', 'TEST-OWNER-LABEL');
+        """)
+    return db_path
+
+
+def _client_with_runner(runner, *, security_db: Path | None = None) -> TestClient:
+    who = Who("operator@example.com", "TEST-NODE-1")
+    gate = Gate(
+        TOKEN,
+        ["127.0.0.1/32"],
+        {"operator@example.com"},
+        set(),
+        lambda _: who,
+        TEST_TAILNET,
+    )
+    app = create_app(gate, runner, security_db=security_db)
+    return TestClient(app, client=("127.0.0.1", 5000))
+
+
+def test_real_runner_caches_inventory_view_and_device_index_per_generation(monkeypatch, tmp_path):
+    db_path = _security_db_with_owner(tmp_path)
+    collector = _SequenceCollector(
+        [
+            [obs("TEST-GEN-1", ref="TEST-REF-1", updates_critical=2)],
+            [obs("TEST-GEN-2", ref="TEST-REF-1", updates_critical=7)],
+        ]
+    )
+    runner = Runner([collector], 60)
+    runner.collect_once()
+
+    web_builds = 0
+    security_builds = 0
+    index_calls = 0
+    real_web_build = web_module.build
+    real_security_build = security_module.build
+    real_index_devices = security_module.index_devices
+
+    def spy_web_build(records, now):
+        nonlocal web_builds
+        web_builds += 1
+        return real_web_build(records, now)
+
+    def spy_security_build(records, now):
+        nonlocal security_builds
+        security_builds += 1
+        return real_security_build(records, now)
+
+    def spy_index_devices(view):
+        nonlocal index_calls
+        index_calls += 1
+        return real_index_devices(view)
+
+    monkeypatch.setattr(web_module, "build", spy_web_build)
+    monkeypatch.setattr(security_module, "build", spy_security_build)
+    monkeypatch.setattr(security_module, "index_devices", spy_index_devices)
+
+    web = _client_with_runner(runner, security_db=db_path)
+
+    for _ in range(2):
+        assert "TEST-GEN-1" in web.get("/", headers=HEADERS).text
+        assert web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]["name"] == (
+            "TEST-GEN-1"
+        )
+        assert "TEST-GEN-1" in web.get("/security", headers=HEADERS).text
+        sec_payload = web.get("/api/v1/security", headers=HEADERS).json()
+        assert sec_payload["people"][0]["devices"][0]["name"] == "TEST-GEN-1"
+        assert sec_payload["people"][0]["devices"][0]["readings"][0]["updates_critical"] == 2
+
+    assert web_builds == 1
+    assert security_builds == 0
+    assert index_calls == 1
+
+    runner.collect_once()
+
+    for _ in range(2):
+        assert "TEST-GEN-2" in web.get("/", headers=HEADERS).text
+        assert web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]["name"] == (
+            "TEST-GEN-2"
+        )
+        assert "TEST-GEN-2" in web.get("/security", headers=HEADERS).text
+        sec_payload = web.get("/api/v1/security", headers=HEADERS).json()
+        assert sec_payload["people"][0]["devices"][0]["name"] == "TEST-GEN-2"
+        assert sec_payload["people"][0]["devices"][0]["readings"][0]["updates_critical"] == 7
+
+    assert web_builds == 2
+    assert security_builds == 0
+    assert index_calls == 2
+
+
+def test_offline_last_seen_rollover_rebuilds_view_but_keeps_security_device_index(
+    monkeypatch, tmp_path
+):
+    db_path = _security_db_with_owner(tmp_path)
+    last_seen = datetime(2026, 1, 2, 12, 0, tzinfo=UTC)
+    collector = _SequenceCollector(
+        [
+            [
+                obs(
+                    "TEST-OFFLINE",
+                    ref="TEST-REF-1",
+                    online=False,
+                    last_seen=last_seen,
+                    vulns_critical=0,
+                    updates_critical=0,
+                )
+            ]
+        ]
+    )
+    runner = Runner([collector], 60)
+    runner.collect_once()
+
+    class FakeDatetime(datetime):
+        current = last_seen + timedelta(hours=12)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    web_builds = 0
+    index_calls = 0
+    real_web_build = web_module.build
+    real_index_devices = security_module.index_devices
+
+    def spy_web_build(records, now):
+        nonlocal web_builds
+        web_builds += 1
+        return real_web_build(records, now)
+
+    def spy_index_devices(view):
+        nonlocal index_calls
+        index_calls += 1
+        return real_index_devices(view)
+
+    monkeypatch.setattr(web_module, "datetime", FakeDatetime)
+    monkeypatch.setattr(web_module, "build", spy_web_build)
+    monkeypatch.setattr(security_module, "index_devices", spy_index_devices)
+
+    web = _client_with_runner(runner, security_db=db_path)
+
+    page_day0 = web.get("/", headers=HEADERS).text
+    assert "Offline, last seen today" in page_day0
+    assert web.get("/api/v1/security", headers=HEADERS).status_code == 200
+    assert web_builds == 1
+    assert index_calls == 1
+
+    FakeDatetime.current = last_seen + timedelta(days=1) - timedelta(seconds=1)
+    assert "Offline, last seen today" in web.get("/", headers=HEADERS).text
+    assert web_builds == 1
+
+    FakeDatetime.current = last_seen + timedelta(days=1)
+    page_day1 = web.get("/", headers=HEADERS).text
+    assert "Offline, last seen 1 day ago" in page_day1
+    assert web_builds == 2
+
+    api_devices_day1 = web.get("/api/v1/devices", headers=HEADERS).json()
+    assert (
+        api_devices_day1["devices"][0]["findings"][0]["summary"] == "Offline, last seen 1 day ago"
+    )
+    assert web_builds == 2
+
+    sec_payload = web.get("/api/v1/security", headers=HEADERS).json()
+    assert sec_payload["people"][0]["devices"][0]["name"] == "TEST-OFFLINE"
+    assert web_builds == 2
+    assert index_calls == 1
+
+
+def test_fake_runner_without_snapshot_with_generation_falls_back_to_direct_build(monkeypatch):
+    builds = 0
+    real_build = web_module.build
+
+    def spy_build(records, now):
+        nonlocal builds
+        builds += 1
+        return real_build(records, now)
+
+    monkeypatch.setattr(web_module, "build", spy_build)
+    web = client([ok_record(obs("TEST-FALLBACK"))])
+
+    assert "TEST-FALLBACK" in web.get("/", headers=HEADERS).text
+    assert web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]["name"] == (
+        "TEST-FALLBACK"
+    )
+    assert builds == 2

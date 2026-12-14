@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from fixtures import mac
+from keep import inventory, security
 from keep.model import Kind, SourceRecord, SourceState
 from test_web import HEADERS, NOW, client, obs, ok_record
 
@@ -476,3 +477,25 @@ def test_vendor_incident_join_uses_service_accounts_index(security_with_incident
             """)
         )
     assert "idx_service_accounts_service_id" in plan
+
+
+def test_load_reuses_supplied_device_index_and_matches_standalone_output(monkeypatch, security_db):
+    with closing(sqlite3.connect(security_db)) as db:
+        db.executescript("""
+            INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
+                (1, 'Action1', 'TEST-ENDPOINT-1', 'TEST-LABEL-1'),
+                (1, 'Action1', 'TEST-ENDPOINT-MISSING', 'TEST-UNREAD');
+        """)
+    records = [ok_record(obs("TEST-HOST", ref="TEST-ENDPOINT-1", updates_critical=3))]
+
+    standalone = security.load(security_db, records, NOW)
+    precomputed = security.index_devices(inventory.build(records, NOW))
+
+    def fail_build(*args, **kwargs):
+        raise AssertionError("inventory.build should not run when device_index is supplied")
+
+    monkeypatch.setattr(security, "build", fail_build)
+    reused = security.load(security_db, records, NOW, device_index=precomputed)
+
+    assert reused == standalone
+    assert [device.name for device in reused.people[0].devices] == ["TEST-HOST", "TEST-UNREAD"]
