@@ -18,8 +18,28 @@ _NOT_A_SERIAL = {
     "unknown",
     "default string",
     "to be filled by o.e.m.",
+    "to be filled by oem",
     "system serial number",
+    "not specified",
+    "not available",
+    "chassis serial number",
+    "base board serial number",
+    "board serial number",
+    "null",
+    "nil",
+    "invalid",
+    "default",
+    "empty",
+    "uninitialized",
 }
+
+
+def _is_placeholder(normalized: str) -> bool:
+    """True when a lowercased identifier is an OEM placeholder, all zeros, or all f."""
+    if normalized in _NOT_A_SERIAL:
+        return True
+    compact = "".join(normalized.split()).replace("-", "")
+    return set(compact) <= {"0"} or set(compact) <= {"f"}
 
 
 def text(value: Any) -> str | None:
@@ -41,11 +61,11 @@ def mac(value: Any) -> str | None:
 
 
 def serial(value: Any) -> str | None:
-    """A serial worth joining on. Vendor placeholders would merge strangers."""
+    """A canonical uppercase serial worth joining on. Vendor placeholders would merge strangers."""
     raw = text(value)
-    if raw is None or raw.lower() in _NOT_A_SERIAL:
+    if raw is None or _is_placeholder(raw.lower()):
         return None
-    return raw
+    return raw.upper()
 
 
 def machine_id(value: Any) -> str | None:
@@ -54,8 +74,7 @@ def machine_id(value: Any) -> str | None:
     if raw is None:
         return None
     normalized = raw.lower()
-    compact = normalized.replace("-", "")
-    if normalized in _NOT_A_SERIAL or set(compact) <= {"0"} or set(compact) <= {"f"}:
+    if _is_placeholder(normalized):
         return None
     return normalized
 
