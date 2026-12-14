@@ -10,6 +10,7 @@ from datetime import datetime
 from itertools import chain
 from pathlib import Path
 
+from keep.collectors.parse import mac
 from keep.inventory import Device, View, build
 from keep.model import Kind, Observation, SourceRecord, SourceState
 
@@ -102,6 +103,23 @@ type DeviceKey = tuple[str, str]
 type DeviceIndex = dict[DeviceKey, tuple[int, Device]]
 
 
+def _norm_ref(value: str) -> str | None:
+    normalized = value.strip()
+    if not normalized:
+        return None
+    if canonical_mac := mac(normalized):
+        return canonical_mac
+    return normalized.casefold()
+
+
+def _device_key(source: str, ref: str) -> DeviceKey | None:
+    norm_source = source.strip().casefold()
+    norm_ref = _norm_ref(ref)
+    if not norm_source or norm_ref is None:
+        return None
+    return norm_source, norm_ref
+
+
 def _reading(observation: Observation, state: SourceState) -> DeviceReading:
     patches = state is SourceState.OK and observation.kind is Kind.COMPUTER
     firmware = state is SourceState.OK and observation.kind is Kind.NETWORK_DEVICE
@@ -120,30 +138,39 @@ def index_devices(view: View) -> DeviceIndex:
     index: DeviceIndex = {}
     for rank, device in enumerate(chain(view.attention, view.unknown, view.healthy, view.clients)):
         for item in device.observations:
-            index.setdefault((item.source, item.ref), (rank, device))
+            if (key := _device_key(item.source, item.ref)) is not None:
+                index.setdefault(key, (rank, device))
     return index
 
 
 def _devices(
-    owners: dict[DeviceKey, str],
+    owners: list[tuple[DeviceKey | None, str]],
     device_index: DeviceIndex,
     states: dict[str, SourceState],
 ) -> list[DeviceSecurity]:
     matched_by_rank: dict[int, Device] = {}
     seen: set[DeviceKey] = set()
-    for key in owners:
+    unmatched: list[DeviceSecurity] = []
+    for key, label in owners:
+        if key is None:
+            unmatched.append(DeviceSecurity(label))
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
         entry = device_index.get(key)
         if entry is not None:
             rank, device = entry
             matched_by_rank[rank] = device
-            seen.add(key)
+        else:
+            unmatched.append(DeviceSecurity(label))
     result = [
         DeviceSecurity(
             device.name, [_reading(item, states[item.source]) for item in device.observations]
         )
         for _, device in sorted(matched_by_rank.items())
     ]
-    result.extend(DeviceSecurity(label) for key, label in owners.items() if key not in seen)
+    result.extend(unmatched)
     return result
 
 
@@ -242,12 +269,14 @@ def load(
                 row["status"],
                 row["checked_on"],
             )
-        owners: dict[int, dict[DeviceKey, str]] = {}
+        owners: dict[int, list[tuple[DeviceKey | None, str]]] = {}
         for row in db.execute("""
             SELECT person_id, source, source_ref, label FROM device_owners
             ORDER BY label, source, source_ref
         """):
-            owners.setdefault(row["person_id"], {})[row["source"], row["source_ref"]] = row["label"]
+            owners.setdefault(row["person_id"], []).append(
+                (_device_key(row["source"], row["source_ref"]), row["label"])
+            )
         if owners:
             index = index_devices(build(records, now)) if device_index is None else device_index
         else:
@@ -257,7 +286,7 @@ def load(
             _person(
                 row,
                 saved.get(row["id"], {}),
-                _devices(owners.get(row["id"], {}), index, states),
+                _devices(owners.get(row["id"], []), index, states),
                 accounts.get(row["id"], []),
             )
             for row in db.execute("""
