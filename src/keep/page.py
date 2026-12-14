@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from html import escape
 
-from keep.inventory import Device, Severity, View
+from keep.inventory import Device, Severity, View, relative_age
 from keep.model import Kind, SourceFailure, SourceRecord, SourceState
 from keep.security import (
     Control,
@@ -58,7 +58,7 @@ main{max-width:880px;margin:0 auto;padding:20px 16px 48px}
 h1{font-size:22px;margin:0}h2{font-size:15px;margin:28px 0 8px}
 .sub,.note{color:var(--mute);font-size:13px}.note{margin:8px 0 0}
 .src{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin:14px 0}
-.src div,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.src > div,.dev{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .state{font-weight:600}.ok{color:var(--ok)}.bad{color:var(--crit)}.wait{color:var(--med)}
 .locked{border:1px solid var(--crit);border-radius:8px;padding:12px;margin-top:14px;background:var(--panel)}
 .dev{margin-bottom:8px}.top{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
@@ -70,6 +70,14 @@ details{background:var(--panel);border:1px solid var(--line);border-radius:8px;p
 summary{cursor:pointer;font-weight:600;min-height:24px;padding:4px 0}a{color:inherit}
 header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;padding:2px 0}
 a:focus-visible,summary:focus-visible{outline:2px solid currentColor;outline-offset:2px;border-radius:3px}
+.triage{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-top:12px}
+.triage-row,.sev-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.sev-row{gap:12px;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:13px}
+.chip{border:1px solid var(--line);border-radius:6px;padding:4px 9px;font-size:13px;text-decoration:none;display:inline-flex;gap:6px;align-items:baseline}
+a.chip:hover{border-color:var(--ink)}
+.chip.mute{color:var(--mute)}
+.sev{font-weight:600}
+section[id],details[id]{scroll-margin-top:12px}
 .filter{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .filter input,.filter select,.filter button{font:inherit;font-size:14px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
 .filter input{flex:1 1 200px;min-width:0}
@@ -81,14 +89,7 @@ a:focus-visible,summary:focus-visible{outline:2px solid currentColor;outline-off
 def _age(moment: datetime | None, now: datetime) -> str:
     if moment is None:
         return "never"
-    seconds = max(0, int((now - moment).total_seconds()))
-    if seconds < 90:
-        return "just now"
-    if seconds < 5400:
-        return f"{seconds // 60} minutes ago"
-    if seconds < 129600:
-        return f"{seconds // 3600} hours ago"
-    return f"{seconds // 86400} days ago"
+    return relative_age(moment, now)
 
 
 def _source(record: SourceRecord, now: datetime) -> str:
@@ -136,15 +137,69 @@ def _device(device: Device) -> str:
     )
 
 
-def _folded(title: str, devices: list[Device], *, open_by_default: bool = False) -> str:
+def _folded(
+    title: str,
+    devices: list[Device],
+    section_id: str,
+    *,
+    open_by_default: bool = False,
+) -> str:
     if not devices:
         return ""
-    tag = "<details open>" if open_by_default else "<details>"
+    open_attr = " open" if open_by_default else ""
     return (
-        f"{tag}<summary>{escape(title)}: {len(devices)}</summary>"
+        f'<details id="{escape(section_id)}"{open_attr}>'
+        f"<summary>{escape(title)}: {len(devices)}</summary>"
         + "".join(_device(device) for device in devices)
         + "</details>"
     )
+
+
+def _bucket_chip(label: str, count: int, section_id: str, *, always_link: bool = False) -> str:
+    safe_label = escape(label)
+    if always_link or count > 0:
+        return f'<a class="chip" href="#{escape(section_id)}">{safe_label} <b>{count}</b></a>'
+    return f'<span class="chip mute">{safe_label} <b>{count}</b></span>'
+
+
+def _summary(view: View, failures: list[SourceFailure], known: bool) -> str:
+    if not known:
+        items = [
+            '<span class="meta">No source has been read yet. '
+            "Triage counts are unavailable until a source succeeds.</span>"
+        ]
+        if failures:
+            items.append(
+                f'<a class="chip bad" href="#failures">Failures <b>{len(failures)}</b></a>'
+            )
+        return (
+            '<nav class="triage" aria-label="Triage summary">'
+            f'<div class="triage-row">{"".join(items)}</div></nav>'
+        )
+
+    chips = [
+        _bucket_chip("Needs attention", len(view.attention), "attention", always_link=True),
+        _bucket_chip("Unknown", len(view.unknown), "unknown"),
+        _bucket_chip("Healthy", len(view.healthy), "healthy"),
+        _bucket_chip("Clients", len(view.clients), "clients"),
+    ]
+    if failures:
+        chips.append(f'<a class="chip bad" href="#failures">Failures <b>{len(failures)}</b></a>')
+
+    rows = [f'<div class="triage-row">{"".join(chips)}</div>']
+    if view.attention:
+        counts = {severity: 0 for severity in SEVERITY_LABELS}
+        for device in view.attention:
+            counts[device.worst] = counts.get(device.worst, 0) + 1
+        severities = ['<span class="meta">Attention by severity:</span>']
+        for severity in (Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW):
+            label = SEVERITY_LABELS[severity]
+            count = counts[severity]
+            style = f"sev {label}" if count else "meta"
+            severities.append(f'<span class="{style}">{label}: <b>{count}</b></span>')
+        rows.append(f'<div class="sev-row">{"".join(severities)}</div>')
+
+    return f'<nav class="triage" aria-label="Triage summary">{"".join(rows)}</nav>'
 
 
 def _normalize_filters(
@@ -292,7 +347,7 @@ def _failures_section(failures: list[SourceFailure], now: datetime) -> str:
         for f in reversed(failures[-20:])
     )
     return (
-        f"<details><summary>Recent source failures: {len(failures)}</summary>"
+        f'<details id="failures"><summary>Recent source failures: {len(failures)}</summary>'
         f"<ul>{rows}</ul></details>"
     )
 
@@ -320,14 +375,22 @@ def inventory_page(
         "<h1>Keep</h1>",
         f'<div class="sub">Signed in as {escape(identity)}</div>',
         _sources(records, now),
+        _summary(shown, failures, known),
         _filter_bar(records, clean_query, severity_name, clean_source, matched, total, active),
-        "<h2>Needs attention, worst first</h2>",
-        _attention_section(shown, known=known, active=active, matched=matched),
-        _folded("Unknown, not enough data to call", shown.unknown, open_by_default=active),
-        _folded("Healthy", shown.healthy, open_by_default=active),
+        '<section id="attention"><h2>Needs attention, worst first</h2>'
+        + _attention_section(shown, known=known, active=active, matched=matched)
+        + "</section>",
+        _folded(
+            "Unknown, not enough data to call",
+            shown.unknown,
+            "unknown",
+            open_by_default=active,
+        ),
+        _folded("Healthy", shown.healthy, "healthy", open_by_default=active),
         _folded(
             "Other network clients, seen on the network only",
             shown.clients,
+            "clients",
             open_by_default=active,
         ),
         _failures_section(failures, now),

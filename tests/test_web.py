@@ -2,7 +2,7 @@ import asyncio
 import os
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 from ipaddress import ip_network
 from pathlib import Path
@@ -11,7 +11,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from fixtures import TAILNET_CLIENT, TEST_TAILNET
+from fixtures import TAILNET_CLIENT, TEST_TAILNET, mac
 from keep import web as web_module
 from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, Who
@@ -146,6 +146,137 @@ def test_gzip_compresses_large_responses_and_keeps_security_headers():
         assert response.headers["x-frame-options"] == "DENY"
         assert response.headers["x-content-type-options"] == "nosniff"
     assert len(web.get("/api/v1/devices", headers=headers).json()["devices"]) == 10
+
+
+TRIAGE_SOURCE_A = "TEST-SOURCE-A <b>"
+TRIAGE_SOURCE_A_ESCAPED = "TEST-SOURCE-A &lt;b&gt;"
+TRIAGE_SOURCE_B = "TEST-SOURCE-B <i>"
+TRIAGE_SOURCE_B_ESCAPED = "TEST-SOURCE-B &lt;i&gt;"
+
+
+def _triage_attention_items(source: str) -> list[Observation]:
+    # 5 attention devices: 2 critical, 1 high, 1 medium, 1 low.
+    return [
+        obs("TEST-CRIT-1", ref="1", source=source, vulns_critical=2, updates_critical=1),
+        obs("TEST-CRIT-2", ref="2", source=source, vulns_critical=1),
+        obs("TEST-HIGH-1", ref="3", source=source, vulns_critical=0, updates_critical=3),
+        obs("TEST-MED-1", ref="4", source=source, vulns_critical=0, updates_other=2),
+        obs("TEST-LOW-1", ref="5", source=source, vulns_critical=0, reboot_required=True),
+    ]
+
+
+def _triage_non_attention_items(source: str) -> list[Observation]:
+    # 1 unknown (online=None) and 2 healthy devices.
+    return [
+        obs("TEST-UNKNOWN-1", ref="6", source=source, vulns_critical=0, online=None),
+        obs("TEST-HEALTHY-1", ref="7", source=source, vulns_critical=0),
+        obs("TEST-HEALTHY-2", ref="8", source=source, vulns_critical=0),
+    ]
+
+
+def _triage_sample_response():
+    primary_items = _triage_attention_items(TRIAGE_SOURCE_A) + _triage_non_attention_items(
+        TRIAGE_SOURCE_A
+    )
+    client_item = Observation(
+        source=TRIAGE_SOURCE_B, ref="9", observed_at=NOW, kind=Kind.CLIENT, name="TEST-CLIENT"
+    )
+    source_a = SourceRecord(
+        TRIAGE_SOURCE_A, SourceState.OK, last_success=NOW, observations=primary_items
+    )
+    source_b = SourceRecord(
+        TRIAGE_SOURCE_B, SourceState.OK, last_success=NOW, observations=[client_item]
+    )
+    failures = [SourceFailure(TRIAGE_SOURCE_B, NOW, "timed out")]
+    return client([source_a, source_b], failures=failures).get("/", headers=HEADERS)
+
+
+def test_triage_summary_strip_shows_bucket_counts_and_links():
+    response = _triage_sample_response()
+    assert response.status_code == 200
+    text = response.text
+
+    # Summary strip sits between sources and the attention section.
+    assert text.index('class="src"') < text.index('class="triage"') < text.index('id="attention"')
+
+    # Expected bucket counts from _triage_sample_response:
+    # 5 attention (2 crit + 1 high + 1 med + 1 low), 1 unknown, 2 healthy, 1 client, 1 failure.
+    expected_chips = (
+        '<a class="chip" href="#attention">Needs attention <b>5</b></a>',
+        '<a class="chip" href="#unknown">Unknown <b>1</b></a>',
+        '<a class="chip" href="#healthy">Healthy <b>2</b></a>',
+        '<a class="chip" href="#clients">Clients <b>1</b></a>',
+        '<a class="chip bad" href="#failures">Failures <b>1</b></a>',
+    )
+    for chip in expected_chips:
+        assert chip in text
+
+
+def test_triage_summary_strip_anchors_and_escapes_sources():
+    response = _triage_sample_response()
+    assert response.status_code == 200
+    text = response.text
+
+    for anchor_id in ("attention", "unknown", "healthy", "clients", "failures"):
+        assert f'id="{anchor_id}"' in text
+
+    # Source labels containing HTML markup must be escaped in rendered output.
+    assert TRIAGE_SOURCE_A_ESCAPED in text
+    assert TRIAGE_SOURCE_A not in text
+    assert TRIAGE_SOURCE_B_ESCAPED in text
+    assert TRIAGE_SOURCE_B not in text
+
+
+def test_triage_summary_strip_shows_severity_breakdown_and_keeps_csp():
+    response = _triage_sample_response()
+    assert response.status_code == 200
+    text = response.text
+
+    assert response.headers["content-security-policy"] == (
+        "default-src 'none'; style-src 'unsafe-inline'"
+    )
+    assert "<script" not in text.lower()
+
+    # Expected worst-severity counts from _triage_attention_items: 2 crit, 1 high, 1 med, 1 low.
+    expected_severities = (
+        '<span class="sev critical">critical: <b>2</b></span>',
+        '<span class="sev high">high: <b>1</b></span>',
+        '<span class="sev medium">medium: <b>1</b></span>',
+        '<span class="sev low">low: <b>1</b></span>',
+    )
+    for badge in expected_severities:
+        assert badge in text
+
+
+def test_triage_summary_strip_omits_failures_and_severity_row_when_clear():
+    healthy = obs("TEST-HEALTHY-1", ref="1", source=TRIAGE_SOURCE_A, vulns_critical=0)
+    source_a = SourceRecord(
+        TRIAGE_SOURCE_A, SourceState.OK, last_success=NOW, observations=[healthy]
+    )
+    text = client([source_a]).get("/", headers=HEADERS).text
+
+    assert '<a class="chip" href="#attention">Needs attention <b>0</b></a>' in text
+    assert '<span class="chip mute">Unknown <b>0</b></span>' in text
+    assert '<a class="chip" href="#healthy">Healthy <b>1</b></a>' in text
+    assert '<span class="chip mute">Clients <b>0</b></span>' in text
+    assert 'href="#failures"' not in text
+    assert 'id="failures"' not in text
+    assert "Attention by severity:" not in text
+    assert TRIAGE_SOURCE_A_ESCAPED in text and TRIAGE_SOURCE_A not in text
+
+
+def test_triage_summary_strip_fails_closed_when_no_source_has_succeeded():
+    record = SourceRecord(TRIAGE_SOURCE_A, SourceState.FAILED, reason="timed out")
+    failures = [SourceFailure(TRIAGE_SOURCE_A, NOW, "timed out")]
+    text = client([record], failures=failures).get("/", headers=HEADERS).text
+
+    assert "No source has been read yet. Triage counts are unavailable" in text
+    assert "Healthy" not in text
+    assert "Needs attention <b>0</b>" not in text
+    assert "Attention by severity:" not in text
+    assert '<a class="chip bad" href="#failures">Failures <b>1</b></a>' in text
+    assert 'id="failures"' in text
+    assert TRIAGE_SOURCE_A_ESCAPED in text and TRIAGE_SOURCE_A not in text
 
 
 def _sample_records():
@@ -859,3 +990,51 @@ def test_security_status_and_empty_states_use_status_role(tmp_path):
         )
     no_open_sec = client([], security_db=closed_db).get("/security", headers=HEADERS).text
     assert '<p class="sub" role="status">No open incidents.</p>' in no_open_sec
+
+
+def test_source_card_css_uses_direct_child_selector_on_inventory_and_locked_pages():
+    rec = ok_record(obs("TEST-DEVICE", source="TEST-SOURCE-A"), name="TEST-SOURCE-A")
+    responses = [
+        client([rec]).get("/", headers=HEADERS),
+        client([rec]).get("/", headers={}),
+        client([rec], token="").get("/", headers=HEADERS),
+    ]
+    for response in responses:
+        style = response.text.split("<style>", 1)[1].split("</style>", 1)[0]
+        assert ".src > div,.dev{" in style
+        assert ".src div,.dev{" not in style
+
+
+def test_inventory_page_renders_sub_day_offline_age_and_joined_details():
+    shared = mac(0x21)
+    recent_offline = datetime.now(UTC) - timedelta(hours=3)
+    rec_a = ok_record(
+        obs(
+            "TEST-WORKSTATION",
+            source="TEST-SOURCE-A",
+            macs=(shared,),
+            detail="Workstation OS 14",
+            online=False,
+            last_seen=recent_offline,
+            vulns_critical=0,
+        ),
+        name="TEST-SOURCE-A",
+    )
+    rec_b = ok_record(
+        Observation(
+            source="TEST-SOURCE-B",
+            ref="net-1",
+            observed_at=NOW,
+            kind=Kind.CLIENT,
+            name="TEST-WORKSTATION-NET",
+            macs=(shared,),
+            detail="wired <b>192.0.2.10</b>",
+            online=True,
+        ),
+        name="TEST-SOURCE-B",
+    )
+    response = client([rec_a, rec_b]).get("/", headers=HEADERS)
+    assert response.status_code == 200
+    assert "Offline, last seen 3 hours ago" in response.text
+    assert "Workstation OS 14, wired &lt;b&gt;192.0.2.10&lt;/b&gt;" in response.text
+    assert "wired <b>192.0.2.10</b>" not in response.text
