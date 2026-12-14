@@ -15,6 +15,7 @@ import ipaddress
 import json
 import logging
 import socket
+import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -45,9 +46,12 @@ def _ip(value: str | None):
     if not value:
         return None
     try:
-        return ipaddress.ip_address(value.strip())
+        addr = ipaddress.ip_address(value.strip())
     except ValueError:
         return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.scope_id is not None:
+        return None
+    return addr
 
 
 class Gate:
@@ -124,12 +128,38 @@ class _UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.path_to_socket)
 
 
-def _parse_whois(document: dict) -> Who | None:
-    node = document.get("Node") or {}
-    stable_id = node.get("StableID") or None
-    if node.get("Tags"):
+def _optional_str(value: object) -> tuple[bool, str | None]:
+    if value is None:
+        return True, None
+    if not isinstance(value, str):
+        return False, None
+    return True, value or None
+
+
+def _parse_whois(document: object) -> Who | None:
+    if not isinstance(document, dict):
+        return None
+    node = document.get("Node")
+    if node is None:
+        node = {}
+    elif not isinstance(node, dict):
+        return None
+    profile = document.get("UserProfile")
+    if profile is None:
+        profile = {}
+    elif not isinstance(profile, dict):
+        return None
+    ok, stable_id = _optional_str(node.get("StableID"))
+    if not ok:
+        return None
+    tags = node.get("Tags")
+    if tags is not None and not isinstance(tags, list):
+        return None
+    if tags:
         return Who(login=None, node=stable_id, tagged=True)
-    login = (document.get("UserProfile") or {}).get("LoginName") or None
+    ok, login = _optional_str(profile.get("LoginName"))
+    if not ok:
+        return None
     if login is None and stable_id is None:
         return None
     return Who(login=login, node=stable_id)
@@ -140,9 +170,10 @@ def localapi_whois(socket_path: str) -> Callable[[str], Who | None]:
 
     def lookup(ip: str) -> Who | None:
         address = f"[{ip}]:1" if ":" in ip else f"{ip}:1"
+        encoded = urllib.parse.quote(address, safe="")
         connection = _UnixConnection(socket_path)
         try:
-            connection.request("GET", f"/localapi/v0/whois?addr={address}")
+            connection.request("GET", f"/localapi/v0/whois?addr={encoded}")
             response = connection.getresponse()
             if response.status != 200:
                 return None
