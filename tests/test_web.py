@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_network
@@ -976,3 +977,100 @@ def test_fake_runner_without_snapshot_with_generation_falls_back_to_direct_build
         "TEST-FALLBACK"
     )
     assert builds == 2
+
+
+def _run_concurrent_cache_calls(call, first_entered: threading.Event, release: threading.Event):
+    results: list[object] = [None, None]
+    second_ready = threading.Event()
+
+    def worker(slot: int, signal_ready: bool) -> None:
+        if signal_ready:
+            second_ready.set()
+        results[slot] = call()
+
+    t1 = threading.Thread(target=worker, args=(0, False))
+    t2 = threading.Thread(target=worker, args=(1, True))
+    t1.start()
+    assert first_entered.wait(timeout=2)
+    t2.start()
+    assert second_ready.wait(timeout=2)
+    threading.Event().wait(0.05)
+    release.set()
+    t1.join(timeout=2)
+    t2.join(timeout=2)
+    assert not t1.is_alive() and not t2.is_alive()
+    return results
+
+
+def test_inventory_cache_get_view_serializes_concurrent_builds(monkeypatch):
+    cache = web_module._InventoryCache()
+    records = [ok_record(obs("TEST-CONCURRENT-VIEW"))]
+    first_entered = threading.Event()
+    release = threading.Event()
+    real_build = web_module.build
+    builds = 0
+
+    def slow_build(recs, now):
+        nonlocal builds
+        builds += 1
+        first_entered.set()
+        assert release.wait(timeout=2)
+        return real_build(recs, now)
+
+    monkeypatch.setattr(web_module, "build", slow_build)
+    results = _run_concurrent_cache_calls(
+        lambda: cache.get_view(records, 1, NOW), first_entered, release
+    )
+
+    assert builds == 1
+    assert results[0] is results[1]
+
+
+def test_inventory_cache_get_device_index_serializes_concurrent_builds(monkeypatch):
+    cache = web_module._InventoryCache()
+    records = [ok_record(obs("TEST-CONCURRENT-INDEX"))]
+    first_entered = threading.Event()
+    release = threading.Event()
+    real_build = web_module.build
+    real_index = security_module.index_devices
+    builds = 0
+    indexes = 0
+
+    def slow_build(recs, now):
+        nonlocal builds
+        builds += 1
+        first_entered.set()
+        assert release.wait(timeout=2)
+        return real_build(recs, now)
+
+    def spy_index(view):
+        nonlocal indexes
+        indexes += 1
+        return real_index(view)
+
+    monkeypatch.setattr(web_module, "build", slow_build)
+    monkeypatch.setattr(security_module, "index_devices", spy_index)
+    results = _run_concurrent_cache_calls(
+        lambda: cache.get_device_index(records, 1, NOW), first_entered, release
+    )
+
+    assert builds == 1
+    assert indexes == 1
+    assert results[0] is results[1]
+
+
+def test_inventory_cache_ignores_stale_generation_writes():
+    cache = web_module._InventoryCache()
+    records_gen2 = [ok_record(obs("TEST-GEN-2", ref="TEST-REF-2"))]
+    records_gen1 = [ok_record(obs("TEST-GEN-1", ref="TEST-REF-1"))]
+
+    view2 = cache.get_view(records_gen2, 2, NOW)
+    index2 = cache.get_device_index(records_gen2, 2, NOW)
+
+    stale_view = cache.get_view(records_gen1, 1, NOW)
+    stale_index = cache.get_device_index(records_gen1, 1, NOW)
+
+    assert stale_view is not view2
+    assert stale_index is not index2
+    assert cache.get_view(records_gen2, 2, NOW) is view2
+    assert cache.get_device_index(records_gen2, 2, NOW) is index2

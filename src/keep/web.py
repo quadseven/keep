@@ -102,77 +102,49 @@ class _InventoryCache:
     def _is_newer_generation(self, generation: int) -> bool:
         return self._generation is None or generation > self._generation
 
-    def _cached_view(self, generation: int, now: datetime) -> View | None:
-        with self._lock:
-            return self._view if self._is_view_fresh(generation, now) else None
+    def _store_view_locked(self, generation: int, view: View, valid_until: datetime | None) -> None:
+        if self._is_newer_generation(generation):
+            self._generation = generation
+            self._view = view
+            self._valid_until = valid_until
+            self._device_index = None
+            return
+        if generation == self._generation:
+            self._view = view
+            self._valid_until = valid_until
 
-    def _store_view(
-        self, generation: int, view: View, valid_until: datetime | None, now: datetime
-    ) -> None:
-        with self._lock:
-            if self._is_newer_generation(generation):
-                self._generation = generation
-                self._view = view
-                self._valid_until = valid_until
-                self._device_index = None
-                return
-            if generation == self._generation and not self._is_view_fresh(generation, now):
-                self._view = view
-                self._valid_until = valid_until
-
-    def _cached_index_or_view(
-        self, generation: int
-    ) -> tuple[security.DeviceIndex | None, View | None]:
-        with self._lock:
-            if self._generation != generation:
-                return None, None
-            return self._device_index, self._view
-
-    def _store_index(
-        self,
-        generation: int,
-        index: security.DeviceIndex,
-        view: View | None = None,
-        valid_until: datetime | None = None,
-    ) -> None:
-        with self._lock:
-            if self._is_newer_generation(generation):
-                self._generation = generation
-                self._view = view
-                self._valid_until = valid_until
-                self._device_index = index
-                return
-            if generation != self._generation:
-                return
-            if view is not None and self._view is None:
-                self._view = view
-                self._valid_until = valid_until
-            if self._device_index is None:
-                self._device_index = index
+    def _build_and_store_index_locked(
+        self, records: list[SourceRecord], generation: int, now: datetime
+    ) -> security.DeviceIndex:
+        view = build(records, now)
+        valid_until = _view_valid_until(records, now)
+        index = security.index_devices(view)
+        if self._is_newer_generation(generation):
+            self._generation = generation
+            self._view = view
+            self._valid_until = valid_until
+            self._device_index = index
+        return index
 
     def get_view(self, records: list[SourceRecord], generation: int, now: datetime) -> View:
-        cached = self._cached_view(generation, now)
-        if cached is not None:
-            return cached
-        view = build(records, now)
-        self._store_view(generation, view, _view_valid_until(records, now), now)
-        return view
+        with self._lock:
+            if self._view is not None and self._is_view_fresh(generation, now):
+                return self._view
+            view = build(records, now)
+            self._store_view_locked(generation, view, _view_valid_until(records, now))
+            return view
 
     def get_device_index(
         self, records: list[SourceRecord], generation: int, now: datetime
     ) -> security.DeviceIndex:
-        cached_index, cached_view = self._cached_index_or_view(generation)
-        if cached_index is not None:
-            return cached_index
-        if cached_view is not None:
-            index = security.index_devices(cached_view)
-            self._store_index(generation, index)
-            return index
-        view = build(records, now)
-        valid_until = _view_valid_until(records, now)
-        index = security.index_devices(view)
-        self._store_index(generation, index, view, valid_until)
-        return index
+        with self._lock:
+            if self._generation == generation:
+                if self._device_index is not None:
+                    return self._device_index
+                if self._view is not None:
+                    self._device_index = security.index_devices(self._view)
+                    return self._device_index
+            return self._build_and_store_index_locked(records, generation, now)
 
 
 def _snapshot_runner(
