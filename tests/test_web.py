@@ -1090,6 +1090,26 @@ def test_inventory_cache_ignores_stale_generation_writes():
     assert cache.get_device_index(records_gen2, 2, NOW) is index2
 
 
+def test_inventory_cache_get_device_index_builds_when_same_generation_lacks_view_and_index(
+    monkeypatch,
+):
+    cache = web_module._InventoryCache()
+    cache._generation = 1
+    assert cache._view is None
+    assert cache._device_index is None
+
+    counts = _install_build_spies(monkeypatch)
+    records = [ok_record(obs("TEST-FALLTHROUGH", ref="TEST-REF-1"))]
+
+    index = cache.get_device_index(records, 1, NOW)
+
+    assert counts == {"web_builds": 1, "security_builds": 0, "index_calls": 1}
+    assert ("action1", "test-ref-1") in index
+    rank, device = index[("action1", "test-ref-1")]
+    assert rank == 0
+    assert device.name == "TEST-FALLTHROUGH"
+
+
 class _HeadingParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
