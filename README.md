@@ -77,7 +77,7 @@ reverse_proxy http://keep.example.internal:8080 {
 }
 ```
 
-`KEEP_TRUSTED_PROXY_CIDRS` lists the addresses the proxy reaches Keep from. Keep then resolves the client through tailscaled's whois and admits only `KEEP_ALLOWED_LOGINS` and `KEEP_ALLOWED_NODES`. If any of these settings is missing, nobody signs in, and the page shows source health with no device data and names what is missing.
+`KEEP_TRUSTED_PROXY_CIDRS` lists the addresses the proxy reaches Keep from. Keep then resolves the client through tailscaled's whois and admits only `KEEP_ALLOWED_LOGINS` and `KEEP_ALLOWED_NODES`. Positive whois responses are cached per tailnet IP for `KEEP_WHOIS_CACHE_TTL_SECONDS` seconds (default `30`); failed lookups are never cached. Caching introduces a bounded revocation window up to that TTL if a node is revoked or retagged; set `KEEP_WHOIS_CACHE_TTL_SECONDS=0` to disable caching and query tailscaled on every request. If any of these settings is missing, nobody signs in, and the page shows source health with no device data and names what is missing.
 
 ## Requirements
 
