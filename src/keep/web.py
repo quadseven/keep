@@ -197,7 +197,8 @@ def _refused_json(reason: str) -> JSONResponse:
 
 
 def _readyz_response(runner: Runner) -> PlainTextResponse:
-    if runner.thread.is_alive():
+    thread = getattr(runner, "thread", None)
+    if thread is not None and thread.is_alive():
         return PlainTextResponse("ok")
     return PlainTextResponse("collector stopped", 503)
 

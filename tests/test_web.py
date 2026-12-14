@@ -579,6 +579,19 @@ def test_readyz_reflects_collector_thread_state():
     assert stopped_response.text == "collector stopped"
 
 
+def test_readyz_returns_503_when_runner_thread_is_none_or_missing():
+    class NoneThreadRunner:
+        thread = None
+
+    class NoThreadRunner:
+        pass
+
+    for runner in (NoneThreadRunner(), NoThreadRunner()):
+        response = _client_with_runner(runner).get("/readyz")
+        assert response.status_code == 503
+        assert response.text == "collector stopped"
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
