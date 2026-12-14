@@ -710,6 +710,44 @@ def test_from_env_parses_lists_interval_site_and_security_db(monkeypatch, tmp_pa
 
 
 @pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, 30.0),
+        ("", 30.0),
+        ("   ", 30.0),
+        ("12.5", 12.5),
+        ("0", 0.0),
+    ],
+)
+def test_from_env_wires_whois_cache_ttl_seconds(monkeypatch, raw, expected):
+    _clear_keep_env(monkeypatch)
+    if raw is not None:
+        monkeypatch.setenv("KEEP_WHOIS_CACHE_TTL_SECONDS", raw)
+
+    seen = {}
+    real_localapi_whois = web_module.localapi_whois
+
+    def spy_localapi_whois(socket_path, *, ttl_seconds=30.0, **kwargs):
+        seen["socket_path"] = socket_path
+        seen["ttl_seconds"] = ttl_seconds
+        return real_localapi_whois(socket_path, ttl_seconds=ttl_seconds, **kwargs)
+
+    monkeypatch.setattr(web_module, "localapi_whois", spy_localapi_whois)
+    _capture_from_env(monkeypatch)
+
+    assert seen["socket_path"] == "/var/run/tailscale/tailscaled.sock"
+    assert seen["ttl_seconds"] == expected
+
+
+@pytest.mark.parametrize("raw", ["-1", "-0.1", "not-a-number", "nan", "inf", "-inf"])
+def test_from_env_rejects_invalid_whois_cache_ttl_seconds(monkeypatch, raw):
+    _clear_keep_env(monkeypatch)
+    monkeypatch.setenv("KEEP_WHOIS_CACHE_TTL_SECONDS", raw)
+    with pytest.raises(ValueError, match="KEEP_WHOIS_CACHE_TTL_SECONDS"):
+        _capture_from_env(monkeypatch)
+
+
+@pytest.mark.parametrize(
     ("scope", "message"),
     [
         ({"type": "lifespan"}, {"type": "lifespan.startup.complete"}),

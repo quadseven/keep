@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -20,7 +21,7 @@ from keep.collectors.kubernetes import KubernetesCollector
 from keep.collectors.proxmox import ProxmoxCollector
 from keep.collectors.tailscale import TailscaleCollector
 from keep.collectors.unifi import UnifiCollector
-from keep.identity import Gate, localapi_whois
+from keep.identity import DEFAULT_WHOIS_CACHE_TTL_SECONDS, Gate, localapi_whois
 from keep.inventory import View, build, relative_age_valid_until
 from keep.model import SourceFailure, SourceRecord
 from keep.page import inventory_page, locked_page, security_page
@@ -284,6 +285,22 @@ def _words(name: str) -> list[str]:
     return os.environ.get(name, "").replace(",", " ").split()
 
 
+def _whois_cache_ttl(raw: str | None) -> float:
+    if raw is None or not raw.strip():
+        return DEFAULT_WHOIS_CACHE_TTL_SECONDS
+    try:
+        ttl = float(raw.strip())
+    except ValueError:
+        raise ValueError(
+            "KEEP_WHOIS_CACHE_TTL_SECONDS must be a finite non-negative number of seconds"
+        ) from None
+    if not math.isfinite(ttl) or ttl < 0:
+        raise ValueError(
+            "KEEP_WHOIS_CACHE_TTL_SECONDS must be a finite non-negative number of seconds"
+        )
+    return ttl
+
+
 def from_env() -> FastAPI:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     env = os.environ.get
@@ -292,7 +309,10 @@ def from_env() -> FastAPI:
         trusted_proxies=_words("KEEP_TRUSTED_PROXY_CIDRS"),
         allowed_logins=set(_words("KEEP_ALLOWED_LOGINS")),
         allowed_nodes=set(_words("KEEP_ALLOWED_NODES")),
-        whois=localapi_whois(env("KEEP_TAILSCALED_SOCKET", "/var/run/tailscale/tailscaled.sock")),
+        whois=localapi_whois(
+            env("KEEP_TAILSCALED_SOCKET", "/var/run/tailscale/tailscaled.sock"),
+            ttl_seconds=_whois_cache_ttl(env("KEEP_WHOIS_CACHE_TTL_SECONDS")),
+        ),
     )
     collectors = [
         Action1Collector(

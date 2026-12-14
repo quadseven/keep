@@ -14,8 +14,12 @@ import http.client
 import ipaddress
 import json
 import logging
+import math
 import socket
+import threading
+import time
 import urllib.parse
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -27,6 +31,8 @@ TAILNET = (
 )
 WHOIS_TIMEOUT = 3.0
 MAX_WHOIS_BYTES = 1024 * 1024
+DEFAULT_WHOIS_CACHE_TTL_SECONDS = 30.0
+DEFAULT_WHOIS_CACHE_MAX_ENTRIES = 256
 
 
 @dataclass(frozen=True)
@@ -165,23 +171,77 @@ def _parse_whois(document: object) -> Who | None:
     return Who(login=login, node=stable_id)
 
 
-def localapi_whois(socket_path: str) -> Callable[[str], Who | None]:
+def _fetch_whois(socket_path: str, ip: str) -> Who | None:
+    address = f"[{ip}]:1" if ":" in ip else f"{ip}:1"
+    encoded = urllib.parse.quote(address, safe="")
+    connection = _UnixConnection(socket_path)
+    try:
+        connection.request("GET", f"/localapi/v0/whois?addr={encoded}")
+        response = connection.getresponse()
+        if response.status != 200:
+            return None
+        return _parse_whois(json.loads(response.read(MAX_WHOIS_BYTES)))
+    except (OSError, ValueError, AttributeError, http.client.HTTPException) as error:
+        log.error("whois_failed error=%s", type(error).__name__)
+        return None
+    finally:
+        connection.close()
+
+
+class _WhoisCache:
+    """Bounded short-TTL cache for positive tailscaled whois lookups."""
+
+    def __init__(self, ttl_seconds: float, max_entries: int, clock: Callable[[], float]):
+        self._ttl = ttl_seconds
+        self._max_entries = max_entries
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, tuple[float, Who]] = OrderedDict()
+
+    def get(self, ip: str) -> Who | None:
+        with self._lock:
+            entry = self._entries.get(ip)
+            if entry is None:
+                return None
+            expires_at, who = entry
+            if self._clock() < expires_at:
+                self._entries.move_to_end(ip)
+                return who
+            del self._entries[ip]
+            return None
+
+    def put(self, ip: str, who: Who) -> None:
+        with self._lock:
+            if ip not in self._entries and len(self._entries) >= self._max_entries:
+                self._entries.popitem(last=False)
+            self._entries[ip] = (self._clock() + self._ttl, who)
+            self._entries.move_to_end(ip)
+
+
+def localapi_whois(
+    socket_path: str,
+    *,
+    ttl_seconds: float = DEFAULT_WHOIS_CACHE_TTL_SECONDS,
+    max_entries: int = DEFAULT_WHOIS_CACHE_MAX_ENTRIES,
+    clock: Callable[[], float] = time.monotonic,
+) -> Callable[[str], Who | None]:
     """A whois(ip) over tailscaled's LocalAPI socket. Any failure is None."""
+    if not math.isfinite(ttl_seconds) or ttl_seconds <= 0 or max_entries <= 0:
+
+        def direct_lookup(ip: str) -> Who | None:
+            return _fetch_whois(socket_path, ip)
+
+        return direct_lookup
+
+    cache = _WhoisCache(ttl_seconds, max_entries, clock)
 
     def lookup(ip: str) -> Who | None:
-        address = f"[{ip}]:1" if ":" in ip else f"{ip}:1"
-        encoded = urllib.parse.quote(address, safe="")
-        connection = _UnixConnection(socket_path)
-        try:
-            connection.request("GET", f"/localapi/v0/whois?addr={encoded}")
-            response = connection.getresponse()
-            if response.status != 200:
-                return None
-            return _parse_whois(json.loads(response.read(MAX_WHOIS_BYTES)))
-        except (OSError, ValueError, AttributeError, http.client.HTTPException) as error:
-            log.error("whois_failed error=%s", type(error).__name__)
-            return None
-        finally:
-            connection.close()
+        cached = cache.get(ip)
+        if cached is not None:
+            return cached
+        who = _fetch_whois(socket_path, ip)
+        if who is not None:
+            cache.put(ip, who)
+        return who
 
     return lookup
