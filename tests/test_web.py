@@ -2,7 +2,7 @@ import asyncio
 import os
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from ipaddress import ip_network
 from pathlib import Path
 
@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from fixtures import TAILNET_CLIENT, TEST_TAILNET
+from fixtures import TAILNET_CLIENT, TEST_TAILNET, mac
 from keep import web as web_module
 from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, Who
@@ -797,3 +797,51 @@ def test_html_css_includes_focus_visible_and_minimum_target_sizes():
         "header nav a,p>a{display:inline-flex;align-items:center;min-height:24px;min-width:24px;"
         in style
     )
+
+
+def test_source_card_css_uses_direct_child_selector_on_inventory_and_locked_pages():
+    rec = ok_record(obs("TEST-DEVICE", source="TEST-SOURCE-A"), name="TEST-SOURCE-A")
+    responses = [
+        client([rec]).get("/", headers=HEADERS),
+        client([rec]).get("/", headers={}),
+        client([rec], token="").get("/", headers=HEADERS),
+    ]
+    for response in responses:
+        style = response.text.split("<style>", 1)[1].split("</style>", 1)[0]
+        assert ".src > div,.dev{" in style
+        assert ".src div,.dev{" not in style
+
+
+def test_inventory_page_renders_sub_day_offline_age_and_joined_details():
+    shared = mac(0x21)
+    recent_offline = datetime.now(UTC) - timedelta(hours=3)
+    rec_a = ok_record(
+        obs(
+            "TEST-WORKSTATION",
+            source="TEST-SOURCE-A",
+            macs=(shared,),
+            detail="Workstation OS 14",
+            online=False,
+            last_seen=recent_offline,
+            vulns_critical=0,
+        ),
+        name="TEST-SOURCE-A",
+    )
+    rec_b = ok_record(
+        Observation(
+            source="TEST-SOURCE-B",
+            ref="net-1",
+            observed_at=NOW,
+            kind=Kind.CLIENT,
+            name="TEST-WORKSTATION-NET",
+            macs=(shared,),
+            detail="wired <b>192.0.2.10</b>",
+            online=True,
+        ),
+        name="TEST-SOURCE-B",
+    )
+    response = client([rec_a, rec_b]).get("/", headers=HEADERS)
+    assert response.status_code == 200
+    assert "Offline, last seen 3 hours ago" in response.text
+    assert "Workstation OS 14, wired &lt;b&gt;192.0.2.10&lt;/b&gt;" in response.text
+    assert "wired <b>192.0.2.10</b>" not in response.text

@@ -49,7 +49,10 @@ class Device:
 
     @property
     def detail(self) -> str | None:
-        return next((o.detail for o in self.observations if o.detail), None)
+        details = dict.fromkeys(
+            text for o in self.observations if o.detail and (text := o.detail.strip())
+        )
+        return ", ".join(details) or None
 
     @property
     def sort_key(self) -> tuple[int, int, str]:
@@ -125,11 +128,19 @@ def _join(observations: list[Observation]) -> list[list[Observation]]:
     return list(joined.values())
 
 
-def _ago(moment: datetime, now: datetime) -> str:
-    days = (now - moment).days
-    if days >= 1:
-        return f"{days} day{'s' if days != 1 else ''} ago"
-    return "today"
+def _unit(count: int, singular: str) -> str:
+    return f"{count} {singular}{'s' if count != 1 else ''} ago"
+
+
+def relative_age(moment: datetime, now: datetime) -> str:
+    seconds = max(0, int((now - moment).total_seconds()))
+    if seconds < 90:
+        return "just now"
+    if seconds < 5400:
+        return _unit(seconds // 60, "minute")
+    if seconds < 129600:
+        return _unit(seconds // 3600, "hour")
+    return _unit(seconds // 86400, "day")
 
 
 def _findings(observation: Observation, now: datetime) -> list[Finding]:
@@ -151,7 +162,7 @@ def _findings(observation: Observation, now: datetime) -> list[Finding]:
             )
         )
     if o.online is False:
-        when = f", last seen {_ago(o.last_seen, now)}" if o.last_seen else ""
+        when = f", last seen {relative_age(o.last_seen, now)}" if o.last_seen else ""
         found.append(Finding(Severity.HIGH, "offline", f"Offline{when}", o.link))
     if o.updates_critical:
         found.append(
