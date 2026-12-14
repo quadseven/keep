@@ -7,6 +7,7 @@ successfully; anything less lands in the unknown bucket.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -31,12 +32,35 @@ class Finding:
     link: str | None = None
 
 
+@dataclass(frozen=True)
+class JoinKey:
+    """One normalized identity key that merged observations into a device."""
+
+    kind: str
+    value: str
+    refs: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class JoinConflict:
+    """A refused merge between two devices sharing a lower-precedence key."""
+
+    key_kind: str
+    key_value: str
+    reason: str
+    device_ids: tuple[str, str]
+    device_names: tuple[str, str]
+    values: tuple[str, ...]
+
+
 @dataclass
 class Device:
     """Aggregated device built from joined observations.
 
     ``findings`` is expected to be sorted descending by ``Finding.severity``
     (as produced by ``_device``), so ``worst`` reads ``findings[0]`` in O(1).
+    ``id`` is a deterministic opaque identifier (``dev-<16 hex chars>``)
+    derived from the highest-precedence normalized identity key.
     """
 
     name: str
@@ -44,6 +68,9 @@ class Device:
     observations: list[Observation]
     findings: list[Finding] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
+    id: str = ""
+    join_keys: tuple[JoinKey, ...] = ()
+    join_conflicts: tuple[JoinConflict, ...] = ()
 
     @property
     def worst(self) -> Severity:
@@ -78,6 +105,7 @@ class View:
     unknown: list[Device]
     healthy: list[Device]
     clients: list[Device]
+    conflicts: tuple[JoinConflict, ...] = ()
 
 
 def _norm_key(value: str | None) -> str | None:
@@ -117,6 +145,32 @@ def _merge_machine_ids(left: _MachineIds, right: _MachineIds) -> _MachineIds:
     return left
 
 
+_KEY_KIND_ORDER = {"serial": 0, "machine_id": 1, "mac": 2}
+type _AcceptedLink = tuple[str, str, int, int]
+type _RawConflict = tuple[str, str, str, int, int]
+
+
+def _machine_id_values(value: _MachineIds) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return (value,)
+    return tuple(sorted(value))
+
+
+def _conflict_reason(
+    groups: _Groups, left: int, right: int, *, check_machine_id: bool
+) -> str | None:
+    sa, sb = groups.serials[left], groups.serials[right]
+    if sa is not None and sb is not None and sa != sb:
+        return "serial"
+    if check_machine_id and _machine_id_conflicts(
+        groups.machine_ids[left], groups.machine_ids[right]
+    ):
+        return "machine_id"
+    return None
+
+
 class _Groups:
     """Union-find enforcing join-key precedence: serial > machine_id > mac."""
 
@@ -124,6 +178,8 @@ class _Groups:
         self.parent = list(range(len(serials)))
         self.serials: list[str | None] = list(serials)
         self.machine_ids: list[_MachineIds] = list(machine_ids)
+        self.accepted: list[_AcceptedLink] = []
+        self.conflicts: list[_RawConflict] = []
 
     def find(self, index: int) -> int:
         while self.parent[index] != index:
@@ -131,22 +187,36 @@ class _Groups:
             index = self.parent[index]
         return index
 
-    def union(self, left: int, right: int, *, check_machine_id: bool = True) -> None:
+    def union(
+        self,
+        left: int,
+        right: int,
+        *,
+        key_kind: str,
+        key_value: str,
+        check_machine_id: bool = True,
+    ) -> None:
         a, b = self.find(left), self.find(right)
         if a == b:
             return
-        sa, sb = self.serials[a], self.serials[b]
-        if sa is not None and sb is not None and sa != sb:
-            return
-        if check_machine_id and _machine_id_conflicts(self.machine_ids[a], self.machine_ids[b]):
+        reason = _conflict_reason(self, a, b, check_machine_id=check_machine_id)
+        if reason is not None:
+            self.conflicts.append((key_kind, key_value, reason, a, b))
             return
         self.parent[b] = a
-        if sa is None and sb is not None:
-            self.serials[a] = sb
+        if self.serials[a] is None and self.serials[b] is not None:
+            self.serials[a] = self.serials[b]
         self.machine_ids[a] = _merge_machine_ids(self.machine_ids[a], self.machine_ids[b])
+        self.accepted.append((key_kind, key_value, left, right))
 
 
-def _join_single_key(keys: list[str | None], groups: _Groups, *, check_machine_id: bool) -> None:
+def _join_single_key(
+    keys: list[str | None],
+    groups: _Groups,
+    *,
+    key_kind: str,
+    check_machine_id: bool,
+) -> None:
     first_seen: dict[str, int] = {}
     for index, key in enumerate(keys):
         if key is None:
@@ -155,7 +225,13 @@ def _join_single_key(keys: list[str | None], groups: _Groups, *, check_machine_i
         if prev is None:
             first_seen[key] = index
         else:
-            groups.union(prev, index, check_machine_id=check_machine_id)
+            groups.union(
+                prev,
+                index,
+                key_kind=key_kind,
+                key_value=key,
+                check_machine_id=check_machine_id,
+            )
 
 
 def _mac_conflicts(roots: set[int], groups: _Groups) -> bool:
@@ -185,7 +261,16 @@ def _record_mac_conflict_root(
         roots.add(root)
 
 
-def _quarantined_macs(obs_macs: list[list[str]], groups: _Groups) -> set[str]:
+def _record_quarantined_mac_conflicts(key: str, roots: set[int], groups: _Groups) -> None:
+    ordered_roots = sorted(roots)
+    for pos, left in enumerate(ordered_roots):
+        for right in ordered_roots[pos + 1 :]:
+            reason = _conflict_reason(groups, left, right, check_machine_id=True)
+            if reason is not None:
+                groups.conflicts.append(("mac", key, reason, left, right))
+
+
+def _quarantined_macs(obs_macs: list[list[str]], groups: _Groups) -> frozenset[str]:
     first_root: dict[str, int] = {}
     roots_by_mac: dict[str, set[int]] = {}
     for index, macs in enumerate(obs_macs):
@@ -198,10 +283,15 @@ def _quarantined_macs(obs_macs: list[list[str]], groups: _Groups) -> set[str]:
                 first_root[key] = root
             elif prev != root:
                 _record_mac_conflict_root(roots_by_mac, key, prev, root)
-    return {key for key, roots in roots_by_mac.items() if _mac_conflicts(roots, groups)}
+    quarantined: set[str] = set()
+    for key, roots in roots_by_mac.items():
+        if _mac_conflicts(roots, groups):
+            quarantined.add(key)
+            _record_quarantined_mac_conflicts(key, roots, groups)
+    return frozenset(quarantined)
 
 
-def _join_macs(observations: list[Observation], groups: _Groups) -> None:
+def _join_macs(observations: list[Observation], groups: _Groups) -> frozenset[str]:
     obs_macs = [[k for raw in o.macs if (k := mac(raw))] for o in observations]
     quarantined = _quarantined_macs(obs_macs, groups)
     first_seen: dict[str, int] = {}
@@ -213,26 +303,65 @@ def _join_macs(observations: list[Observation], groups: _Groups) -> None:
             if prev is None:
                 first_seen[key] = index
             else:
-                groups.union(prev, index)
+                groups.union(prev, index, key_kind="mac", key_value=key)
+    return quarantined
 
 
-def _join(observations: list[Observation]) -> list[list[Observation]]:
+@dataclass(frozen=True)
+class _JoinResult:
+    ordered: list[Observation]
+    groups: _Groups
+    buckets: dict[int, list[Observation]]
+    join_keys_by_root: dict[int, tuple[JoinKey, ...]]
+    quarantined_macs: frozenset[str]
+
+
+def _collect_join_keys(
+    ordered: list[Observation], groups: _Groups
+) -> dict[int, tuple[JoinKey, ...]]:
+    by_root: dict[int, dict[tuple[str, str], set[tuple[str, str]]]] = {}
+    for key_kind, key_value, left, right in groups.accepted:
+        root = groups.find(left)
+        root_links = by_root.setdefault(root, {})
+        refs = root_links.setdefault((key_kind, key_value), set())
+        refs.add((ordered[left].source, str(ordered[left].ref)))
+        refs.add((ordered[right].source, str(ordered[right].ref)))
+    result: dict[int, tuple[JoinKey, ...]] = {}
+    for root, links in by_root.items():
+        items = [
+            JoinKey(kind=kind, value=value, refs=tuple(sorted(refs)))
+            for (kind, value), refs in links.items()
+        ]
+        items.sort(
+            key=lambda item: (_KEY_KIND_ORDER.get(item.kind, len(_KEY_KIND_ORDER)), item.value)
+        )
+        result[root] = tuple(items)
+    return result
+
+
+def _join(observations: list[Observation]) -> _JoinResult:
     ordered = sorted(observations, key=_observation_key)
     serials = [_norm_key(o.serial) for o in ordered]
     machine_ids = [_norm_key(o.machine_id) for o in ordered]
     groups = _Groups(serials, machine_ids)
-    _join_single_key(serials, groups, check_machine_id=False)
-    _join_single_key(machine_ids, groups, check_machine_id=True)
-    _join_macs(ordered, groups)
-    joined: dict[int, list[Observation]] = {}
+    _join_single_key(serials, groups, key_kind="serial", check_machine_id=False)
+    _join_single_key(machine_ids, groups, key_kind="machine_id", check_machine_id=True)
+    quarantined = _join_macs(ordered, groups)
+    buckets: dict[int, list[Observation]] = {}
     for index, observation in enumerate(ordered):
         root = groups.find(index)
-        bucket = joined.get(root)
+        bucket = buckets.get(root)
         if bucket is None:
-            joined[root] = [observation]
+            buckets[root] = [observation]
         else:
             bucket.append(observation)
-    return list(joined.values())
+    return _JoinResult(
+        ordered=ordered,
+        groups=groups,
+        buckets=buckets,
+        join_keys_by_root=_collect_join_keys(ordered, groups),
+        quarantined_macs=quarantined,
+    )
 
 
 def _unit(count: int, singular: str) -> str:
@@ -376,7 +505,107 @@ def _finding_key(finding: Finding) -> tuple[int, str, str, str]:
     return (-int(finding.severity), finding.kind, finding.summary, finding.link or "")
 
 
-def _device(group: list[Observation], by_source: dict[str, SourceRecord], now: datetime) -> Device:
+def _sorted_norm_values(observations: list[Observation], attr: str) -> list[str]:
+    return sorted({k for o in observations if (k := _norm_key(getattr(o, attr)))})
+
+
+def _sorted_joinable_macs(
+    observations: list[Observation], quarantined_macs: frozenset[str]
+) -> list[str]:
+    found: set[str] = set()
+    for observation in observations:
+        for raw in observation.macs:
+            normalized = mac(raw)
+            if normalized and normalized not in quarantined_macs:
+                found.add(normalized)
+    return sorted(found)
+
+
+def _device_canonical_key(
+    observations: list[Observation], quarantined_macs: frozenset[str] = frozenset()
+) -> str:
+    serials = _sorted_norm_values(observations, "serial")
+    if serials:
+        return "serial:" + "\0".join(serials)
+    machine_ids = _sorted_norm_values(observations, "machine_id")
+    if machine_ids:
+        return "machine_id:" + "\0".join(machine_ids)
+    macs = _sorted_joinable_macs(observations, quarantined_macs)
+    if macs:
+        return "mac:" + "\0".join(macs)
+    refs = sorted({(o.source, str(o.ref)) for o in observations})
+    return "ref:" + "\0".join(f"{source}\x1f{ref}" for source, ref in refs)
+
+
+def _device_id(
+    observations: list[Observation], quarantined_macs: frozenset[str] = frozenset()
+) -> str:
+    canonical = _device_canonical_key(observations, quarantined_macs)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return f"dev-{digest}"
+
+
+def _conflict_values(groups: _Groups, left: int, right: int, reason: str) -> tuple[str, ...]:
+    if reason == "serial":
+        values = [v for v in (groups.serials[left], groups.serials[right]) if v is not None]
+        return tuple(sorted(set(values)))
+    left_ids = _machine_id_values(groups.machine_ids[left])
+    right_ids = _machine_id_values(groups.machine_ids[right])
+    return tuple(sorted(set(left_ids) | set(right_ids)))
+
+
+def _conflict_sort_key(
+    conflict: JoinConflict,
+) -> tuple[int, str, int, tuple[str, str], tuple[str, ...]]:
+    return (
+        _KEY_KIND_ORDER.get(conflict.key_kind, len(_KEY_KIND_ORDER)),
+        conflict.key_value,
+        _KEY_KIND_ORDER.get(conflict.reason, len(_KEY_KIND_ORDER)),
+        conflict.device_ids,
+        conflict.values,
+    )
+
+
+def _attach_conflicts(
+    join_result: _JoinResult, devices_by_root: dict[int, Device]
+) -> tuple[JoinConflict, ...]:
+    if not join_result.groups.conflicts:
+        return ()
+    groups = join_result.groups
+    all_conflicts: set[JoinConflict] = set()
+    by_root: dict[int, set[JoinConflict]] = {}
+    for key_kind, key_value, reason, left_idx, right_idx in groups.conflicts:
+        left_root = groups.find(left_idx)
+        right_root = groups.find(right_idx)
+        if left_root == right_root:
+            continue
+        dev_a = devices_by_root[left_root]
+        dev_b = devices_by_root[right_root]
+        first, second = sorted((dev_a, dev_b), key=lambda d: (d.id, d.name))
+        conflict = JoinConflict(
+            key_kind=key_kind,
+            key_value=key_value,
+            reason=reason,
+            device_ids=(first.id, second.id),
+            device_names=(first.name, second.name),
+            values=_conflict_values(groups, left_root, right_root, reason),
+        )
+        all_conflicts.add(conflict)
+        by_root.setdefault(left_root, set()).add(conflict)
+        by_root.setdefault(right_root, set()).add(conflict)
+    for root, root_conflicts in by_root.items():
+        devices_by_root[root].join_conflicts = tuple(sorted(root_conflicts, key=_conflict_sort_key))
+    return tuple(sorted(all_conflicts, key=_conflict_sort_key))
+
+
+def _device(
+    group: list[Observation],
+    by_source: dict[str, SourceRecord],
+    now: datetime,
+    *,
+    join_keys: tuple[JoinKey, ...] = (),
+    quarantined_macs: frozenset[str] = frozenset(),
+) -> Device:
     if len(group) == 1:
         observation = group[0]
         findings = _findings(observation, now)
@@ -388,6 +617,8 @@ def _device(group: list[Observation], by_source: dict[str, SourceRecord], now: d
             observations=group,
             findings=findings,
             gaps=_gaps(observation, by_source[observation.source]),
+            id=_device_id(group, quarantined_macs),
+            join_keys=join_keys,
         )
     ordered = sorted(group, key=_observation_key)
     name = ordered[0].name.strip() or ordered[0].name
@@ -404,6 +635,8 @@ def _device(group: list[Observation], by_source: dict[str, SourceRecord], now: d
         observations=ordered,
         findings=findings,
         gaps=gaps,
+        id=_device_id(ordered, quarantined_macs),
+        join_keys=join_keys,
     )
 
 
@@ -420,9 +653,19 @@ def build(records: Iterable[SourceRecord], now: datetime) -> View:
     by_source = {record.name: record for record in records}
     observations = [o for record in records for o in record.observations]
     view = View(attention=[], unknown=[], healthy=[], clients=[])
-    for group in _join(observations):
-        device = _device(group, by_source, now)
+    join_result = _join(observations)
+    devices_by_root: dict[int, Device] = {}
+    for root, group in join_result.buckets.items():
+        device = _device(
+            group,
+            by_source,
+            now,
+            join_keys=join_result.join_keys_by_root.get(root, ()),
+            quarantined_macs=join_result.quarantined_macs,
+        )
+        devices_by_root[root] = device
         _bucket(device, view).append(device)
+    view.conflicts = _attach_conflicts(join_result, devices_by_root)
     for bucket in (view.attention, view.unknown, view.healthy, view.clients):
         bucket.sort(key=lambda device: device.sort_key)
     return view

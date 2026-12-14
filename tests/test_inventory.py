@@ -1,10 +1,19 @@
+import re
 from datetime import UTC, datetime, timedelta
 from itertools import permutations
 
 import pytest
 
 from fixtures import mac
-from keep.inventory import Device, Severity, build, relative_age, relative_age_valid_until
+from keep.inventory import (
+    Device,
+    JoinConflict,
+    JoinKey,
+    Severity,
+    build,
+    relative_age,
+    relative_age_valid_until,
+)
 from keep.model import Kind, Observation, SourceRecord, SourceState
 
 NOW = datetime(2026, 1, 2, tzinfo=UTC)
@@ -1112,3 +1121,393 @@ def test_equal_severity_findings_sort_deterministically_across_permutations(orde
         (Severity.MEDIUM, "updates", "4 other updates missing", "https://console.example/z"),
         (Severity.MEDIUM, "vulnerability", "2 other vulnerabilities", "https://console.example/z"),
     ]
+
+
+_DEVICE_ID_RE = re.compile(r"^dev-[0-9a-f]{16}$")
+
+
+def test_device_id_serial_tier_is_opaque_normalized_and_permutation_invariant():
+    # RFC 7042 section 2.1.2 unicast documentation MACs (00:00:5E:00:53:00-FF).
+    entries = [
+        record(
+            "TEST-SOURCE-A",
+            computer(
+                "host-a.example",
+                source="TEST-SOURCE-A",
+                ref="ref-a",
+                serial="  TEST-SERIAL-0100 ",
+                machine_id="TEST-MID-0100",
+                macs=("00:00:5e:00:53:50",),
+            ),
+        ),
+        record(
+            "TEST-SOURCE-B",
+            network(
+                "host-b.example",
+                source="TEST-SOURCE-B",
+                ref="ref-b",
+                serial="test-serial-0100",
+                machine_id="TEST-MID-0101",
+                macs=("00:00:5e:00:53:51",),
+            ),
+        ),
+    ]
+    ids = [build([entries[i] for i in order], NOW).healthy[0].id for order in ((0, 1), (1, 0))]
+    assert ids[0] == ids[1]
+    assert _DEVICE_ID_RE.match(ids[0])
+    assert "test-serial-0100" not in ids[0].lower()
+
+
+def test_device_id_serial_outranks_machine_id_and_mac():
+    # RFC 7042 section 2.1.2 unicast documentation MACs (00:00:5E:00:53:00-FF).
+    base = computer("host-s1.example", source="TEST-SOURCE-A", serial="TEST-SERIAL-0101")
+    with_extra = computer(
+        "host-s2.example",
+        source="TEST-SOURCE-B",
+        serial="TEST-SERIAL-0101",
+        machine_id="TEST-MID-0102",
+        macs=("00:00:5e:00:53:52",),
+    )
+    id_base = build([record("TEST-SOURCE-A", base)], NOW).healthy[0].id
+    id_extra = build([record("TEST-SOURCE-B", with_extra)], NOW).healthy[0].id
+    assert id_base == id_extra
+
+
+def test_device_id_machine_id_tier_outranks_mac_and_is_permutation_invariant():
+    # RFC 7042 section 2.1.2 unicast documentation MACs (00:00:5E:00:53:00-FF).
+    entries = [
+        record(
+            "TEST-SOURCE-A",
+            computer(
+                "vm-a.example",
+                source="TEST-SOURCE-A",
+                ref="ref-a",
+                machine_id="  TEST-MID-0110 ",
+                macs=("00:00:5e:00:53:53",),
+            ),
+        ),
+        record(
+            "TEST-SOURCE-B",
+            network(
+                "vm-b.example",
+                source="TEST-SOURCE-B",
+                ref="ref-b",
+                machine_id="test-mid-0110",
+                macs=("00:00:5e:00:53:54",),
+            ),
+        ),
+    ]
+    ids = [build([entries[i] for i in order], NOW).healthy[0].id for order in ((0, 1), (1, 0))]
+    solo_id = build([entries[0]], NOW).healthy[0].id
+    assert ids[0] == ids[1] == solo_id
+    assert _DEVICE_ID_RE.match(ids[0])
+
+
+def test_device_id_mac_tier_is_normalized_and_permutation_invariant():
+    # RFC 7042 section 2.1.2 unicast documentation MAC (00:00:5E:00:53:00-FF).
+    entries = [
+        record(
+            "TEST-SOURCE-A",
+            computer("host-m.example", source="TEST-SOURCE-A", macs=("00-00-5E-00-53-55",)),
+        ),
+        record(
+            "TEST-SOURCE-NET",
+            _synthetic_client("00:00:5e:00:53:55", "client-m.example", ref="TEST-CLIENT-0100"),
+        ),
+    ]
+    ids = [build([entries[i] for i in order], NOW).healthy[0].id for order in ((0, 1), (1, 0))]
+    assert ids[0] == ids[1]
+    assert _DEVICE_ID_RE.match(ids[0])
+    assert "53:55" not in ids[0]
+
+
+def test_device_id_falls_back_to_source_and_ref_when_no_joinable_hardware_id():
+    # RFC 7042 section 2.1.2 multicast documentation MAC (01:00:5E:90:10:00-FF) is non-joinable.
+    obs_a = computer(
+        "fallback-a.example",
+        source="TEST-SOURCE-A",
+        ref="ref-001",
+        macs=("01:00:5e:90:10:02", "00:00:00:00:00:00"),
+    )
+    obs_b = computer("fallback-b.example", source="TEST-SOURCE-A", ref="ref-002")
+    view = build([record("TEST-SOURCE-A", obs_a, obs_b)], NOW)
+    by_name = {d.name: d.id for d in view.healthy}
+    assert _DEVICE_ID_RE.match(by_name["fallback-a.example"])
+    assert by_name["fallback-a.example"] != by_name["fallback-b.example"]
+
+
+def test_quarantined_mac_clients_receive_distinct_fallback_ids():
+    # RFC 7042 section 2.1.2 unicast documentation MAC (00:00:5E:00:53:00-FF).
+    shared_mac = "00:00:5e:00:53:56"
+    view = build(
+        [
+            record(
+                "TEST-SOURCE-A",
+                computer(
+                    "host-1.example",
+                    source="TEST-SOURCE-A",
+                    serial="TEST-SERIAL-0120",
+                    macs=(shared_mac,),
+                ),
+            ),
+            record(
+                "TEST-SOURCE-B",
+                computer(
+                    "host-2.example",
+                    source="TEST-SOURCE-B",
+                    serial="TEST-SERIAL-0121",
+                    macs=(shared_mac,),
+                ),
+            ),
+            record(
+                "TEST-SOURCE-NET",
+                _synthetic_client(shared_mac, "client-1.example", ref="TEST-CLIENT-0101"),
+                _synthetic_client(shared_mac, "client-2.example", ref="TEST-CLIENT-0102"),
+            ),
+        ],
+        NOW,
+    )
+    client_ids = [d.id for d in view.clients]
+    assert len(client_ids) == 2
+    assert client_ids[0] != client_ids[1]
+
+
+def test_single_observation_device_has_empty_join_keys_and_no_conflicts():
+    view = build(
+        [record("TEST-SOURCE-A", computer("solo.example", source="TEST-SOURCE-A"))],
+        NOW,
+    )
+    device = view.healthy[0]
+    assert device.join_keys == ()
+    assert device.join_conflicts == ()
+    assert view.conflicts == ()
+
+
+@pytest.mark.parametrize("order", list(permutations(range(4))))
+def test_multi_source_join_records_deterministic_join_keys_and_zero_conflicts(order):
+    # RFC 7042 section 2.1.2 unicast documentation MAC (00:00:5E:00:53:00-FF).
+    shared_mac = "00:00:5e:00:53:57"
+    entries = [
+        record(
+            "TEST-SOURCE-A",
+            computer(
+                "host-a.example",
+                source="TEST-SOURCE-A",
+                ref="ref-a",
+                serial="TEST-SERIAL-0130",
+                machine_id="TEST-MID-0130",
+            ),
+        ),
+        record(
+            "TEST-SOURCE-B",
+            network(
+                "host-b.example",
+                source="TEST-SOURCE-B",
+                ref="ref-b",
+                serial="test-serial-0130",
+                machine_id="TEST-MID-0131",
+            ),
+        ),
+        record(
+            "TEST-SOURCE-C",
+            computer(
+                "host-c.example",
+                source="TEST-SOURCE-C",
+                ref="ref-c",
+                machine_id="TEST-MID-0131",
+                macs=(shared_mac,),
+            ),
+        ),
+        record(
+            "TEST-SOURCE-NET",
+            _synthetic_client(shared_mac, "client-c.example", ref="ref-net"),
+        ),
+    ]
+    view = build([entries[i] for i in order], NOW)
+    device = view.healthy[0]
+    assert view.conflicts == ()
+    assert device.join_conflicts == ()
+    assert device.join_keys == (
+        JoinKey(
+            kind="serial",
+            value="test-serial-0130",
+            refs=(("TEST-SOURCE-A", "ref-a"), ("TEST-SOURCE-B", "ref-b")),
+        ),
+        JoinKey(
+            kind="machine_id",
+            value="test-mid-0131",
+            refs=(("TEST-SOURCE-B", "ref-b"), ("TEST-SOURCE-C", "ref-c")),
+        ),
+        JoinKey(
+            kind="mac",
+            value=shared_mac,
+            refs=(("TEST-SOURCE-C", "ref-c"), ("TEST-SOURCE-NET", "ref-net")),
+        ),
+    )
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_conflicting_serials_sharing_machine_id_emit_deterministic_conflict(order):
+    entries = [
+        record(
+            "TEST-SOURCE-A",
+            computer(
+                "host-a.example",
+                source="TEST-SOURCE-A",
+                serial="TEST-SERIAL-0140",
+                machine_id="TEST-MID-0140",
+            ),
+        ),
+        record(
+            "TEST-SOURCE-B",
+            computer(
+                "host-b.example",
+                source="TEST-SOURCE-B",
+                serial="TEST-SERIAL-0141",
+                machine_id="test-mid-0140",
+            ),
+        ),
+    ]
+    view = build([entries[i] for i in order], NOW)
+    by_name = {d.name: d for d in view.healthy}
+    first, second = sorted(
+        (by_name["host-a.example"], by_name["host-b.example"]),
+        key=lambda d: (d.id, d.name),
+    )
+    expected = JoinConflict(
+        key_kind="machine_id",
+        key_value="test-mid-0140",
+        reason="serial",
+        device_ids=(first.id, second.id),
+        device_names=(first.name, second.name),
+        values=("test-serial-0140", "test-serial-0141"),
+    )
+    assert view.conflicts == (expected,)
+    assert first.join_conflicts == (expected,)
+    assert second.join_conflicts == (expected,)
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_quarantined_mac_serial_conflict_attaches_to_view_and_conflicting_hosts(order):
+    # RFC 7042 section 2.1.2 unicast documentation MAC (00:00:5E:00:53:00-FF).
+    shared_mac = "00:00:5e:00:53:58"
+    entries = [
+        record(
+            "TEST-SOURCE-A",
+            computer(
+                "host-a.example",
+                source="TEST-SOURCE-A",
+                serial="TEST-SERIAL-0150",
+                macs=(shared_mac,),
+            ),
+        ),
+        record(
+            "TEST-SOURCE-B",
+            computer(
+                "host-b.example",
+                source="TEST-SOURCE-B",
+                serial="TEST-SERIAL-0151",
+                macs=(shared_mac,),
+            ),
+        ),
+        record(
+            "TEST-SOURCE-NET",
+            _synthetic_client(shared_mac, "dock.example", ref="TEST-CLIENT-0150"),
+        ),
+    ]
+    view = build([entries[i] for i in order], NOW)
+    first, second = sorted(view.healthy, key=lambda d: (d.id, d.name))
+    expected = JoinConflict(
+        key_kind="mac",
+        key_value=shared_mac,
+        reason="serial",
+        device_ids=(first.id, second.id),
+        device_names=(first.name, second.name),
+        values=("test-serial-0150", "test-serial-0151"),
+    )
+    assert view.conflicts == (expected,)
+    assert first.join_conflicts == (expected,)
+    assert second.join_conflicts == (expected,)
+    assert view.clients[0].join_conflicts == ()
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_quarantined_mac_machine_id_conflict_emits_deterministic_conflict(order):
+    # RFC 7042 section 2.1.2 unicast documentation MAC (00:00:5E:00:53:00-FF).
+    shared_mac = "00:00:5e:00:53:59"
+    entries = [
+        record(
+            "TEST-SOURCE-A",
+            computer(
+                "vm-a.example",
+                source="TEST-SOURCE-A",
+                machine_id="TEST-MID-0160",
+                macs=(shared_mac,),
+            ),
+        ),
+        record(
+            "TEST-SOURCE-B",
+            computer(
+                "vm-b.example",
+                source="TEST-SOURCE-B",
+                machine_id="TEST-MID-0161",
+                macs=(shared_mac,),
+            ),
+        ),
+        record(
+            "TEST-SOURCE-NET",
+            _synthetic_client(shared_mac, "bridge.example", ref="TEST-CLIENT-0160"),
+        ),
+    ]
+    view = build([entries[i] for i in order], NOW)
+    first, second = sorted(view.healthy, key=lambda d: (d.id, d.name))
+    expected = JoinConflict(
+        key_kind="mac",
+        key_value=shared_mac,
+        reason="machine_id",
+        device_ids=(first.id, second.id),
+        device_names=(first.name, second.name),
+        values=("test-mid-0160", "test-mid-0161"),
+    )
+    assert view.conflicts == (expected,)
+    assert first.join_conflicts == (expected,)
+    assert second.join_conflicts == (expected,)
+    assert view.clients[0].join_conflicts == ()
+
+
+def test_transitive_mac_join_serial_conflict_records_conflict():
+    # RFC 7042 section 2.1.2 unicast documentation MACs (00:00:5E:00:53:00-FF).
+    mac_a, mac_b = "00:00:5e:00:53:5a", "00:00:5e:00:53:5b"
+    obs_a = computer(
+        "host-a.example",
+        source="TEST-SOURCE-A",
+        serial="TEST-SERIAL-0170",
+        macs=(mac_a,),
+    )
+    obs_bridge = network(
+        "bridge.example",
+        source="TEST-SOURCE-B",
+        macs=(mac_a, mac_b),
+    )
+    obs_c = computer(
+        "host-c.example",
+        source="TEST-SOURCE-A",
+        serial="TEST-SERIAL-0171",
+        macs=(mac_b,),
+    )
+    view = build(
+        [record("TEST-SOURCE-A", obs_a, obs_c), record("TEST-SOURCE-B", obs_bridge)],
+        NOW,
+    )
+    first, second = sorted(view.healthy, key=lambda d: (d.id, d.name))
+    expected = JoinConflict(
+        key_kind="mac",
+        key_value=mac_b,
+        reason="serial",
+        device_ids=(first.id, second.id),
+        device_names=(first.name, second.name),
+        values=("test-serial-0170", "test-serial-0171"),
+    )
+    assert view.conflicts == (expected,)
+    assert first.join_conflicts == (expected,)
+    assert second.join_conflicts == (expected,)
