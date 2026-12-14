@@ -1449,9 +1449,9 @@ def test_inventory_page_wraps_source_failure_and_offline_ages_in_time_elements()
     assert 'Offline, last seen <time datetime="2026-01-02T00:00:00Z">2 hours ago</time>' in html
 
 
-def test_security_page_wraps_dates_and_timestamps_in_semantic_time_elements(tmp_path):
-    db_path = _populated_security_db(tmp_path)
-    with closing(sqlite3.connect(db_path)) as db, db:
+def test_security_page_wraps_dates_and_timestamps_in_semantic_time_elements(populated_security_db):
+    with closing(sqlite3.connect(populated_security_db)) as db:
+        db.execute("PRAGMA synchronous = OFF")
         db.executescript("""
             UPDATE people SET breach_count = 1, latest_breach_name = 'TEST-BREACH',
                 latest_breach_on = '2026-01-15', passwords_involved = 1,
@@ -1460,7 +1460,11 @@ def test_security_page_wraps_dates_and_timestamps_in_semantic_time_elements(tmp_
                 VALUES (1, 'equifax_freeze', 'in place', '2026-01-21');
         """)
 
-    html = client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
+    html = (
+        client(_sample_records(), security_db=populated_security_db)
+        .get("/security", headers=HEADERS)
+        .text
+    )
 
     assert '<time datetime="2026-01-02T00:00:00Z">2026-01-02T00:00:00+00:00</time>' in html
     assert '<time datetime="2026-01-15">2026-01-15</time>' in html
@@ -1488,11 +1492,14 @@ def test_time_helpers_fall_back_safely_for_missing_or_non_iso_values(caplog):
     assert _time_date("2026-01-02") == '<time datetime="2026-01-02">2026-01-02</time>'
 
 
-def test_decorative_metadata_separators_are_aria_hidden_on_inventory_and_security(tmp_path):
-    db_path = _populated_security_db(tmp_path)
+def test_decorative_metadata_separators_are_aria_hidden_on_inventory_and_security(
+    populated_security_db,
+):
     inventory_html = client(_sample_records()).get("/", headers=HEADERS).text
     security_html = (
-        client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
+        client(_sample_records(), security_db=populated_security_db)
+        .get("/security", headers=HEADERS)
+        .text
     )
 
     assert (
@@ -1648,10 +1655,11 @@ def test_inventory_and_locked_routes_add_list_role_and_sources_heading():
     assert locked_html.count("<h2>Sources</h2>") == 1
 
 
-def test_security_route_adds_list_role_and_incident_pill_spacing(tmp_path):
-    db_path = _populated_security_db(tmp_path)
+def test_security_route_adds_list_role_and_incident_pill_spacing(populated_security_db):
     security_html = (
-        client(_sample_records(), security_db=db_path).get("/security", headers=HEADERS).text
+        client(_sample_records(), security_db=populated_security_db)
+        .get("/security", headers=HEADERS)
+        .text
     )
 
     assert "<ul>" not in security_html
