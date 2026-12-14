@@ -246,7 +246,8 @@ def test_inventory_page_links_only_https_findings():
     html = inventory_page(view, records, [], IDENTITY, NOW)
 
     assert (
-        '<a href="https://console.example.com/device?id=1&amp;tab=vulns" rel="noreferrer">'
+        '<a href="https://console.example.com/device?id=1&amp;tab=vulns" rel="noreferrer" '
+        'aria-label="2 critical vulnerabilities for workstation-1.test">'
         "2 critical vulnerabilities</a>"
     ) in html
     assert ('<li><span class="pill high">high</span>3 critical updates missing</li>') in html

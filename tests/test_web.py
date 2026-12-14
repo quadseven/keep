@@ -1444,3 +1444,128 @@ def test_decorative_metadata_separators_are_aria_hidden_on_inventory_and_securit
     )
     assert " | " not in inventory_html
     assert " | " not in security_html
+
+
+def test_finding_links_include_device_context_in_aria_label():
+    host_a = obs(
+        "TEST-HOST-A",
+        ref="a",
+        vulns_critical=0,
+        reboot_required=True,
+        link="https://console.example.com/devices/a",
+    )
+    host_b = obs(
+        "TEST-HOST-B",
+        ref="b",
+        vulns_critical=0,
+        reboot_required=True,
+        link="https://console.example.com/devices/b",
+    )
+    html = client([ok_record(host_a, host_b)]).get("/", headers=HEADERS).text
+
+    assert (
+        '<a href="https://console.example.com/devices/a" rel="noreferrer" '
+        'aria-label="Reboot required for TEST-HOST-A">Reboot required</a>'
+    ) in html
+    assert (
+        '<a href="https://console.example.com/devices/b" rel="noreferrer" '
+        'aria-label="Reboot required for TEST-HOST-B">Reboot required</a>'
+    ) in html
+
+
+def test_finding_link_aria_label_escapes_html_special_characters():
+    device = Observation(
+        source="UniFi",
+        ref="fw-1",
+        observed_at=NOW,
+        kind=Kind.NETWORK_DEVICE,
+        name="TEST \"A\" & <B> 'C'",
+        online=True,
+        firmware_pending=True,
+        firmware_target="1.2 \"beta\" & <v2> 'rc'",
+        link="https://console.example.com/devices/fw-1",
+    )
+    html = client([ok_record(device, name="UniFi")]).get("/", headers=HEADERS).text
+
+    assert (
+        '<a href="https://console.example.com/devices/fw-1" rel="noreferrer" '
+        'aria-label="Firmware update available: '
+        "1.2 &quot;beta&quot; &amp; &lt;v2&gt; &#x27;rc&#x27; "
+        'for TEST &quot;A&quot; &amp; &lt;B&gt; &#x27;C&#x27;">'
+        "Firmware update available: 1.2 &quot;beta&quot; &amp; &lt;v2&gt; &#x27;rc&#x27;</a>"
+    ) in html
+    assert "<v2>" not in html
+    assert "<B>" not in html
+
+
+def test_finding_link_omits_aria_label_for_blank_name_and_skips_non_https():
+    blank_name = obs(
+        "",
+        ref="blank",
+        vulns_critical=0,
+        reboot_required=True,
+        link="https://console.example.com/devices/blank",
+    )
+    whitespace_name = obs(
+        "   ",
+        ref="spaces",
+        vulns_critical=0,
+        reboot_required=True,
+        link="https://console.example.com/devices/spaces",
+    )
+    http_link = obs(
+        "TEST-HTTP-HOST",
+        ref="http",
+        vulns_critical=0,
+        reboot_required=True,
+        link="http://console.example.com/devices/http",
+    )
+    js_link = obs(
+        "TEST-JS-HOST",
+        ref="js",
+        vulns_critical=0,
+        reboot_required=True,
+        link="javascript:alert(1)",
+    )
+    html = (
+        client([ok_record(blank_name, whitespace_name, http_link, js_link)])
+        .get("/", headers=HEADERS)
+        .text
+    )
+
+    assert (
+        '<a href="https://console.example.com/devices/blank" rel="noreferrer">Reboot required</a>'
+    ) in html
+    assert (
+        '<a href="https://console.example.com/devices/spaces" rel="noreferrer">Reboot required</a>'
+    ) in html
+    assert 'aria-label="Reboot required for "' not in html
+    assert "http://console.example.com/devices/http" not in html
+    assert "javascript:alert(1)" not in html
+
+
+def test_offline_finding_link_keeps_time_markup_and_uses_plain_text_aria_label():
+    now = datetime(2026, 1, 2, 2, 0, tzinfo=UTC)
+    offline_at = datetime(2026, 1, 2, 0, 0, tzinfo=UTC)
+    record = SourceRecord(
+        "Action1",
+        SourceState.OK,
+        last_success=now,
+        observations=[
+            obs(
+                "TEST-OFFLINE",
+                ref="off-1",
+                online=False,
+                last_seen=offline_at,
+                vulns_critical=0,
+                link="https://console.example.com/devices/off-1",
+            )
+        ],
+    )
+    html = inventory_page(build([record], now), [record], [], "operator@example.com", now)
+
+    assert (
+        '<a href="https://console.example.com/devices/off-1" rel="noreferrer" '
+        'aria-label="Offline, last seen 2 hours ago for TEST-OFFLINE">'
+        'Offline, last seen <time datetime="2026-01-02T00:00:00Z">2 hours ago</time></a>'
+    ) in html
