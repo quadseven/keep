@@ -49,13 +49,21 @@ def text(value: Any) -> str | None:
     return value.strip() or None
 
 
-def mac(value: Any) -> str | None:
-    """A lowercase colon-separated unicast MAC, or None when it cannot identify a device."""
+def mac_address(value: Any) -> str | None:
+    """A lowercase colon-separated non-zero unicast MAC, or None when invalid."""
     raw = text(value)
     if raw is None or not _MAC.match(raw.lower()):
         return None
     normalized = raw.lower().replace("-", ":")
     if normalized == ALL_ZERO_MAC or int(normalized[:2], 16) & 1:
+        return None
+    return normalized
+
+
+def mac(value: Any) -> str | None:
+    """A globally administered unicast MAC worth joining on, or None."""
+    normalized = mac_address(value)
+    if normalized is None or int(normalized[:2], 16) & 2:
         return None
     return normalized
 

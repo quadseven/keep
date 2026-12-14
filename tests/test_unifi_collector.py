@@ -358,3 +358,82 @@ def test_active_client_matching_device_mac_is_not_duplicated():
     assert len(observations) == 1
     assert observations[0].kind is Kind.NETWORK_DEVICE
     assert observations[0].ref == device_mac
+
+
+def test_locally_administered_macs_keep_ref_and_omit_join_macs():
+    # Sets the IEEE 802 locally administered bit (0x02) on the RFC 7042
+    # documentation prefix (00:00:5E:00:53:xx) for testing.
+    local_device_mac = "02-00-5E-00-53-10"
+    local_active_mac = "02-00-5E-00-53-20"
+    local_known_mac = "02-00-5E-00-53-30"
+    global_active_mac = "00:00:5e:00:53:21"
+    global_known_mac = "00:00:5e:00:53:31"
+
+    observations = collector(
+        api(
+            devices=[device(mac=local_device_mac, name="virtual-switch")],
+            clients=[
+                client(mac=local_active_mac, hostname="phone.example", is_wired=False),
+                client(mac=global_active_mac, hostname="desktop.example", is_wired=True),
+            ],
+            known_clients=[
+                {"mac": local_known_mac, "hostname": "tablet-offline.example", "is_wired": False},
+                {"mac": global_known_mac, "hostname": "printer-offline.example", "is_wired": True},
+            ],
+        )
+    ).collect()
+
+    by_ref = {obs.ref: obs for obs in observations}
+    assert set(by_ref) == {
+        "02:00:5e:00:53:10",
+        "02:00:5e:00:53:20",
+        "00:00:5e:00:53:21",
+        "02:00:5e:00:53:30",
+        "00:00:5e:00:53:31",
+    }
+    assert by_ref["02:00:5e:00:53:10"].macs == ()
+    assert by_ref["02:00:5e:00:53:20"].macs == ()
+    assert by_ref["02:00:5e:00:53:20"].online is True
+    assert by_ref["00:00:5e:00:53:21"].macs == ("00:00:5e:00:53:21",)
+    assert by_ref["02:00:5e:00:53:30"].macs == ()
+    assert by_ref["02:00:5e:00:53:30"].online is False
+    assert by_ref["00:00:5e:00:53:31"].macs == ("00:00:5e:00:53:31",)
+
+
+def test_locally_administered_client_in_both_stat_sta_and_rest_user_is_deduplicated():
+    # Sets the IEEE 802 locally administered bit (0x02) on the RFC 7042
+    # documentation prefix (00:00:5E:00:53:xx) for testing.
+    local_mac = "02:00:5e:00:53:25"
+    observations = collector(
+        api(
+            clients=[client(mac=local_mac, name="phone-active", is_wired=False)],
+            known_clients=[
+                {"mac": "02-00-5E-00-53-25", "name": "phone-offline", "is_wired": False}
+            ],
+        )
+    ).collect()
+    assert len(observations) == 1
+    obs = observations[0]
+    assert obs.ref == local_mac
+    assert obs.macs == ()
+    assert obs.online is True
+    assert obs.name == "phone-active"
+
+
+@pytest.mark.parametrize(
+    "bad_mac",
+    [
+        None,
+        "",
+        "not-a-mac",
+        "00:00:00:00:00:00",
+        "ff:ff:ff:ff:ff:ff",
+        # RFC 7042 section 2.1.2 multicast documentation address.
+        "01:00:5e:90:10:01",
+    ],
+)
+def test_invalid_zero_broadcast_and_multicast_macs_fail_closed_on_device_and_active_client(bad_mac):
+    with pytest.raises(SourceError, match="device mac"):
+        collector(api(devices=[device(mac=bad_mac)])).collect()
+    with pytest.raises(SourceError, match="client mac"):
+        collector(api(clients=[client(mac=bad_mac)])).collect()
