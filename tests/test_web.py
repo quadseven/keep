@@ -210,12 +210,20 @@ def test_triage_summary_strip_shows_bucket_counts_and_links():
     for chip in expected_chips:
         assert chip in text
 
+
+def test_triage_summary_strip_anchors_and_escapes_sources():
+    response = _triage_sample_response()
+    assert response.status_code == 200
+    text = response.text
+
     for anchor_id in ("attention", "unknown", "healthy", "clients", "failures"):
         assert f'id="{anchor_id}"' in text
 
     # Source labels containing HTML markup must be escaped in rendered output.
-    assert TRIAGE_SOURCE_A_ESCAPED in text and TRIAGE_SOURCE_A not in text
-    assert TRIAGE_SOURCE_B_ESCAPED in text and TRIAGE_SOURCE_B not in text
+    assert TRIAGE_SOURCE_A_ESCAPED in text
+    assert TRIAGE_SOURCE_A not in text
+    assert TRIAGE_SOURCE_B_ESCAPED in text
+    assert TRIAGE_SOURCE_B not in text
 
 
 def test_triage_summary_strip_shows_severity_breakdown_and_keeps_csp():
