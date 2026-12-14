@@ -11,7 +11,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from fixtures import TAILNET_CLIENT, TEST_TAILNET
+from fixtures import TAILNET_CLIENT, TEST_TAILNET, mac
 from keep import security as security_module
 from keep import web as web_module
 from keep.collectors.unifi import UnifiCollector
@@ -937,24 +937,24 @@ def test_offline_last_seen_rollover_rebuilds_view_but_keeps_security_device_inde
     counts = _install_build_spies(monkeypatch)
     web = _client_with_runner(runner, security_db=db_path)
 
-    assert "Offline, last seen today" in web.get("/", headers=HEADERS).text
+    assert "Offline, last seen 12 hours ago" in web.get("/", headers=HEADERS).text
     assert web.get("/api/v1/security", headers=HEADERS).status_code == 200
     assert counts == {"web_builds": 1, "security_builds": 0, "index_calls": 1}
 
-    FakeDatetime.current = last_seen + timedelta(days=1) - timedelta(seconds=1)
-    assert "Offline, last seen today" in web.get("/", headers=HEADERS).text
+    FakeDatetime.current = last_seen + timedelta(hours=13) - timedelta(seconds=1)
+    assert "Offline, last seen 12 hours ago" in web.get("/", headers=HEADERS).text
     assert counts["web_builds"] == 1
 
-    FakeDatetime.current = last_seen + timedelta(days=1)
-    assert "Offline, last seen 1 day ago" in web.get("/", headers=HEADERS).text
-    api_devices_day1 = web.get("/api/v1/devices", headers=HEADERS).json()
+    FakeDatetime.current = last_seen + timedelta(hours=13)
+    assert "Offline, last seen 13 hours ago" in web.get("/", headers=HEADERS).text
+    api_devices_hour13 = web.get("/api/v1/devices", headers=HEADERS).json()
     sec_payload = web.get("/api/v1/security", headers=HEADERS).json()
     assert (
-        api_devices_day1["devices"][0]["findings"][0]["summary"],
+        api_devices_hour13["devices"][0]["findings"][0]["summary"],
         sec_payload["people"][0]["devices"][0]["name"],
         counts,
     ) == (
-        "Offline, last seen 1 day ago",
+        "Offline, last seen 13 hours ago",
         "TEST-OFFLINE",
         {"web_builds": 2, "security_builds": 0, "index_calls": 1},
     )
@@ -1074,3 +1074,51 @@ def test_inventory_cache_ignores_stale_generation_writes():
     assert stale_index is not index2
     assert cache.get_view(records_gen2, 2, NOW) is view2
     assert cache.get_device_index(records_gen2, 2, NOW) is index2
+
+
+def test_source_card_css_uses_direct_child_selector_on_inventory_and_locked_pages():
+    rec = ok_record(obs("TEST-DEVICE", source="TEST-SOURCE-A"), name="TEST-SOURCE-A")
+    responses = [
+        client([rec]).get("/", headers=HEADERS),
+        client([rec]).get("/", headers={}),
+        client([rec], token="").get("/", headers=HEADERS),
+    ]
+    for response in responses:
+        style = response.text.split("<style>", 1)[1].split("</style>", 1)[0]
+        assert ".src > div,.dev{" in style
+        assert ".src div,.dev{" not in style
+
+
+def test_inventory_page_renders_sub_day_offline_age_and_joined_details():
+    shared = mac(0x21)
+    recent_offline = datetime.now(UTC) - timedelta(hours=3)
+    rec_a = ok_record(
+        obs(
+            "TEST-WORKSTATION",
+            source="TEST-SOURCE-A",
+            macs=(shared,),
+            detail="Workstation OS 14",
+            online=False,
+            last_seen=recent_offline,
+            vulns_critical=0,
+        ),
+        name="TEST-SOURCE-A",
+    )
+    rec_b = ok_record(
+        Observation(
+            source="TEST-SOURCE-B",
+            ref="net-1",
+            observed_at=NOW,
+            kind=Kind.CLIENT,
+            name="TEST-WORKSTATION-NET",
+            macs=(shared,),
+            detail="wired <b>192.0.2.10</b>",
+            online=True,
+        ),
+        name="TEST-SOURCE-B",
+    )
+    response = client([rec_a, rec_b]).get("/", headers=HEADERS)
+    assert response.status_code == 200
+    assert "Offline, last seen 3 hours ago" in response.text
+    assert "Workstation OS 14, wired &lt;b&gt;192.0.2.10&lt;/b&gt;" in response.text
+    assert "wired <b>192.0.2.10</b>" not in response.text

@@ -438,3 +438,18 @@ def test_total_deadline_expiry_just_as_exchange_returns_raises_timed_out(monkeyp
         server.thread.join(2)
         server.listener.close()
     assert caught.value.reason == "timed out"
+
+
+def test_exchange_does_not_create_a_default_ssl_context(monkeypatch):
+    server = Server(http(200, json.dumps({"ok": 1}).encode()))
+    _context(server.pem)
+
+    def fail_default_context(*args, **kwargs):
+        raise AssertionError("unexpected default SSLContext creation")
+
+    monkeypatch.setattr(ssl, "_create_default_https_context", fail_default_context)
+    monkeypatch.setattr(ssl, "create_default_context", fail_default_context)
+    try:
+        assert fetch_json(server.url, trust_pem=server.pem) == {"ok": 1}
+    finally:
+        server.close()

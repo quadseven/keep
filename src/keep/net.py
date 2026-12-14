@@ -171,7 +171,7 @@ def _exchange(
     body: bytes | None,
     max_bytes: int,
 ) -> bytes:
-    connection = http.client.HTTPSConnection(parts.hostname, parts.port or 443)
+    connection = http.client.HTTPSConnection(parts.hostname, parts.port or 443, context=tls.context)
     connection.sock = tls
     target = parts.path + (f"?{parts.query}" if parts.query else "")
     method = "POST" if body is not None else "GET"

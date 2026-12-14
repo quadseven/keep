@@ -6,7 +6,7 @@ import logging
 import os
 import sqlite3
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -20,7 +20,7 @@ from keep.collectors.proxmox import ProxmoxCollector
 from keep.collectors.tailscale import TailscaleCollector
 from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, localapi_whois
-from keep.inventory import View, build
+from keep.inventory import View, build, relative_age_valid_until
 from keep.model import SourceFailure, SourceRecord
 from keep.page import inventory_page, locked_page, security_page
 from keep.runner import Runner
@@ -75,7 +75,7 @@ def _single_header(request: Request, name: str) -> str | None:
 def _view_valid_until(records: list[SourceRecord], now: datetime) -> datetime | None:
     return min(
         (
-            o.last_seen + timedelta(days=max(1, (now - o.last_seen).days + 1))
+            relative_age_valid_until(o.last_seen, now)
             for record in records
             for o in record.observations
             if o.online is False and o.last_seen is not None
