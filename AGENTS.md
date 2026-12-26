@@ -146,12 +146,12 @@ Keep collects inventory, versions, update counts, health and vulnerability data 
 
 ## Current state
 
-A FastAPI app under `src/keep/` with one worst-first page, a Security page and a read-only JSON API behind Tailscale identity. It has six collectors in `src/keep/collectors/`: Action1, UniFi, Proxmox VE, Tailscale, Kubernetes and Beszel. Device readings live in memory; the Security page reads a SQLite file made from `security.sql`, opened read-only. Postgres, device history, scheduled Jobs and antivirus are not built yet. Issue #1 is the open map toward the full spec; issues #2 to #9 hold the closed decisions. Read them before proposing a design.
+A FastAPI app under `src/keep/` with one worst-first page, a Security page and a read-only JSON API behind Tailscale identity. It has six collectors in `src/keep/collectors/`: Action1, UniFi, Proxmox VE, Tailscale, Kubernetes and Beszel. Device readings live in memory by default or in the shared inventory database via `KEEP_INVENTORY_DSN`; the Security page reads a SQLite file made from `security.sql`, opened read-only. Scheduled Jobs and antivirus are not built yet. Issue #1 is the open map toward the full spec; issues #2 to #9 hold the closed decisions. Read them before proposing a design.
 
 ## Commands
 
 - Install: `uv sync`
-- Test: `uv run pytest`
+- Test: `uv run pytest`. Inventory integration tests start a disposable local database as a non-root user. Put the server tools and `pg_config` on PATH.
 - Lint: `uv run ruff check . && uv run ruff format --check .`
 - Refresh the deployed lock after any dependency change: `uv export --no-dev --no-emit-project --format requirements-txt --python 3.13 -o requirements.txt`
 - Run: `PYTHONPATH=src uv run uvicorn --factory keep.web:from_env --port 8080 --no-access-log --no-proxy-headers`
