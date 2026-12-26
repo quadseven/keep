@@ -480,6 +480,20 @@ def _sample_observations(source: str = "Fake") -> list[Observation]:
             firmware_target="7.1.0",
             link="https://console.example/devices/ap-0001",
         ),
+        Observation(
+            source=source,
+            ref="TEST-POD-UID-0001:app",
+            observed_at=observed,
+            kind=Kind.WORKLOAD,
+            name="web-1",
+            detail="container app in namespace test",
+            online=True,
+            last_seen=seen,
+            image_digest="sha256:" + "a1b2c3d4" * 8,
+            parent_ref="TEST-RS-UID-0001",
+            parent_name="web",
+            link="https://console.example/workloads/web-1",
+        ),
     ]
 
 
@@ -503,6 +517,10 @@ def test_snapshot_cache_round_trips_all_observation_fields(tmp_path):
         reason="cached reading; awaiting live poll",
     )
     assert isinstance(restored.observations[0].macs, tuple)
+    assert restored.observations[2].image_digest == "sha256:" + "a1b2c3d4" * 8
+    assert restored.observations[2].parent_ref == "TEST-RS-UID-0001"
+    assert restored.observations[2].parent_name == "web"
+    assert restored.observations[2].kind is Kind.WORKLOAD
     assert restored.observations[0].updates_critical == 0
     assert restored.observations[0].updates_other is None
 

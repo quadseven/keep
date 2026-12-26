@@ -1,8 +1,9 @@
-"""Kubernetes: cluster nodes and their readiness state."""
+"""Kubernetes: cluster nodes and their running workloads."""
 
 from __future__ import annotations
 
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlencode, urlparse
@@ -14,6 +15,9 @@ from keep.net import fetch_json
 
 MAX_PAGES = 100
 MAX_NODES = 10_000
+MAX_PODS = 10_000
+MAX_WORKLOADS = 20_000
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 def _validate_base_url(base_url: str) -> None:
@@ -79,7 +83,12 @@ def _ready_state(status: dict[str, Any]) -> tuple[bool | None, datetime | None]:
     if ready is None:
         return None, None
     online = {"True": True, "False": False}.get(text(ready.get("status")) or "")
-    return online, _iso_datetime(ready.get("lastHeartbeatTime"))
+    # Nodes report a heartbeat; pod readiness carries a transition time, so
+    # either field counts as the last time the condition was true on the wire.
+    seen = _iso_datetime(ready.get("lastHeartbeatTime")) or _iso_datetime(
+        ready.get("lastTransitionTime")
+    )
+    return online, seen
 
 
 def _node_info(status: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -99,6 +108,48 @@ def _node_info(status: dict[str, Any]) -> tuple[str | None, str | None]:
         if part
     ]
     return machine_id, ", ".join(parts) or None
+
+
+def _image_digest(value: Any) -> str | None:
+    """The sha256 digest inside an imageID string, or None when absent."""
+    raw = text(value)
+    if raw is None:
+        return None
+    found = _DIGEST.search(raw)
+    return found.group(0) if found else None
+
+
+def _dict_list(value: Any, what: str) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise SourceError(f"malformed payload: {what}")
+    return value
+
+
+def _parent(metadata: dict[str, Any]) -> tuple[str | None, str | None]:
+    """The controlling owner's reference, or None when the source names none."""
+    owners = _dict_list(metadata.get("ownerReferences"), "ownerReferences")
+    controller = next((owner for owner in owners if owner.get("controller") is True), None)
+    chosen = controller or (owners[0] if owners else None)
+    if chosen is None:
+        return None, None
+    return text(chosen.get("uid")) or None, text(chosen.get("name")) or None
+
+
+def _pod_containers(pod: dict[str, Any], status: dict[str, Any]) -> list[tuple[str, str | None]]:
+    """Container names and image digests. A container the runtime has not
+    started yet carries no digest, which stays unknown, never zero."""
+    statuses = _dict_list(status.get("containerStatuses"), "containerStatuses")
+    if statuses:
+        return [(required(item, "name"), _image_digest(item.get("imageID"))) for item in statuses]
+    spec = pod.get("spec")
+    if spec is None:
+        spec = {}
+    if not isinstance(spec, dict):
+        raise SourceError("malformed payload: spec")
+    declared = _dict_list(spec.get("containers"), "containers")
+    return [(required(item, "name"), None) for item in declared]
 
 
 class KubernetesCollector:
@@ -133,12 +184,12 @@ class KubernetesCollector:
             "Accept": "application/json",
         }
 
-    def _nodes(self) -> list[dict[str, Any]]:
+    def _paged(self, path: str, *, cap: int, message: str) -> list[dict[str, Any]]:
         _validate_base_url(self.base_url)
         collected: list[dict[str, Any]] = []
         token: str | None = None
         for _ in range(MAX_PAGES):
-            url = f"{self.base_url}/api/v1/nodes"
+            url = f"{self.base_url}{path}"
             if token is not None:
                 try:
                     query = urlencode({"continue": token})
@@ -150,13 +201,19 @@ class KubernetesCollector:
                 url = f"{url}?{query}"
             document = self.fetch(url, headers=self._headers(), trust_pem=self.cert_pem)
             page_items = _items(document)
-            if len(collected) + len(page_items) > MAX_NODES:
-                raise SourceError("too many nodes")
+            if len(collected) + len(page_items) > cap:
+                raise SourceError(message)
             collected.extend(page_items)
             token = _continue_token(document)
             if token is None:
                 return collected
         raise SourceError("too many pages")
+
+    def _nodes(self) -> list[dict[str, Any]]:
+        return self._paged("/api/v1/nodes", cap=MAX_NODES, message="too many nodes")
+
+    def _pods(self) -> list[dict[str, Any]]:
+        return self._paged("/api/v1/pods", cap=MAX_PODS, message="too many pods")
 
     def _observation(self, item: dict[str, Any], now: datetime) -> Observation:
         metadata = item.get("metadata")
@@ -183,8 +240,7 @@ class KubernetesCollector:
             last_seen=last_seen,
         )
 
-    def collect(self) -> list[Observation]:
-        now = datetime.now(UTC)
+    def _node_observations(self, now: datetime) -> list[Observation]:
         observations: list[Observation] = []
         seen: set[str] = set()
         for item in self._nodes():
@@ -196,3 +252,68 @@ class KubernetesCollector:
             seen.add(observation.name)
             observations.append(observation)
         return observations
+
+    def _workload_observations(
+        self, pod: dict[str, Any], now: datetime, seen: set[str]
+    ) -> list[Observation]:
+        """One observation per container of one pod.
+
+        The pod UID keeps a recreated instance with the same label separate,
+        and no workload observation carries join keys, so replicas of one
+        image never merge.
+        """
+        metadata = pod.get("metadata")
+        if not isinstance(metadata, dict):
+            raise SourceError("malformed payload: metadata")
+        name = required(metadata, "name")
+        namespace = required(metadata, "namespace")
+        uid = text(metadata.get("uid"))
+        identity = uid or f"{namespace}/{name}"
+        if identity in seen:
+            raise SourceError("malformed payload: duplicate pod")
+        seen.add(identity)
+        status = pod.get("status")
+        if status is None:
+            status = {}
+        elif not isinstance(status, dict):
+            raise SourceError("malformed payload: status")
+        online, last_seen = _ready_state(status)
+        parent_ref, parent_name = _parent(metadata)
+        if parent_ref is None and parent_name is None:
+            parent_ref, parent_name = uid, name
+        detail = f"container {{}} in namespace {namespace}"
+        observations: list[Observation] = []
+        seen_containers: set[str] = set()
+        for container_name, digest in _pod_containers(pod, status):
+            if container_name in seen_containers:
+                raise SourceError("malformed payload: duplicate container")
+            seen_containers.add(container_name)
+            observations.append(
+                Observation(
+                    source=self.name,
+                    ref=f"{identity}:{container_name}",
+                    observed_at=now,
+                    kind=Kind.WORKLOAD,
+                    name=name,
+                    detail=detail.format(container_name),
+                    online=online,
+                    last_seen=last_seen,
+                    image_digest=digest,
+                    parent_ref=parent_ref,
+                    parent_name=parent_name,
+                )
+            )
+        return observations
+
+    def _pod_observations(self, now: datetime) -> list[Observation]:
+        observations: list[Observation] = []
+        seen: set[str] = set()
+        for pod in self._pods():
+            observations.extend(self._workload_observations(pod, now, seen))
+            if len(observations) > MAX_WORKLOADS:
+                raise SourceError("too many workloads")
+        return observations
+
+    def collect(self) -> list[Observation]:
+        now = datetime.now(UTC)
+        return [*self._node_observations(now), *self._pod_observations(now)]

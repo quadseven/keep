@@ -391,3 +391,16 @@ def test_malformed_resource_fails_before_fetching_apt_updates():
     with pytest.raises(SourceError, match="malformed payload: name"):
         collector(fetch).collect()
     assert not any("/apt/update" in url for url in seen_urls)
+
+
+def test_a_guest_traces_to_its_node_as_parent():
+    vm, ct = collector(api(resources=[qemu_resource(), lxc_resource()])).collect()
+    for guest in (vm, ct):
+        assert guest.parent_name == "pve-1.example.com"
+        assert guest.parent_ref == "nodes/pve-1.example.com"
+
+
+def test_a_node_has_no_parent():
+    [entry] = collector(api(resources=[node_resource()])).collect()
+    assert entry.parent_ref is None
+    assert entry.parent_name is None

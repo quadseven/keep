@@ -392,6 +392,11 @@ def relative_age_valid_until(moment: datetime, now: datetime) -> datetime:
     return moment + timedelta(seconds=next_seconds)
 
 
+def unavailable_label(kind: Kind) -> str:
+    """A workload that fails its readiness is unready, not offline."""
+    return "Unready" if kind is Kind.WORKLOAD else "Offline"
+
+
 def _findings(observation: Observation, now: datetime) -> list[Finding]:
     o = observation
     found: list[Finding] = []
@@ -412,7 +417,9 @@ def _findings(observation: Observation, now: datetime) -> list[Finding]:
         )
     if o.online is False:
         when = f", last seen {relative_age(o.last_seen, now)}" if o.last_seen else ""
-        found.append(Finding(Severity.HIGH, "offline", f"Offline{when}", o.link))
+        found.append(
+            Finding(Severity.HIGH, "offline", f"{unavailable_label(o.kind)}{when}", o.link)
+        )
     if o.updates_critical:
         found.append(
             Finding(
@@ -452,6 +459,14 @@ def _gaps(observation: Observation, record: SourceRecord) -> list[str]:
                 gaps.append(f"{o.source} did not report {label}")
     if o.kind is Kind.NETWORK_DEVICE and o.firmware_pending is None:
         gaps.append(f"{o.source} did not report firmware state")
+    if o.kind is Kind.WORKLOAD:
+        # A ready workload with no scan evidence is not a clean workload.
+        if o.vulns_critical is None:
+            gaps.append(f"{o.source} did not report critical vulnerabilities")
+        if o.vulns_other is None:
+            gaps.append(f"{o.source} did not report other vulnerabilities")
+        if o.image_digest is None:
+            gaps.append(f"{o.source} did not report the image digest")
     return gaps
 
 

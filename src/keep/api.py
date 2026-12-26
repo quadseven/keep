@@ -49,6 +49,9 @@ def _reading(o: Observation) -> dict[str, Any]:
         "reboot_required": o.reboot_required,
         "firmware_pending": o.firmware_pending,
         "firmware_target": o.firmware_target,
+        "image_digest": o.image_digest,
+        "parent_ref": o.parent_ref,
+        "parent_name": o.parent_name,
         "link": o.link,
     }
 

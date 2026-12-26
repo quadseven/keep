@@ -105,6 +105,9 @@ def _serialize_observation(obs: Observation) -> dict[str, Any]:
         "reboot_required": obs.reboot_required,
         "firmware_pending": obs.firmware_pending,
         "firmware_target": obs.firmware_target,
+        "image_digest": obs.image_digest,
+        "parent_ref": obs.parent_ref,
+        "parent_name": obs.parent_name,
         "link": obs.link,
     }
 
@@ -138,6 +141,9 @@ def _deserialize_observation(raw: Any, expected_source: str) -> Observation:
         reboot_required=_opt_bool(raw, "reboot_required"),
         firmware_pending=_opt_bool(raw, "firmware_pending"),
         firmware_target=_opt_str(raw, "firmware_target"),
+        image_digest=_opt_str(raw, "image_digest"),
+        parent_ref=_opt_str(raw, "parent_ref"),
+        parent_name=_opt_str(raw, "parent_name"),
         link=_opt_str(raw, "link"),
     )
 

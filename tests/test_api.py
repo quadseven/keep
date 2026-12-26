@@ -380,3 +380,39 @@ def test_security_serializer_encodes_finding_severities_as_lowercase_strings():
         "low",
     ]
     assert device["unknown"] == ["TEST-SOURCE-A did not report other updates"]
+
+
+def test_a_workload_reading_exposes_digest_and_parent_only():
+    workload = obs(
+        "TEST-WEB",
+        ref="TEST-POD-UID-0001:app",
+        kind=Kind.WORKLOAD,
+        detail="container app in namespace test",
+        image_digest="sha256:" + "a1b2c3d4" * 8,
+        parent_ref="TEST-RS-UID-0001",
+        parent_name="web",
+        online=False,
+        updates_critical=None,
+        updates_other=None,
+        vulns_critical=None,
+        vulns_other=None,
+        reboot_required=None,
+        link=None,
+    )
+    devices = client([ok_record(workload)]).get("/api/v1/devices", headers=HEADERS).json()
+    reading = devices["devices"][0]["readings"][0]
+    assert reading["kind"] == "workload"
+    assert reading["image_digest"] == "sha256:" + "a1b2c3d4" * 8
+    assert reading["parent_ref"] == "TEST-RS-UID-0001"
+    assert reading["parent_name"] == "web"
+    assert reading["updates_critical"] is None
+    assert reading["vulns_critical"] is None
+    assert devices["devices"][0]["status"] == "attention"
+
+
+def test_a_computer_reading_leaves_workload_fields_null():
+    response = client([ok_record(obs("TEST-HOST"))]).get("/api/v1/devices", headers=HEADERS)
+    reading = response.json()["devices"][0]["readings"][0]
+    assert reading["image_digest"] is None
+    assert reading["parent_ref"] is None
+    assert reading["parent_name"] is None
