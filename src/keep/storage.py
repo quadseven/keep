@@ -35,8 +35,7 @@ def _next_episodes(db: psycopg.Connection, attempt: SourceRecord) -> Jsonb | Non
         """,
         (attempt.name, attempt.name),
     ).fetchone()
-    if previous is None:
-        raise ValueError("missing poll history summary")
+    # Scalar subqueries yield (None, None) for the first poll.
     last, batch = previous
     clocks = advance(_episodes(batch), last, attempt.last_attempt, attempt.observations)
     return Jsonb(
