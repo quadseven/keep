@@ -84,4 +84,4 @@ reverse_proxy http://keep.example.internal:8080 {
 
 - Network reach from Keep to each source. The local UniFi API needs a route to the console.
 - An Action1 API credential, and a UniFi Network API key. Keep only sends read requests apart from the Action1 token exchange, but neither vendor's key is restricted to reads by this app, so scope them as tightly as your plan allows.
-- This repository has no CI of its own yet. Tests and lint run by hand.
+- Pull requests run the lint and the tests in `.github/workflows/check.yml`.

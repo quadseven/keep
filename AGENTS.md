@@ -146,7 +146,7 @@ Keep collects inventory, versions, update counts, health and vulnerability data 
 
 ## Current state
 
-The walking skeleton from #14: a FastAPI app under `src/keep/` that reads Action1 and UniFi and shows one worst-first page behind Tailscale identity. Readings live in memory. Postgres, scheduled Jobs, antivirus and the other sources are not built yet. Issue #1 is the open map toward the full spec; issues #2 to #9 hold the closed decisions. Read them before proposing a design.
+A FastAPI app under `src/keep/` with one worst-first page, a Security page and a read-only JSON API behind Tailscale identity. It has six collectors in `src/keep/collectors/`: Action1, UniFi, Proxmox VE, Tailscale, Kubernetes and Beszel. Device readings live in memory; the Security page reads a SQLite file made from `security.sql`, opened read-only. Postgres, device history, scheduled Jobs and antivirus are not built yet. Issue #1 is the open map toward the full spec; issues #2 to #9 hold the closed decisions. Read them before proposing a design.
 
 ## Commands
 
@@ -161,8 +161,8 @@ The walking skeleton from #14: a FastAPI app under `src/keep/` that reads Action
 - `.grug.yaml` is read from the base commit, so an edit applies only after merge.
 - Every external call goes through `keep.net.fetch_json`, which holds the timeouts, the TLS rules and the fixed failure reasons. A collector never opens its own connection.
 - `requirements.txt` is what a deployment installs, by hash. Change it with `pyproject.toml`, in the same PR.
-- With no workflows, no leak scan runs on PRs. Before pushing, run `.github/scripts/check_private_leaks.py` from `quadseven/infra-public` with `--text-file <file>` on each changed file and on the PR body, and with `--deny-list-ssm <parameter>`, where the parameter names the private deny-list. Without that flag the scan checks shapes only and still reports clean.
-- Agent Apps cannot push `.github/workflows` changes, so adding CI or the docs-sync caller needs a person.
+- No leak scan runs on PRs: `check.yml` runs the lint and the tests only. Before pushing, run `.github/scripts/check_private_leaks.py` from `quadseven/infra-public` with `--text-file <file>` on each changed file and on the PR body, and with `--deny-list-ssm <parameter>`, where the parameter names the private deny-list. Without that flag the scan checks shapes only and still reports clean.
+- Not every agent App may push `.github/workflows` changes; read the push error before you hand the change off.
 - No docs-sync workflow runs here. The text above the marker in `AGENTS.md` and `CLAUDE.md` matches the shared template today, but nothing keeps it so. Do not edit it by hand.
 
 ## No deployment data in git
@@ -200,9 +200,9 @@ AI brains work this repo beside the operator. No brain outranks another. **Loom 
 
 **Labels.** No state labels. `wayfinder:*` marks the spec tickets. This repo has no `needs:*` label. To ask a person, comment on the ticket with one exact question.
 
-**CI and required checks.** Read them live: `gh api repos/quadseven/keep/rules/branches/main`. The ruleset requires a PR, `Grug - Chief`, `Grug - Elder` and `Grug - Guard`. All three come from the `grug` App, not from workflows. Issue #10 records Elder and Guard blocking in the App's repo config, which lives outside this repo.
+**CI and required checks.** Read them live: `gh api repos/quadseven/keep/rules/branches/main`. The ruleset requires a PR, `Grug - Chief` and `Grug - Elder` (read live on 2026-12-26). `Grug - Guard`, CodeQL and `test` from `check.yml` also run on every PR. `test` is not required, so a red one does not block the merge button: look at it yourself. Issue #10 records Elder and Guard blocking in the App's repo config, which lives outside this repo.
 
-- No workflow, leak scan, trust gate or close-completeness guard runs here. Any CI added later takes shared workflows from `quadseven/infra-public`, pinned by full SHA.
+- The one workflow is `check.yml`: `uv sync --locked`, both ruff commands and `pytest`. No leak scan, trust gate or close-completeness guard runs here. Any CI added later takes shared workflows from `quadseven/infra-public`, pinned by full SHA.
 - Bare `#N` means this repo. Avoid refs of the form `name#N` or `owner/name#N` to other repos.
 
 **`grug`.** The bot is `grug-tribe[bot]`, driven by slash commands in a PR comment. Its handle takes no at-sign.
