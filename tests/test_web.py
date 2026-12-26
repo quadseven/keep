@@ -1938,6 +1938,23 @@ def test_restart_restores_complete_pages_times_findings_and_owner(store, securit
     assert owned["name"] == "TEST-FIRST"
 
 
+def _assert_failed_attempt(client):
+    [source] = client.get("/api/v1/sources", headers=HEADERS).json()["sources"]
+    assert source["state"] == "failed" and source["reason"] == "partial response"
+    assert source["last_attempt"] > source["last_success"]
+    page = client.get("/", headers=HEADERS).text
+    assert "partial response" in page and "TEST-PARTIAL" not in page
+    assert datetime.fromisoformat(source["last_attempt"]).strftime("%Y-%m-%dT%H:%M:%SZ") in page
+
+
+def _assert_stale_devices(client, before):
+    devices = client.get("/api/v1/devices", headers=HEADERS).json()["devices"]
+    assert [d["readings"] for d in devices] == [d["readings"] for d in before["devices"]]
+    assert all(any("stale" in gap for gap in d["unknown"]) for d in devices)
+    first = next(d for d in devices if d["name"] == "TEST-FIRST")
+    assert first["readings"][0]["updates_critical"] is None
+
+
 def test_short_second_page_preserves_unknown_and_marks_previous_batch_stale(store):
     reader = Runner([_pages()], 60, store=store)
     web = _client_with_runner(reader)
@@ -1945,18 +1962,11 @@ def test_short_second_page_preserves_unknown_and_marks_previous_batch_stale(stor
     before = web.get("/api/v1/devices", headers=HEADERS).json()
     Runner([_pages(partial=True)], 60, store=store).collect_once()
     # An already running reader must invalidate its cached view too.
-    for client in (web, _client_with_runner(Runner([_pages()], 60, store=store))):
-        [source] = client.get("/api/v1/sources", headers=HEADERS).json()["sources"]
-        assert source["state"] == "failed" and source["reason"] == "partial response"
-        assert source["last_attempt"] > source["last_success"]
-        page = client.get("/", headers=HEADERS).text
-        assert "partial response" in page and "TEST-PARTIAL" not in page
-        assert datetime.fromisoformat(source["last_attempt"]).strftime("%Y-%m-%dT%H:%M:%SZ") in page
-        devices = client.get("/api/v1/devices", headers=HEADERS).json()["devices"]
-        assert [d["readings"] for d in devices] == [d["readings"] for d in before["devices"]]
-        assert all(any("stale" in gap for gap in d["unknown"]) for d in devices)
-        first = next(d for d in devices if d["name"] == "TEST-FIRST")
-        assert first["readings"][0]["updates_critical"] is None
+    _assert_failed_attempt(web)
+    _assert_stale_devices(web, before)
+    restarted = _client_with_runner(Runner([_pages()], 60, store=store))
+    _assert_failed_attempt(restarted)
+    _assert_stale_devices(restarted, before)
 
 
 def test_replay_and_late_batch_cannot_replace_newer_success(store, inventory_database):
