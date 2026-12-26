@@ -4,6 +4,8 @@ Self-hosted single pane of glass for home tech: inventory, updates, vulnerabilit
 
 Keep is read-only. It reads each source's API, joins the records into devices, and shows one list of what needs attention, worst first. Where a fix exists it links out to it.
 
+Read the [v1 specification and build order](docs/v1.md) for the release decisions and the work still to ship.
+
 ## What works today
 
 - Action1: managed endpoints, missing updates, vulnerability counts, reboot state, online state.
@@ -16,7 +18,7 @@ Keep is read-only. It reads each source's API, joins the records into devices, a
 - A read-only JSON API for agents: `GET /api/v1/devices` and `GET /api/v1/sources`.
 - Sign-in by Tailscale identity.
 
-Device readings live in memory, so a restart clears them until the next collection. Postgres, device history, scheduled Jobs, antivirus and the other planned sources are not built yet.
+The web process polls into memory. A restart clears readings until the next poll. The runner also supports an optional local snapshot for callers that supply a cache path. Restored readings stay stale until a live poll succeeds. Shared history, scheduled collection and antivirus reporting are still planned.
 
 ## How missing data shows up
 
