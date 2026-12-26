@@ -3,12 +3,54 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from keep.model import SourceFailure, SourceRecord, SourceState
+from keep.episodes import Episodes, advance
+from keep.model import SourceFailure, SourceRecord, SourceState, UpdateEpisode
 from keep.runner import FAILURES_KEPT, _deserialize_observation, _serialize_observation
+
+
+def _episodes(batch: list[dict] | None) -> Episodes:
+    return {
+        (item["ref"], item["metric"]): UpdateEpisode(
+            item["target"], item["seconds"], datetime.fromisoformat(item["confirmed_at"])
+        )
+        for item in batch or []
+    }
+
+
+def _next_episodes(db: psycopg.Connection, attempt: SourceRecord) -> Jsonb | None:
+    if attempt.state is not SourceState.OK or attempt.last_attempt is None:
+        return None
+    previous = db.execute(
+        """
+        SELECT (SELECT started_at FROM source_attempt WHERE source = %s
+                ORDER BY started_at DESC LIMIT 1), (
+            SELECT episodes FROM source_attempt WHERE source = %s AND state = 'ok'
+            ORDER BY started_at DESC LIMIT 1
+        )
+        """,
+        (attempt.name, attempt.name),
+    ).fetchone()
+    if previous is None:
+        raise ValueError("missing poll history summary")
+    last, batch = previous
+    clocks = advance(_episodes(batch), last, attempt.last_attempt, attempt.observations)
+    return Jsonb(
+        [
+            {
+                "ref": ref,
+                "metric": metric,
+                "target": clock.target,
+                "seconds": clock.seconds,
+                "confirmed_at": clock.confirmed_at.isoformat(),
+            }
+            for (ref, metric), clock in clocks.items()
+        ]
+    )
 
 
 class ReadingStore:
@@ -34,8 +76,9 @@ class ReadingStore:
             db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (attempt.name,))
             db.execute(
                 """
-                INSERT INTO source_attempt (source, started_at, state, reason, observations)
-                SELECT %s, %s, %s, %s, %s
+                INSERT INTO source_attempt (source, started_at, state, reason,
+                                            observations, episodes)
+                SELECT %s, %s, %s, %s, %s, %s
                 WHERE NOT EXISTS (
                     SELECT 1 FROM source_attempt WHERE source = %s AND started_at >= %s
                 )
@@ -47,9 +90,35 @@ class ReadingStore:
                     attempt.state.value,
                     attempt.reason,
                     batch,
+                    _next_episodes(db, attempt),
                     attempt.name,
                     attempt.last_attempt,
                 ),
+            )
+
+    def prune(self, now: datetime) -> None:
+        """Keep recent detail, one good batch per UTC day and the two live pointers."""
+        utc = now.astimezone(UTC)
+        with self._connect() as db:
+            db.execute(
+                """
+                WITH ranked AS (
+                    SELECT source, started_at,
+                        max(started_at) OVER (PARTITION BY source) AS latest,
+                        max(started_at) FILTER (WHERE state = 'ok')
+                            OVER (PARTITION BY source) AS last_good,
+                        max(started_at) FILTER (WHERE state = 'ok')
+                            OVER (PARTITION BY source, started_at::date) AS daily
+                    FROM source_attempt
+                )
+                DELETE FROM source_attempt a USING ranked r
+                WHERE a.source = r.source AND a.started_at = r.started_at
+                    AND r.started_at <= %s
+                    AND r.started_at <> r.latest
+                    AND r.started_at IS DISTINCT FROM r.last_good
+                    AND (r.started_at::date <= %s OR r.started_at IS DISTINCT FROM r.daily)
+                """,
+                (utc - timedelta(days=30), utc.date() - timedelta(days=90)),
             )
 
     def read(self, names: Iterable[str]) -> tuple[dict[str, SourceRecord], list[SourceFailure]]:
@@ -59,20 +128,21 @@ class ReadingStore:
             db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             rows = db.execute(
                 """
-                SELECT s.name, a.state, a.reason, a.started_at, good.started_at, good.observations
+                SELECT s.name, a.state, a.reason, a.started_at,
+                       good.started_at, good.observations, good.episodes
                 FROM unnest(%s::text[]) AS s(name)
                 CROSS JOIN LATERAL (
                     SELECT state, reason, started_at FROM source_attempt
                     WHERE source = s.name ORDER BY started_at DESC LIMIT 1
                 ) a
                 LEFT JOIN LATERAL (
-                    SELECT started_at, observations FROM source_attempt
+                    SELECT started_at, observations, episodes FROM source_attempt
                     WHERE source = s.name AND state = 'ok' ORDER BY started_at DESC LIMIT 1
                 ) good ON true
                 """,
                 (list(records),),
             )
-            for name, state, reason, attempted, succeeded, batch in rows:
+            for name, state, reason, attempted, succeeded, batch, clocks in rows:
                 records[name] = SourceRecord(
                     name,
                     SourceState(state),
@@ -80,6 +150,7 @@ class ReadingStore:
                     attempted,
                     succeeded,
                     [_deserialize_observation(item, name) for item in batch or []],
+                    _episodes(clocks),
                 )
             failures = db.execute(
                 """

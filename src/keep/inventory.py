@@ -30,6 +30,8 @@ class Finding:
     kind: str
     summary: str
     link: str | None = None
+    days_behind: int | None = None
+    stale: bool = False
 
 
 @dataclass(frozen=True)
@@ -392,7 +394,16 @@ def relative_age_valid_until(moment: datetime, now: datetime) -> datetime:
     return moment + timedelta(seconds=next_seconds)
 
 
-def _findings(observation: Observation, now: datetime) -> list[Finding]:
+def _pending_update(
+    record: SourceRecord, item: Observation, metric: str, severity: Severity, summary: str
+) -> Finding:
+    episode = record.episodes.get((item.ref, metric))
+    days = int(episode.seconds // 86400) if episode else None
+    kind = "firmware" if metric == "firmware_pending" else "updates"
+    return Finding(severity, kind, summary, item.link, days, record.state is not SourceState.OK)
+
+
+def _findings(observation: Observation, record: SourceRecord, now: datetime) -> list[Finding]:
     o = observation
     found: list[Finding] = []
     if o.vulns_critical:
@@ -415,18 +426,30 @@ def _findings(observation: Observation, now: datetime) -> list[Finding]:
         found.append(Finding(Severity.HIGH, "offline", f"Offline{when}", o.link))
     if o.updates_critical:
         found.append(
-            Finding(
-                Severity.HIGH, "updates", f"{o.updates_critical} critical updates missing", o.link
+            _pending_update(
+                record,
+                o,
+                "updates_critical",
+                Severity.HIGH,
+                f"{o.updates_critical} critical updates missing",
             )
         )
     if o.updates_other:
         found.append(
-            Finding(Severity.MEDIUM, "updates", f"{o.updates_other} other updates missing", o.link)
+            _pending_update(
+                record,
+                o,
+                "updates_other",
+                Severity.MEDIUM,
+                f"{o.updates_other} other updates missing",
+            )
         )
     if o.firmware_pending:
         target = f": {o.firmware_target}" if o.firmware_target else ""
         found.append(
-            Finding(Severity.MEDIUM, "firmware", f"Firmware update available{target}", o.link)
+            _pending_update(
+                record, o, "firmware_pending", Severity.MEDIUM, f"Firmware update available{target}"
+            )
         )
     if o.reboot_required:
         found.append(Finding(Severity.LOW, "reboot", "Reboot required", o.link))
@@ -608,7 +631,7 @@ def _device(
 ) -> Device:
     if len(group) == 1:
         observation = group[0]
-        findings = _findings(observation, now)
+        findings = _findings(observation, by_source[observation.source], now)
         if len(findings) > 1:
             findings.sort(key=_finding_key)
         return Device(
@@ -625,7 +648,7 @@ def _device(
     findings = []
     gaps: list[str] = []
     for observation in ordered:
-        findings.extend(_findings(observation, now))
+        findings.extend(_findings(observation, by_source[observation.source], now))
         gaps.extend(_gaps(observation, by_source[observation.source]))
     if len(findings) > 1:
         findings.sort(key=_finding_key)

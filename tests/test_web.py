@@ -2038,3 +2038,142 @@ def test_first_failure_then_empty_success_keeps_failure_history(store):
     [record], [failure] = Runner([_pages()], 60, store=store).snapshot()
     assert record.reason is None and record.observations == []
     assert failure.reason == "partial response" and failure.at < record.last_success
+
+
+def _poll(store, at, count=1, **fields):
+    # Synthetic start times also fix the evidence clock, independent of request time.
+    item = obs("TEST-PENDING", observed_at=at, updates_critical=count, **fields)
+    store.publish(
+        SourceRecord(
+            item.source, SourceState.OK, last_attempt=at, last_success=at, observations=[item]
+        )
+    )
+
+
+def _update_finding(web):
+    [device] = web.get("/api/v1/devices", headers=HEADERS).json()["devices"]
+    return next(f for f in device["findings"] if f["kind"] == "updates")
+
+
+@pytest.mark.parametrize(("hours", "days"), [(23, 0), (24, 1)])
+def test_confirmed_days_on_page_and_api(store, hours, days):
+    # Whole elapsed 24-hour periods, even across a calendar boundary.
+    _poll(store, NOW)
+    _poll(store, NOW + timedelta(hours=hours))
+    web = _client_with_runner(Runner([_pages()], 60, store=store))
+    assert _update_finding(web)["days_behind"] == days
+    label = "0 days behind" if days == 0 else "1 day behind"
+    assert label in web.get("/", headers=HEADERS).text
+
+
+def test_outage_freezes_age_and_clean_read_resets_it(store):
+    _poll(store, NOW)
+    _poll(store, NOW + timedelta(days=2))
+    web = _client_with_runner(Runner([_pages()], 60, store=store))
+    store.publish(SourceRecord("Action1", SourceState.FAILED, "timeout", NOW + timedelta(days=5)))
+    # Only the first two days have been confirmed. A failure is not a fix.
+    finding = _update_finding(web)
+    assert finding["days_behind"] == 2 and finding["stale"] is True
+    assert "2 days behind (stale)" in web.get("/", headers=HEADERS).text
+    _poll(store, NOW + timedelta(days=6))
+    assert _update_finding(web)["days_behind"] == 2
+    _poll(store, NOW + timedelta(days=7), 0)
+    [device] = web.get("/api/v1/devices", headers=HEADERS).json()["devices"]
+    assert all(f["kind"] != "updates" for f in device["findings"])
+    _poll(store, NOW + timedelta(days=8))
+    assert _update_finding(web)["days_behind"] == 0
+    assert "0 days behind" in web.get("/", headers=HEADERS).text
+
+
+def test_update_categories_do_not_share_age_and_unknown_is_not_a_fix():
+    runner = Runner([_pages()], 60)
+    web = _client_with_runner(runner)
+
+    def collect(day, count, target, other):
+        at = NOW + timedelta(days=day)
+        item = obs(
+            "TEST-CLOCK",
+            observed_at=at,
+            updates_critical=count,
+            updates_other=other,
+            firmware_pending=True,
+            firmware_target=target,
+        )
+        runner._publish(
+            SourceRecord(
+                item.source, SourceState.OK, last_attempt=at, last_success=at, observations=[item]
+            )
+        )
+
+    # A gap pauses critical updates. Other updates begin later, and a new
+    # firmware target starts a new episode even though the flag stays true.
+    collect(0, 1, "TEST-A", 0)
+    collect(2, 1, "TEST-A", 0)
+    collect(3, None, "TEST-A", 1)
+    collect(4, 1, "TEST-B", 1)
+    [device] = web.get("/api/v1/devices", headers=HEADERS).json()["devices"]
+    ages = {
+        f["kind"] + f["severity"]: f["days_behind"]
+        for f in device["findings"]
+        if f["kind"] in {"updates", "firmware"}
+    }
+    assert ages == {"updateshigh": 2, "updatesmedium": 1, "firmwaremedium": 0}
+
+
+def test_cleanup_keeps_daily_and_last_good_and_open_age(store, inventory_database):
+    import psycopg
+
+    def attempts():
+        with psycopg.connect(inventory_database) as db:
+            return db.execute(
+                "SELECT started_at, reason FROM source_attempt ORDER BY started_at"
+            ).fetchall()
+
+    # Anchor at midnight. Keep the last complete poll of each of 90 UTC dates,
+    # and all detail strictly newer than the 30-day cutoff.
+    day = timedelta(days=1)
+    hour = timedelta(hours=1)
+    for age in (120, 91, 90, 89, 30, 29):
+        _poll(store, NOW - age * day)
+        _poll(store, NOW - age * day + hour)
+    recent = NOW - 29 * day + 2 * hour
+    store.publish(SourceRecord("Action1", SourceState.FAILED, "timeout", recent))
+    store.prune(NOW)
+    expected = [
+        (NOW - 89 * day + hour, None),
+        (NOW - 30 * day + hour, None),
+        (NOW - 29 * day, None),
+        (NOW - 29 * day + hour, None),
+        (recent, "timeout"),
+    ]
+    assert attempts() == expected
+    store.prune(NOW)
+    assert attempts() == expected
+    web = _client_with_runner(Runner([_pages()], 60, store=store))
+    # First confirmation was 120 days ago and the newest was 29 days ago plus an hour.
+    assert _update_finding(web)["days_behind"] == 91
+    store.prune(NOW + 100 * day)
+    [record], _ = Runner([_pages()], 60, store=store).snapshot()
+    assert record.last_success == NOW - 29 * day + hour and record.state is SourceState.FAILED
+    assert _update_finding(web)["days_behind"] == 91
+
+
+def test_daily_cleanup_retries_after_storage_error(store, monkeypatch, caplog):
+    import psycopg
+
+    from test_runner import StepStopEvent
+
+    attempts = []
+
+    def prune(at):
+        attempts.append(at)
+        if len(attempts) == 1:
+            raise psycopg.OperationalError("TEST-DETAIL")
+
+    runner = Runner([], 60, store=store)
+    monkeypatch.setattr(store, "prune", prune)
+    runner.stop = StepStopEvent(3)
+    runner._loop()
+    # A failed pass must be retried. A successful day needs no third cleanup.
+    assert len(attempts) == 2 and "TEST-DETAIL" not in caplog.text
+    assert "inventory_cleanup_failed" in caplog.text

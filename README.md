@@ -24,7 +24,15 @@ Use a dedicated PostgreSQL database. Apply [the inventory schema](src/keep/inven
 
 Each configured process still polls its sources. Use a single polling process and synchronized clocks. A source and its UTC poll start time identify an attempt. Keep publishes the whole list in one transaction, including a successful empty list. It ignores repeats and older attempts. Readers load the latest attempt and the last complete result together. A failed poll preserves earlier observations, flags them as stale and records a safe reason. A rejected write shows a storage failure in the writer until a later commit. Other processes can see only committed attempts.
 
-The database retains poll history. Plan space for one full batch per successful source poll. The page shows up to 200 recent failures. The separate Security database still owns person links, which match the restored source and reference.
+Apply the schema again before upgrading an existing inventory database. The polling process needs delete permission on `source_attempt` for retention. After the first poll of each UTC day it keeps 30 days of detail, the last successful snapshot per UTC date for 90 dates including today, and each source's latest attempt and last successful batch regardless of age. Failure details remain for 30 days and the latest failure stays visible while it describes the current outage. The page shows up to 200 recent failures.
+
+### Confirmed update age
+
+A pending update shows whole 24-hour periods confirmed by readings. The findings in both device APIs include `days_behind` and `stale`. Each source tracks a device by its reference and tracks critical and other update counts separately. Count-only reports measure a continuing backlog in that category. A changed firmware target starts a new clock. A clean count or a cleared firmware flag ends its clock.
+
+A failed or missing reading pauses confirmation. The next positive poll resumes from the frozen value. Reloading the page does not add time. Inventory stored before this upgrade has unknown age until tracking starts. Memory-only runs track within the process lifetime.
+
+The separate Security database still owns person links, which match the restored source and reference.
 
 ## How missing data shows up
 

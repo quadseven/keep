@@ -18,3 +18,6 @@ CREATE INDEX IF NOT EXISTS source_success ON source_attempt (source, started_at 
     WHERE state = 'ok';
 CREATE INDEX IF NOT EXISTS recent_failure ON source_attempt (started_at DESC)
     WHERE state = 'failed';
+
+-- The last successful row carries forward open clocks even after earlier polls expire.
+ALTER TABLE source_attempt ADD COLUMN IF NOT EXISTS episodes jsonb;
