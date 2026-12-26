@@ -1818,3 +1818,213 @@ def test_load_security_schema_rejects_non_file(tmp_path, monkeypatch):
     monkeypatch.setitem(globals(), "SECURITY_SCHEMA", tmp_path)
     with pytest.raises(ValueError):
         _load_security_schema(tmp_path)
+
+
+def test_from_env_selects_durable_inventory(monkeypatch):
+    _clear_keep_env(monkeypatch)
+    monkeypatch.setenv("KEEP_INVENTORY_DSN", "dbname=inventory_test")
+    _, captured, _ = _capture_from_env(monkeypatch)
+    assert captured["runner"].store is not None
+
+
+def test_read_outage_marks_previous_reading_stale_and_recovery_clears_gap(monkeypatch, caplog):
+    import psycopg
+
+    from keep.storage import ReadingStore
+
+    store = ReadingStore("dbname=inventory_test")
+    read = store.read
+
+    def good_snapshot(names):
+        return {name: ok_record(obs("TEST-GOOD"), name=name) for name in names}, []
+
+    monkeypatch.setattr(store, "read", good_snapshot)
+    runner = Runner([_pages()], 60, store=store)
+    web = _client_with_runner(runner)
+    before = web.get("/api/v1/devices", headers=HEADERS).json()
+
+    def unavailable():
+        raise psycopg.OperationalError("TEST-PRIVATE")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "read", read)
+        patch.setattr(store, "_connect", unavailable)
+        [record], _ = runner.snapshot()
+        assert record.state is SourceState.FAILED
+        assert record.reason == "storage unavailable"
+        assert "stale" in web.get("/", headers=HEADERS).text
+        assert "TEST-PRIVATE" not in caplog.text
+    assert before["devices"][0]["name"] == "TEST-GOOD"
+    assert web.get("/api/v1/devices", headers=HEADERS).json() == before
+
+
+@pytest.fixture(scope="module")
+def inventory_database(tmp_path_factory):
+    """Use only a private, disposable cluster with a local socket."""
+    import shlex
+    import subprocess
+
+    import psycopg
+
+    if not shutil.which("pg_config") or os.name != "posix" or os.getuid() == 0:
+        pytest.skip("requires local database tools and a non-root user")
+    bindir = Path(subprocess.check_output(["pg_config", "--bindir"], text=True, timeout=5).strip())
+    if not (bindir / "initdb").exists():
+        pytest.skip("requires local database server binaries")
+    directory = tmp_path_factory.mktemp("inventory")
+    data = directory / "data"
+    subprocess.run(
+        [bindir / "initdb", "-D", data, "-A", "trust", "--no-locale", "-E", "UTF8"],
+        check=True,
+        timeout=30,
+    )
+    ctl = [bindir / "pg_ctl", "-D", data]
+    subprocess.run(
+        [*ctl, "-l", directory / "log", "-o", f"-h '' -k {shlex.quote(str(directory))}", "start"],
+        check=True,
+        timeout=30,
+    )
+    try:
+        dsn = psycopg.conninfo.make_conninfo(host=str(directory), dbname="postgres")
+        with psycopg.connect(dsn) as db:
+            db.execute(Path("src/keep/inventory.sql").read_text())
+        yield dsn
+    finally:
+        subprocess.run([*ctl, "stop", "-m", "immediate"], check=True, timeout=30)
+
+
+@pytest.fixture
+def store(inventory_database):
+    import psycopg
+
+    from keep.storage import ReadingStore
+
+    with psycopg.connect(inventory_database) as db:
+        db.execute("TRUNCATE source_attempt")
+    return ReadingStore(inventory_database)
+
+
+def _pages(*, partial=False):
+    from test_action1_collector import BASE, FakeApi, collector, endpoint
+
+    first = endpoint(id="TEST-REF-1", name="TEST-FIRST", missing_updates=None)
+    second = endpoint(id="TEST-REF-2", name="TEST-SECOND", MAC=mac(2), serial="TEST-SERIAL-0002")
+    # The incomplete retry changes page one, then ends a record short.
+    if partial:
+        first["name"] = "TEST-PARTIAL"
+    return collector(
+        FakeApi(pages=[([first], f"{BASE}/next"), ([] if partial else [second], None)], total=2)
+    )
+
+
+def test_restart_restores_complete_pages_times_findings_and_owner(store, security_db_with_owner):
+    writer = Runner([_pages()], 60, store=store)
+    writer.collect_once()
+    [saved], _ = writer.snapshot()
+    reader = Runner([_pages()], 60, store=store)
+    web = _client_with_runner(reader, security_db=security_db_with_owner)
+    page = web.get("/", headers=HEADERS).text
+    [source] = web.get("/api/v1/sources", headers=HEADERS).json()["sources"]
+    # Both pages belong to one successful attempt. Only TEST-REF-1 has an owner.
+    assert source["records"] == 2
+    assert source["last_success"] == source["last_attempt"] == saved.last_success.isoformat()
+    assert saved.last_success.strftime("%Y-%m-%dT%H:%M:%SZ") in page
+    devices = web.get("/api/v1/devices", headers=HEADERS).json()["devices"]
+    assert {d["name"] for d in devices} == {"TEST-FIRST", "TEST-SECOND"}
+    assert "1 critical updates missing" in page
+    assert any(f["summary"] == "1 critical updates missing" for d in devices for f in d["findings"])
+    assert "TEST-FIRST" in web.get("/security", headers=HEADERS).text
+    [owned] = web.get("/api/v1/security", headers=HEADERS).json()["people"][0]["devices"]
+    assert owned["name"] == "TEST-FIRST"
+
+
+def test_short_second_page_preserves_unknown_and_marks_previous_batch_stale(store):
+    reader = Runner([_pages()], 60, store=store)
+    web = _client_with_runner(reader)
+    reader.collect_once()
+    before = web.get("/api/v1/devices", headers=HEADERS).json()
+    Runner([_pages(partial=True)], 60, store=store).collect_once()
+    # An already running reader must invalidate its cached view too.
+    for client in (web, _client_with_runner(Runner([_pages()], 60, store=store))):
+        [source] = client.get("/api/v1/sources", headers=HEADERS).json()["sources"]
+        assert source["state"] == "failed" and source["reason"] == "partial response"
+        assert source["last_attempt"] > source["last_success"]
+        page = client.get("/", headers=HEADERS).text
+        assert "partial response" in page and "TEST-PARTIAL" not in page
+        assert datetime.fromisoformat(source["last_attempt"]).strftime("%Y-%m-%dT%H:%M:%SZ") in page
+        devices = client.get("/api/v1/devices", headers=HEADERS).json()["devices"]
+        assert [d["readings"] for d in devices] == [d["readings"] for d in before["devices"]]
+        assert all(any("stale" in gap for gap in d["unknown"]) for d in devices)
+        first = next(d for d in devices if d["name"] == "TEST-FIRST")
+        assert first["readings"][0]["updates_critical"] is None
+
+
+def test_replay_and_late_batch_cannot_replace_newer_success(store, inventory_database):
+    import psycopg
+
+    # The newer poll completes first and is delivered twice.
+    newer = SourceRecord(
+        "Action1",
+        SourceState.OK,
+        last_attempt=NOW,
+        last_success=NOW,
+        observations=[obs("TEST-NEW")],
+    )
+    store.publish(newer)
+    store.publish(newer)
+    old = NOW - timedelta(minutes=1)
+    store.publish(
+        SourceRecord(
+            "Action1",
+            SourceState.OK,
+            last_attempt=old,
+            last_success=old,
+            observations=[obs("TEST-OLD")],
+        )
+    )
+    [record], _ = Runner([_pages()], 60, store=store).snapshot()
+    assert record == newer
+    with psycopg.connect(inventory_database) as db:
+        assert db.execute("SELECT count(*) FROM source_attempt").fetchone() == (1,)
+
+
+def test_write_failure_rolls_back_entire_batch(store, inventory_database, caplog):
+    import psycopg
+
+    runner = Runner([_pages()], 60, store=store)
+    runner.collect_once()
+    [previous], _ = runner.snapshot()
+    # Reject the transaction at commit, after the insert has executed.
+    with psycopg.connect(inventory_database) as db:
+        db.execute("""CREATE FUNCTION reject_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+                      BEGIN RAISE EXCEPTION 'TEST-PRIVATE'; END $$""")
+        db.execute("""CREATE CONSTRAINT TRIGGER reject_batch AFTER INSERT ON source_attempt
+                      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_batch()""")
+    try:
+        runner.collectors = [_SequenceCollector([[obs("TEST-NEW")]])]
+        runner.collect_once()
+        [current], _ = runner.snapshot()
+        assert current.state is SourceState.FAILED and current.reason == "storage unavailable"
+        assert current.observations == previous.observations
+        assert "TEST-PRIVATE" not in caplog.text
+        [restored], _ = Runner([_pages()], 60, store=store).snapshot()
+        assert restored == previous
+    finally:
+        with psycopg.connect(inventory_database) as db:
+            db.execute("DROP FUNCTION reject_batch() CASCADE")
+
+
+def test_first_failure_then_empty_success_keeps_failure_history(store):
+    runner = Runner([_pages(partial=True)], 60, store=store)
+    runner.collect_once()
+    web = _client_with_runner(runner)
+    [source] = web.get("/api/v1/sources", headers=HEADERS).json()["sources"]
+    # A failed first poll has no count. A complete empty poll has exactly zero.
+    assert source["records"] is None and source["last_success"] is None
+    runner.collectors = [_SequenceCollector([[]])]
+    runner.collect_once()
+    [source] = web.get("/api/v1/sources", headers=HEADERS).json()["sources"]
+    assert source["state"] == "ok" and source["records"] == 0
+    [record], [failure] = Runner([_pages()], 60, store=store).snapshot()
+    assert record.reason is None and record.observations == []
+    assert failure.reason == "partial response" and failure.at < record.last_success

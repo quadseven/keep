@@ -16,7 +16,15 @@ Keep is read-only. It reads each source's API, joins the records into devices, a
 - A read-only JSON API for agents: `GET /api/v1/devices` and `GET /api/v1/sources`.
 - Sign-in by Tailscale identity.
 
-Device readings live in memory, so a restart clears them until the next collection. Postgres, device history, scheduled Jobs, antivirus and the other planned sources are not built yet.
+Keep holds readings in memory by default. Set `KEEP_INVENTORY_DSN` to share durable inventory between processes and across restarts.
+
+## Durable inventory
+
+Use a dedicated PostgreSQL database. Apply [the inventory schema](src/keep/inventory.sql) once as the schema owner, then give the app permission to select and insert rows in `source_attempt`. Supply the connection string through the environment at runtime. Keep it private along with the database and backups. Leave the variable empty for memory-only runs.
+
+Each configured process still polls its sources. Use a single polling process and synchronized clocks. A source and its UTC poll start time identify an attempt. Keep publishes the whole list in one transaction, including a successful empty list. It ignores repeats and older attempts. Readers load the latest attempt and the last complete result together. A failed poll preserves earlier observations, flags them as stale and records a safe reason. A rejected write shows a storage failure in the writer until a later commit. Other processes can see only committed attempts.
+
+The database retains poll history. Plan space for one full batch per successful source poll. The page shows up to 200 recent failures. The separate Security database still owns person links, which match the restored source and reference.
 
 ## How missing data shows up
 

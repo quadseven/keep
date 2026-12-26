@@ -160,6 +160,8 @@ def _source(record: SourceRecord, now: datetime) -> str:
     ]
     if record.reason:
         parts.append(f'<div class="meta">{escape(record.reason)}</div>')
+    if record.last_attempt and record.last_attempt != record.last_success:
+        parts.append(f'<div class="meta">Last attempt {_time_age(record.last_attempt, now)}</div>')
     if record.last_success:
         parts.append(
             f'<div class="meta">{devices} records, read {_time_age(record.last_success, now)}</div>'

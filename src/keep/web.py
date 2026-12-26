@@ -27,6 +27,7 @@ from keep.inventory import View, build, relative_age_valid_until
 from keep.model import SourceFailure, SourceRecord
 from keep.page import inventory_page, locked_page, security_page
 from keep.runner import Runner
+from keep.storage import ReadingStore
 
 log = logging.getLogger("keep.web")
 DEFAULT_INTERVAL_SECONDS = 900.0
@@ -349,7 +350,8 @@ def from_env() -> FastAPI:
         ),
     ]
     interval = float(env("KEEP_COLLECT_INTERVAL_SECONDS") or DEFAULT_INTERVAL_SECONDS)
-    runner = Runner(collectors, interval)
+    database = env("KEEP_INVENTORY_DSN")
+    runner = Runner(collectors, interval, store=ReadingStore(database) if database else None)
     runner.start()
     security_path = env("KEEP_SECURITY_DB")
     return create_app(gate, runner, security_db=Path(security_path) if security_path else None)

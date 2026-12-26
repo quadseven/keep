@@ -1,10 +1,4 @@
-"""Runs the collectors and holds the latest reading of each source.
-
-Readings live in memory, with an optional atomic local JSON snapshot cache so
-last-known observations survive restarts while staying fail-closed until a live
-poll succeeds. A failed read keeps the last good observations, which inventory
-marks stale, and records the failure.
-"""
+"""Collect complete source readings and retain the last good batch on failure."""
 
 from __future__ import annotations
 
@@ -21,10 +15,15 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+import psycopg
 
 from keep.collectors import Collector
 from keep.model import Kind, Observation, SourceError, SourceFailure, SourceRecord, SourceState
+
+if TYPE_CHECKING:
+    from keep.storage import ReadingStore
 
 log = logging.getLogger("keep.runner")
 FAILURES_KEPT = 200
@@ -216,6 +215,8 @@ class Runner:
         collectors: Sequence[Collector],
         interval_seconds: float,
         cache_path: Path | None = None,
+        *,
+        store: ReadingStore | None = None,
     ):
         # Zero, negative and nan make Event.wait return at once, so the loop
         # would call every source back to back; inf makes wait raise and stops
@@ -225,6 +226,10 @@ class Runner:
                 "KEEP_COLLECT_INTERVAL_SECONDS must be a finite number of seconds, "
                 f"at least {MIN_INTERVAL_SECONDS:g}"
             )
+        if store is not None and cache_path is not None:
+            raise ValueError("choose one inventory store")
+        self.store = store
+        self._unpublished: dict[str, SourceFailure] = {}
         self.collectors = list(collectors)
         self.interval = interval_seconds
         self.cache_path = Path(cache_path) if cache_path is not None else None
@@ -269,58 +274,109 @@ class Runner:
                     "cache_save_failed path=%s error=%s", self.cache_path, type(error).__name__
                 )
 
+    def _refresh(self) -> None:
+        if self.store is None:
+            return
+        try:
+            records, failures = self.store.read(self.records)
+        except (psycopg.Error, ValueError, TypeError):
+            log.warning("inventory_read_failed")
+            for record in self.records.values():
+                if record.reason != "storage unavailable":
+                    record.state = SourceState.FAILED
+                    record.reason = "storage unavailable"
+                    self.generation += 1
+            return
+        # A rejected transaction cannot record its own failure. Keep that gap
+        # visible in this process until a newer attempt reaches storage.
+        for name, failure in list(self._unpublished.items()):
+            record = records[name]
+            if record.last_attempt is not None and record.last_attempt >= failure.at:
+                del self._unpublished[name]
+                continue
+            record.state = SourceState.FAILED
+            record.last_attempt = failure.at
+            record.reason = failure.reason
+            failures.append(failure)
+        if self._unpublished:
+            failures = sorted(failures, key=lambda failure: failure.at)[-FAILURES_KEPT:]
+        if records != self.records or failures != list(self.failures):
+            self.records = records
+            self.failures = deque(failures, maxlen=FAILURES_KEPT)
+            self.generation += 1
+
     def snapshot(self) -> tuple[list[SourceRecord], list[SourceFailure]]:
-        with self.lock:
-            return [copy(record) for record in self.records.values()], list(self.failures)
+        records, failures, _ = self.snapshot_with_generation()
+        return records, failures
 
     def snapshot_with_generation(self) -> tuple[list[SourceRecord], list[SourceFailure], int]:
         with self.lock:
+            self._refresh()
             return (
                 [copy(record) for record in self.records.values()],
                 list(self.failures),
                 self.generation,
             )
 
-    def _fail(self, collector: Collector, now: datetime, reason: str) -> None:
-        log.warning("source_failed source=%s reason=%s", collector.name, reason)
+    def _publish(self, attempt: SourceRecord) -> None:
+        now = attempt.last_attempt
+        if now is None:
+            raise ValueError("poll requires a start time")
+        if self.store is not None:
+            try:
+                self.store.publish(attempt)
+            except (psycopg.Error, ValueError, TypeError):
+                log.warning("inventory_write_failed source=%s", attempt.name)
+                with self.lock:
+                    previous = self._unpublished.get(attempt.name)
+                    if previous is None or previous.at < now:
+                        self._unpublished[attempt.name] = SourceFailure(
+                            attempt.name, now, "storage unavailable"
+                        )
+            return
         with self.lock:
-            record = self.records[collector.name]
-            record.state = SourceState.FAILED
-            record.reason = reason
-            record.last_attempt = now
-            self.failures.append(SourceFailure(collector.name, now, reason))
+            previous = self.records[attempt.name]
+            if previous.last_attempt is not None and previous.last_attempt >= now:
+                return
+            if attempt.state is not SourceState.OK:
+                attempt.last_success = previous.last_success
+                attempt.observations = previous.observations
+            if attempt.state is SourceState.FAILED and attempt.reason:
+                self.failures.append(SourceFailure(attempt.name, now, attempt.reason))
+            self.records[attempt.name] = attempt
             self.generation += 1
+        if attempt.state is SourceState.OK:
+            self._save_cache()
 
     def _collect_one(self, collector: Collector) -> None:
         now = datetime.now(UTC)
         missing = collector.missing()
         if missing:
-            with self.lock:
-                record = self.records[collector.name]
-                record.state = SourceState.NOT_CONFIGURED
-                record.reason = "missing " + ", ".join(missing)
-                record.last_attempt = now
-                self.generation += 1
+            self._publish(
+                SourceRecord(
+                    collector.name, SourceState.NOT_CONFIGURED, "missing " + ", ".join(missing), now
+                )
+            )
             return
         try:
             observations = collector.collect()
         except SourceError as error:
-            self._fail(collector, now, error.reason)
-            return
+            reason = error.reason
         except Exception as error:  # noqa: BLE001 - one source must not stop the others
-            log.exception("source_crashed source=%s", collector.name)
-            self._fail(collector, now, f"collector error: {type(error).__name__}")
+            reason = f"collector error: {type(error).__name__}"
+        else:
+            self._publish(
+                SourceRecord(
+                    collector.name,
+                    SourceState.OK,
+                    last_attempt=now,
+                    last_success=now,
+                    observations=observations,
+                )
+            )
             return
-        with self.lock:
-            record = self.records[collector.name]
-            record.state = SourceState.OK
-            record.reason = None
-            record.last_attempt = now
-            record.last_success = now
-            record.observations = observations
-            self.generation += 1
-        self._save_cache()
-        log.info("source_ok source=%s observations=%d", collector.name, len(observations))
+        log.warning("source_failed source=%s reason=%s", collector.name, reason)
+        self._publish(SourceRecord(collector.name, SourceState.FAILED, reason, now))
 
     def collect_once(self) -> None:
         if len(self.collectors) <= 1:
