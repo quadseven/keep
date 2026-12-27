@@ -13,9 +13,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from itertools import chain
 from pathlib import Path
@@ -73,6 +74,8 @@ _ACTION_FALLBACK = "Review finding"
 MAX_TEXT_LENGTH = 100
 MAX_SUMMARY_LENGTH = 200
 DISCORD_CONTENT_LIMIT = 2000
+# The colon too: without it an address in a name is no link.
+_DISCORD_MARKS = re.compile(r"[\\`*_~|\[\]<>:]")
 # One daily cycle of slack: a source whose last attempt is older has stopped.
 SOURCE_FRESHNESS = timedelta(hours=25)
 
@@ -147,6 +150,8 @@ class DigestMessage:
     channel: str
     items: tuple[DigestItem, ...]
     text: str
+    # Findings that wait because this message has no room for them.
+    waiting: int = 0
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -158,19 +163,43 @@ class DigestMessage:
 
 
 def discord_payload(message: DigestMessage) -> dict[str, Any]:
-    """The message as a Discord webhook takes it: one text of bounded length.
-
-    Whole lines go in, worst first as the digest orders them, and the last
-    line says how many did not fit. No name in it can notify anybody."""
-    lines = message.text.split("\n")
-    fitting = len(lines)
-    text = message.text
-    while _utf16_length(text) > DISCORD_CONTENT_LIMIT and fitting > 1:
-        fitting -= 1
-        rest = f"and {len(lines) - fitting} more, see the Keep page"
-        text = "\n".join([*lines[:fitting], rest])
+    """The message as a Discord webhook takes it, one text. No name in it can
+    notify anybody, make a link or change how the lines after it look."""
+    lines = [message.text.split("\n", 1)[0], *map(_discord_line, message.items)]
+    if message.waiting:
+        lines.append(f"and {message.waiting} more on the Keep page, told here once there is room")
     # Bit 4 leaves out link previews.
-    return {"content": text, "allowed_mentions": {"parse": []}, "flags": 4}
+    return {"content": "\n".join(lines), "allowed_mentions": {"parse": []}, "flags": 4}
+
+
+def discord_fit(message: DigestMessage) -> int:
+    """How many items, from the first, one Discord text can hold. The first
+    always fits: names and summaries have a length limit, and a long link goes."""
+
+    def fits(told: int) -> bool:
+        part = replace(message, items=message.items[:told], waiting=len(message.items) - told)
+        return _utf16_length(discord_payload(part)["content"]) <= DISCORD_CONTENT_LIMIT
+
+    if fits(len(message.items)):
+        return len(message.items)
+    told = 1
+    while fits(told + 1):
+        told += 1
+    return told
+
+
+def _discord_line(item: DigestItem) -> str:
+    """One item with every mark Discord reads taken as a plain letter. Only
+    the reviewed link stays one, and goes when it alone would fill the text."""
+    plain = replace(
+        item,
+        subject_name=_DISCORD_MARKS.sub(r"\\\g<0>", item.subject_name),
+        summary=_DISCORD_MARKS.sub(r"\\\g<0>", item.summary),
+    )
+    line = _item_line(plain)
+    if _utf16_length(line) > DISCORD_CONTENT_LIMIT // 2:
+        line = _item_line(replace(plain, link=None))
+    return line
 
 
 def _utf16_length(text: str) -> int:
@@ -411,16 +440,16 @@ def _format_message(day: date, channel: str, items: tuple[DigestItem, ...]) -> D
         if channel == "email"
         else f"Keep daily digest ({day.isoformat()})"
     )
-    lines = [header]
-    for item in items:
-        line = (
-            f"- [{item.severity}] {item.subject_name}: {item.summary} "
-            f"(action: {item.action}, episode {item.episode})"
-        )
-        if item.link:
-            line += f" {item.link}"
-        lines.append(line)
-    return DigestMessage(day=day, channel=channel, items=items, text="\n".join(lines))
+    text = "\n".join([header, *map(_item_line, items)])
+    return DigestMessage(day=day, channel=channel, items=items, text=text)
+
+
+def _item_line(item: DigestItem) -> str:
+    line = (
+        f"- [{item.severity}] {item.subject_name}: {item.summary} "
+        f"(action: {item.action}, episode {item.episode})"
+    )
+    return f"{line} {item.link}" if item.link else line
 
 
 def _held_transitions(
@@ -537,10 +566,12 @@ class WebhookSender:
         url: str,
         bearer_token: str | None = None,
         payload: Callable[[DigestMessage], dict[str, Any]] = DigestMessage.to_payload,
+        fit: Callable[[DigestMessage], int] | None = None,
     ):
         self._url = url
         self._bearer_token = bearer_token
         self._payload = payload
+        self.fit = fit
 
     def __call__(self, message: DigestMessage) -> None:
         # Some webhook services refuse a request that names no client.
@@ -586,6 +617,7 @@ def _send_prepared(
     store: DigestStore,
     now: datetime,
     attempts: int,
+    waiting: int = 0,
 ) -> tuple[DeliveryState | None, DeliveryRecord | None]:
     """Send one claimed message and record the honest outcome of the attempt.
 
@@ -605,7 +637,7 @@ def _send_prepared(
             return _outcome_too_late(day, channel)
         return DeliveryState.FAILED, updated
 
-    message = _format_message(day, channel, saved_items)
+    message = replace(_format_message(day, channel, saved_items), waiting=waiting)
     try:
         sender(message)
     except DeliveryError as error:
@@ -678,8 +710,19 @@ def _deliver_channel(
         encode_items([item.to_dict() for item in candidate_items]) if candidate_items else None
     )
 
+    fit = getattr(sender, "fit", None)
+    waiting = 0
+
     def claim_sayable(claimed_channel: str, items: list[dict]) -> list[dict]:
-        return _sayable_now(store, acknowledgements, day, claimed_channel, items)
+        """What is true to say and has room. The record holds only that, so
+        what waits stays new, however the send ends."""
+        nonlocal waiting
+        kept = _sayable_now(store, acknowledgements, day, claimed_channel, items)
+        if fit is None:
+            return kept
+        told = fit(_format_message(day, channel, tuple(map(DigestItem.from_dict, kept))))
+        waiting = len(kept) - told
+        return kept[:told]
 
     outcome, record = store.prepare_delivery(
         day=day,
@@ -704,6 +747,7 @@ def _deliver_channel(
         store=store,
         now=now,
         attempts=record.attempts,
+        waiting=waiting,
     )
 
 
@@ -766,11 +810,18 @@ def deliver_daily_digest(
         acknowledgements=acknowledgements,
     )
 
-    uncertain = tuple(
-        _surfaced_uncertain(
-            store.list_deliveries_in_state(DeliveryState.UNCERTAIN), states, acknowledgements
-        )
-    )
+    # A channel that is off has nobody left to look after an old uncertain send.
+    off = {
+        channel
+        for channel, sender in (("chat", chat_sender), ("email", email_sender))
+        if sender is channel_off
+    }
+    unsure = [
+        record
+        for record in store.list_deliveries_in_state(DeliveryState.UNCERTAIN)
+        if record.channel not in off
+    ]
+    uncertain = tuple(_surfaced_uncertain(unsure, states, acknowledgements))
     failed = tuple(
         rec
         for rec in (chat_record, email_record)
@@ -785,7 +836,7 @@ def deliver_daily_digest(
     )
 
 
-_FORMATS = {"": DigestMessage.to_payload, "discord": discord_payload}
+_FORMATS = {"": (DigestMessage.to_payload, None), "discord": (discord_payload, discord_fit)}
 
 
 def _env_sender(source: Mapping[str, str], channel: str) -> tuple[ChannelSender | None] | None:
@@ -800,11 +851,11 @@ def _env_sender(source: Mapping[str, str], channel: str) -> tuple[ChannelSender 
     if (refusal := url_refusal(url)) is not None:
         log.error("digest_channel_address_refused key=%s reason=%s", f"{prefix}_URL", refusal)
         return None
-    payload = _FORMATS.get((source.get(f"{prefix}_FORMAT") or "").strip())
-    if payload is None:
+    form = _FORMATS.get((source.get(f"{prefix}_FORMAT") or "").strip())
+    if form is None:
         log.error("digest_channel_format_unknown key=%s", f"{prefix}_FORMAT")
         return None
-    return (WebhookSender(url, (source.get(f"{prefix}_TOKEN") or "").strip() or None, payload),)
+    return (WebhookSender(url, (source.get(f"{prefix}_TOKEN") or "").strip() or None, *form),)
 
 
 def _required_paths(source: Mapping[str, str]) -> tuple[str, str] | None:
