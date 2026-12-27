@@ -45,7 +45,8 @@ class WorkloadScanAssessment:
     matches: tuple[VulnerabilityMatch, ...] = ()
 
 
-_Scans = dict[str, list[tuple[ImageScanReport, SourceRecord]]]
+_Entries = list[tuple[ImageScanReport, SourceRecord]]
+_Scans = dict[str, _Entries]
 _Findings = list[tuple[str, str, str, str | None]]
 _Evaluation = tuple[WorkloadScanAssessment, _Findings, list[str]]
 
@@ -79,25 +80,35 @@ def _match_key(match: VulnerabilityMatch) -> tuple[str, str, str]:
 
 def _worst_rows(matches: tuple[VulnerabilityMatch, ...]) -> tuple[VulnerabilityMatch, ...]:
     """One row per advisory, package and installed version: the worst word
-    stands, every fixed branch named for the pair stands with it, each
-    named once in a fixed order. No row is invented or forgiven here."""
+    stands, and every fixed branch and the first link in sorted order with it."""
     best: dict[tuple[str, str, str], VulnerabilityMatch] = {}
     fixes: dict[tuple[str, str, str], set[str]] = {}
+    links: dict[tuple[str, str, str], set[str]] = {}
+
+    def carry(key: tuple[str, str, str], match: VulnerabilityMatch) -> None:
+        if match.fixed_version:
+            fixes.setdefault(key, set()).update(w for w in match.fixed_version.split(" or ") if w)
+        if match.link:
+            links.setdefault(key, set()).add(match.link)
+
     for match in matches:
         key = _match_key(match)
         seen = best.get(key)
         if seen is None or _rank(match.severity) > _rank(seen.severity):
             best[key] = match
-        if match.fixed_version:
-            fixes.setdefault(key, set()).update(w for w in match.fixed_version.split(" or ") if w)
+        carry(key, match)
     rows = []
     for match in sorted(
         best.values(),
         key=lambda m: (-_rank(m.severity), m.advisory.casefold(), m.package.casefold()),
     ):
-        words = fixes.get(_match_key(match))
+        key = _match_key(match)
+        words = fixes.get(key)
         if words:
             match = replace(match, fixed_version=" or ".join(sorted(words)))
+        named = links.get(key)
+        if named:
+            match = replace(match, link=sorted(named)[0])
         rows.append(match)
     return tuple(rows)
 
@@ -177,13 +188,8 @@ def _aware(moment: datetime | None) -> datetime:
     return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
 
 
-def _when_key(report: ImageScanReport) -> tuple[datetime, datetime]:
-    return (_aware(report.scanned_at), _aware(report.feed_updated_at))
-
-
 def _rows_to_findings(matches: tuple[VulnerabilityMatch, ...], when: datetime | None) -> _Findings:
-    """Findings made from the rows, once: the scanner's own severity word
-    stays on the row until now, so a word the four ranks miss is named."""
+    """Findings made once from the rows; a word the four ranks miss is named."""
     findings = []
     for match in matches:
         raw = match.severity.strip().lower()
@@ -221,33 +227,36 @@ def _evaluate_report(
     return scan, findings, []
 
 
-def _verdict_seed(report: ImageScanReport) -> int:
-    """The verdict a report carries before judging, so at equal times the
-    worse verdict stands, whatever the order the scans came in."""
-    return 1 if report.status != "ok" else 2 if report.matches else 0
+def _placed(report: ImageScanReport, now: datetime) -> bool:
+    # Its own time places a scan: present, zoned, not future. The feed does not.
+    moment = report.scanned_at
+    return moment is not None and moment.tzinfo is not None and moment <= now
 
 
-def _evaluate_digest(
-    digest: str, entries: list[tuple[ImageScanReport, SourceRecord]], now: datetime
-) -> _Evaluation:
-    """The newest scan per manifest - the normalised first digest; at equal
-    times the worse verdict stands - speaks for it, and the worst of those
-    verdicts is the digest's, the same merge several images go through. A
-    scan with no time counts beside the timed ones; an older one is nothing."""
-    newest: dict[str, tuple[ImageScanReport, SourceRecord]] = {}
-    unplaced: list[tuple[ImageScanReport, SourceRecord]] = []
+def _newest_of(group: _Entries) -> _Entries:
+    # Every scan of one manifest standing at its newest own time.
+    newest = max(report.scanned_at for report, _record in group)
+    return [pair for pair in group if pair[0].scanned_at == newest]
+
+
+def _evaluate_digest(digest: str, entries: _Entries, now: datetime) -> _Evaluation:
+    """Nothing is chosen before it is judged: the newest own-time ties per
+    manifest and every scan that cannot be placed are all judged and handed
+    to the same merge several images go through; an older scan is nothing."""
+    buckets: dict[str, _Entries] = {}
+    unplaced: _Entries = []
     for report, record in entries:
         first = _norm_digest(report.digests[0] if report.digests else report.digest)
-        if report.scanned_at is None or first is None:
+        if first is None or not _placed(report, now):
             unplaced.append((report, record))
         else:
-            key = (_when_key(report), _verdict_seed(report))
-            seen = newest.get(first)
-            if seen is None or key > (_when_key(seen[0]), _verdict_seed(seen[0])):
-                newest[first] = report, record
-    parts = [_evaluate_report(digest, report, record, now) for report, record in newest.values()]
+            buckets.setdefault(first, []).append((report, record))
+    parts = []
+    for group in buckets.values():
+        newest = _newest_of(group)
+        parts.extend(_evaluate_report(digest, report, record, now) for report, record in newest)
     parts.extend(_evaluate_report(digest, report, record, now) for report, record in unplaced)
-    return parts[0] if len(parts) == 1 else _merge(parts)
+    return _merge(parts)
 
 
 def _workload_protection(
@@ -277,9 +286,8 @@ def _workload_protection(
 
 
 def _affected_rows(parts: list[_Evaluation]) -> tuple[VulnerabilityMatch, ...]:
-    """Every affected part's rows, one row per advisory, package and
-    installed version - one scan under several digests is still ONE scan,
-    and two containers on the same build say it once too."""
+    """Every affected part's rows, one row per advisory, package and version -
+    one scan under several digests is still ONE scan, said once."""
     return _worst_rows(
         tuple(
             m for scan, _findings, _gaps in parts if scan.status == "affected" for m in scan.matches
@@ -288,21 +296,27 @@ def _affected_rows(parts: list[_Evaluation]) -> tuple[VulnerabilityMatch, ...]:
 
 
 def _merge(parts: list[_Evaluation]) -> _Evaluation:
-    """Several images, each with its own verdict: the worst speaks, the same
-    one whatever the order, and the findings are made once from the rows -
-    the date shown is the oldest of the affected parts' own days."""
+    """Every verdict at once: the parts are sorted first, by one total key
+    that holds the reason, and the worst, the gaps and the rows all read
+    the sorted parts. A lone verdict is its own merge, findings as made."""
+    if len(parts) == 1:
+        return parts[0]
 
-    def worst_key(scan: WorkloadScanAssessment) -> tuple:
+    def part_key(part: _Evaluation) -> tuple:
+        scan = part[0]
         return (
             _STATUS_WORST.get(scan.status, 1),
             _rank(scan.matches[0].severity) if scan.matches else 0,
-            _when_key(scan),
+            _aware(scan.scanned_at),
+            _aware(scan.feed_updated_at),
             scan.scanner or "",
             scan.source or "",
             scan.digest or "",
+            scan.reason or "",
         )
 
-    worst = max((part[0] for part in parts), key=worst_key)
+    parts = sorted(parts, key=part_key)
+    worst = parts[-1][0]
     gaps = [gap for _scan, _findings, part_gaps in parts for gap in part_gaps]
     if worst.status != "affected":
         return worst, [], gaps
@@ -312,8 +326,14 @@ def _merge(parts: list[_Evaluation]) -> _Evaluation:
         for scan, _findings, _gaps in parts
         if scan.status == "affected"
     ]
-    findings = _rows_to_findings(rows, min(whens) if whens else None)
-    merged = replace(worst, matches=rows, reason=f"{len(rows)} vulnerability match(es)")
+    when = min(whens)
+    findings = _rows_to_findings(rows, when)
+    merged = replace(
+        worst,
+        matches=rows,
+        reason=f"{len(rows)} vulnerability match(es)",
+        feed_updated_at=when,
+    )
     return merged, findings, gaps
 
 
@@ -353,8 +373,7 @@ def _evaluation_for(
 
 
 def _uniform_rows(scan: WorkloadScanAssessment) -> WorkloadScanAssessment:
-    """One word per risk level on the rows, made once where the assessment
-    is handed out - the rows kept the scanner's own word until here."""
+    """One word per risk level on the rows, made once, as the assessment is handed out."""
     if not scan.matches:
         return scan
     uniform = tuple(replace(m, severity=_uniform_severity(m.severity)) for m in scan.matches)
@@ -385,13 +404,13 @@ def assess_workload_vulnerability(
     parts = [
         _evaluation_for(d, scans_by_digest, rejected_digests, digest_cache, now) for d in digests
     ]
-    scan, findings, gaps = parts[0] if len(parts) == 1 else _merge(parts)
-    return _uniform_rows(scan), _workload_protection(scan, observations), list(findings), list(gaps)
+    scan, findings, gaps = _merge(parts)
+    scan = _uniform_rows(scan)
+    return scan, _workload_protection(scan, observations), list(findings), list(gaps)
 
 
 def vulnerability_valid_until(records: Iterable[SourceRecord], now: datetime) -> datetime | None:
-    """When the stored evidence runs out: each report's own scan day and
-    feed day. A zone-less time sets no deadline; the freshness check refuses it."""
+    """When the stored evidence runs out: each report's own scan day and feed day."""
     deadlines: list[datetime] = []
     for record in records:
         for obs in record.observations:

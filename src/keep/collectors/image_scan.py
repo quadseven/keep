@@ -37,10 +37,9 @@ def _push_digest(digests: list[str], candidate: Any) -> None:
 
 
 def _entry_digests(entry: dict[str, Any]) -> tuple[str, ...]:
-    """Every digest the report carries: the scanned platform's manifest, the
-    image config, and the repository digest behind each repoDigests entry -
-    the cluster names the repository digest for a multi-platform image, so
-    the scan must speak for all of them."""
+    """Every digest the report carries: the platform's manifest, the image
+    config, and the repository digest behind each repoDigests entry - the
+    cluster names the repository digest, so the scan speaks for all of them."""
     digests: list[str] = []
     source = entry.get("source")
     target = source.get("target") if isinstance(source, dict) else None
@@ -56,11 +55,9 @@ def _entry_digests(entry: dict[str, Any]) -> tuple[str, ...]:
 
 
 def _entry_db_time(entry: dict[str, Any]) -> tuple[datetime | None, str | None]:
-    """The vulnerability database's own build time - the feed time every
-    row of the scan stands on - read from the status the scanner writes
-    today (descriptor.db.status.built), or flat under descriptor.db on
-    older reports. A database marked invalid, or one that reports an
-    error, cannot stand under any row: that is returned as the reason."""
+    """The database's build time - the feed time every row stands on - from
+    descriptor.db.status.built, or flat under descriptor.db on older reports.
+    A database marked invalid or reporting an error stands under no row."""
     descriptor = entry.get("descriptor")
     if not isinstance(descriptor, dict):
         return None, None
@@ -78,45 +75,33 @@ def _entry_db_time(entry: dict[str, Any]) -> tuple[datetime | None, str | None]:
         built = _word(status.get("built"))
     else:
         built = None
-    built = built or _word(database.get("built"))
-    if built is None:
-        return None, None
-    try:
-        return datetime.fromisoformat(built.replace("Z", "+00:00")), None
-    except ValueError:
-        return None, None
+    return _read_time(built or _word(database.get("built"))), None
 
 
-def _entry_scanned_at(entry: dict[str, Any]) -> datetime | None:
-    """The scan's own time from descriptor.timestamp, or None when it is
-    missing, blank, unparseable or without a zone - never the poll clock."""
-    descriptor = entry.get("descriptor")
-    timestamp = descriptor.get("timestamp") if isinstance(descriptor, dict) else None
-    if not isinstance(timestamp, str) or not timestamp:
+def _read_time(stamp: Any) -> datetime | None:
+    # Every time a report carries reads here: no zone, blank or broken is no time.
+    if not isinstance(stamp, str) or not stamp:
         return None
     try:
-        moment = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
     except ValueError:
         return None
     return moment if moment.tzinfo is not None else None
 
 
 def _word(value: Any) -> str | None:
-    # A word is non-blank text: the blanks around it are stripped before it
-    # is read, and blanks alone are no word at all.
+    # A word is non-blank text; blanks alone are no word at all.
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def _fix_words(words: Iterable[Any]) -> str | None:
-    """Every fixed branch named once, in a fixed order - an older scan's
-    branch is not lost to a newer one."""
+    """Every fixed branch named once, in a fixed order."""
     named = {word for word in (_word(w) for w in words) if word}
     return " or ".join(sorted(named)) if named else None
 
 
 def _suggested_fixes(row: dict[str, Any]) -> str | None:
-    # The scanner's own choice of fix for the installed package: several
-    # details may suggest several branches.
+    # The scanner's own suggested fix; several details, several branches.
     details = row.get("matchDetails")
     if not isinstance(details, list):
         return None
@@ -136,13 +121,8 @@ def _joined_fixes(vulnerability: dict[str, Any]) -> str | None:
     return _fix_words(versions)
 
 
-def _fix_word(row: dict[str, Any], vulnerability: dict[str, Any]) -> str | None:
-    return _suggested_fixes(row) or _joined_fixes(vulnerability)
-
-
 def _row(row: Any) -> VulnerabilityMatch | None:
-    """One match row as the matcher reads it, or None when the row does not
-    read: for it the whole scan stays unknown."""
+    """One match row as the matcher reads it, or None when the row does not read."""
     if not isinstance(row, dict):
         return None
     vulnerability = row.get("vulnerability")
@@ -159,7 +139,7 @@ def _row(row: Any) -> VulnerabilityMatch | None:
         package=package,
         installed=installed,
         severity=_word(vulnerability.get("severity")) or "unknown",
-        fixed_version=_fix_word(row, vulnerability),
+        fixed_version=_suggested_fixes(row) or _joined_fixes(vulnerability),
         link=_word(vulnerability.get("dataSource")),
     )
 
@@ -183,7 +163,8 @@ def _report(entry: Any) -> ImageScanReport:
     readable = entry if isinstance(entry, dict) else {}
     digests = _entry_digests(readable)
     digest = digests[0] if digests else None
-    scanned_at = _entry_scanned_at(readable)
+    descriptor = readable.get("descriptor")
+    scanned_at = _read_time(descriptor.get("timestamp") if isinstance(descriptor, dict) else None)
     carried = {"digest": digest, "scanned_at": scanned_at, "digests": digests}
 
     def unknown(reason: str) -> ImageScanReport:
@@ -258,9 +239,8 @@ class ImageScanCollector:
         observations: list[Observation] = []
         for entry in scans:
             report = _report(entry)
-            # One scan, one observation per digest it carries - the same
-            # report object stands behind each; a scan that names no digest
-            # still gets its own digest-less observation.
+            # One scan, one observation per digest it carries - the same report
+            # object stands behind each; a digest-less scan gets its own observation.
             for digest in report.digests or (None,):
                 observations.append(
                     Observation(
