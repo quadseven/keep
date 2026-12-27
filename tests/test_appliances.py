@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -18,7 +20,7 @@ from keep.model import (
     SourceError,
     StoragePoolReading,
 )
-from keep.runner import Runner
+from keep.runner import Runner, _serialize_snapshot
 from test_web import HEADERS, client, ok_record
 
 NOW = datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
@@ -460,3 +462,83 @@ def test_web_cache_invalidates_when_appliance_reading_expires(monkeypatch: pytes
     second = web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]
     assert second["status"] == "unknown"
     assert second["appliance"]["stale"] is True
+
+
+# --- Self-attack: a clock set back, and an old cache file without appliance keys ---
+
+
+def test_a_report_dated_in_the_future_is_unknown_and_never_healthy():
+    # A source whose clock ran ahead (or was set back) must not read as a
+    # healthy sighting: a future-dated report is refused as unknown.
+    obs = Observation(
+        source="ApplianceReport",
+        ref="r-future",
+        observed_at=NOW,
+        kind=Kind.NETWORK_DEVICE,
+        name="misdated-router.example",
+        serial="TEST-ROUTER-FUTURE",
+        online=True,
+        appliance=ApplianceReport(
+            role="router",
+            reported_at=NOW + timedelta(hours=3),
+            firmware_current="24.10.2",
+        ),
+    )
+    view = build([ok_record(obs, name="ApplianceReport")], NOW)
+    assert not view.healthy
+    assert len(view.unknown) == 1
+    device = view.unknown[0]
+    assert device.appliance is not None
+    assert device.appliance.stale is False
+    assert any("future" in gap.lower() for gap in device.gaps)
+
+
+def test_an_old_cache_file_without_appliance_keys_still_loads(tmp_path: Path):
+    # A cache written before this change has no "appliance" key on its
+    # observations; loading it must not raise and must read as no report.
+    obs_new = Observation(
+        source="ApplianceReport",
+        ref="r-new",
+        observed_at=NOW,
+        kind=Kind.NETWORK_DEVICE,
+        name="legacy-router.example",
+        serial="TEST-ROUTER-OLD",
+        online=True,
+        appliance=ApplianceReport(
+            role="storage",
+            reported_at=NOW - timedelta(minutes=5),
+            pools=(StoragePoolReading(name="tank", state="healthy"),),
+        ),
+    )
+    runner = Runner([_OneShot(obs_new)], 60.0)
+    runner.collect_once()
+    records, _ = runner.snapshot()
+    payload = _serialize_snapshot({records[0].name: records[0]})
+    assert "appliance" in payload["sources"]["ApplianceReport"]["observations"][0]
+    del payload["sources"]["ApplianceReport"]["observations"][0]["appliance"]
+
+    cache_file = tmp_path / "cache.json"
+    cache_file.write_text(json.dumps(payload), encoding="utf-8")
+    obs_old = replace(obs_new, appliance=None, ref="r-old")
+    runner_b = Runner([_OneShot(obs_old)], 60.0, cache_path=cache_file)
+    records_b, failures = runner_b.snapshot()
+    # Restored snapshots stay fail-closed pending until a live poll.
+    assert not failures
+    assert records_b[0].observations[0].appliance is None
+    runner_b.collect_once()
+    records_c, _ = runner_b.snapshot()
+    assert records_c[0].state.value == "ok"
+    assert records_c[0].observations[0].appliance is None
+
+
+class _OneShot:
+    name = "ApplianceReport"
+
+    def __init__(self, obs: Observation):
+        self._obs = obs
+
+    def missing(self) -> list[str]:
+        return []
+
+    def collect(self) -> list[Observation]:
+        return [self._obs]
