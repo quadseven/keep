@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import logging
@@ -1471,55 +1472,57 @@ def test_the_longest_names_still_leave_room_for_one_finding():
     assert _discord(item, replace(item, subject_id="TEST-2"))[1] >= 1
 
 
-@pytest.mark.parametrize("first_send", ["arrives", "is uncertain", "dies"])
+CROWD = [f"TEST-HOST-{n:02}" for n in range(25)]  # More than one Discord text holds.
+
+
+def _crowd_run(store: DigestStore, day: datetime, sick: list[str]):
+    """One run with Discord alone switched on; the hosts in ``sick`` have a
+    critical finding, the others are read as clean."""
+    readings = [
+        _obs(ref=host, name=host, serial=host, vulns_critical=int(host in sick), at=day)
+        for host in CROWD
+    ]
+    return deliver_daily_digest(
+        [_ok(*readings, at=day)],
+        day,
+        store,
+        chat_sender=WebhookSender(
+            "https://hooks.example.com/chat",
+            payload=digest_module.discord_payload,
+            fit=digest_module.discord_fit,
+        ),
+        email_sender=digest_module.channel_off,
+    )
+
+
+@pytest.mark.parametrize(
+    ("first_send", "still_uncertain"),
+    [(None, 0), (SourceError("timed out", uncertain=True), 1), (KeyboardInterrupt(), 1)],
+    ids=["arrives", "is uncertain", "dies"],
+)
 def test_what_had_no_room_is_told_later_however_the_first_send_ends(
-    tmp_path: Path, monkeypatch, first_send
+    tmp_path: Path, monkeypatch, first_send, still_uncertain
 ):
     texts: list[str] = []
+    ends = [first_send]
 
     def fake_fetch_json(url, *, headers=None, body=None, trust_pem=None, any_success=False):
         texts.append(json.loads(body)["content"])
-        if len(texts) == 1 and first_send == "is uncertain":
-            raise SourceError("timed out", uncertain=True)
-        if len(texts) == 1 and first_send == "dies":
-            raise KeyboardInterrupt
+        if ends and (error := ends.pop()):
+            raise error
 
     monkeypatch.setattr(digest_module, "fetch_json", fake_fetch_json)
     store = DigestStore(tmp_path / "state.sqlite3")
-    sender = WebhookSender(
-        "https://hooks.example.com/chat",
-        payload=digest_module.discord_payload,
-        fit=digest_module.discord_fit,
-    )
-    hosts = [f"TEST-HOST-{n:02}" for n in range(25)]
-
-    def run(day, sick):
-        readings = [
-            _obs(ref=host, name=host, serial=host, vulns_critical=int(host in sick), at=day)
-            for host in hosts
-        ]
-        return deliver_daily_digest(
-            [_ok(*readings, at=day)],
-            day,
-            store,
-            chat_sender=sender,
-            email_sender=digest_module.channel_off,
-        )
-
-    if first_send == "dies":
-        with pytest.raises(KeyboardInterrupt):
-            run(DAY1, hosts)
-    else:
-        run(DAY1, hosts)
-    told_first = [host for host in hosts if host in texts[0]]
-    assert 0 < len(told_first) < 25
+    with contextlib.suppress(KeyboardInterrupt):
+        _crowd_run(store, DAY1, CROWD)
+    waited = [host for host in CROWD if host not in texts[0]]
+    assert 0 < len(waited) < len(CROWD)
     for later in range(1, 4):
-        result = run(DAY1 + timedelta(days=later), hosts)
-    assert [sum(host in text for text in texts) for host in hosts] == [1] * 25
+        result = _crowd_run(store, DAY1 + timedelta(days=later), CROWD)
+    assert [sum(host in text for text in texts) for host in CROWD] == [1] * len(CROWD)
     # The uncertain send speaks for what it carried, and for nothing else.
-    assert len(result.uncertain) == (first_send != "arrives")
-    waited = [host for host in hosts if host not in told_first]
-    assert run(DAY1 + timedelta(days=4), waited).uncertain == ()
+    assert len(result.uncertain) == still_uncertain
+    assert _crowd_run(store, DAY1 + timedelta(days=4), waited).uncertain == ()
 
 
 def test_a_channel_switched_off_fails_nothing_and_speaks_once_it_is_on(tmp_path, monkeypatch):
