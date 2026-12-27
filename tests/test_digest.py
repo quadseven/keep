@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import re
 import ssl
 import threading
 from contextlib import contextmanager
@@ -1406,16 +1407,85 @@ def test_a_discord_channel_gets_one_text_that_can_notify_nobody(tmp_path: Path, 
     }
 
 
+def _item(name: str = "TEST-HOST-1", number: int = 1, link: str | None = None):
+    return digest_module.DigestItem(
+        subject_id=f"TEST-{number}",
+        subject_name=name,
+        finding_key="vulnerability",
+        episode=1,
+        severity="critical",
+        severity_rank=4,
+        summary="1 critical vulnerabilities",
+        action="Review critical vulnerability",
+        link=link,
+    )
+
+
+def _discord(*items) -> tuple[str, int]:
+    message = digest_module._format_message(date(2026, 1, 10), "chat", items)
+    payload, told = digest_module.discord_payload(message)
+    assert len(payload["content"].encode("utf-16-le")) // 2 <= 2000
+    return payload["content"], told
+
+
 @pytest.mark.parametrize("name", ["TEST-HOST", "\U0001f5a5" * 40], ids=["plain", "wide letters"])
 def test_a_long_digest_is_cut_at_whole_lines_and_says_what_is_missing(name):
-    lines = ["Keep daily digest (2026-01-10)"] + [f"- {name} {n:03}" for n in range(300)]
-    message = DigestMessage(day=date(2026, 1, 10), channel="chat", items=(), text="\n".join(lines))
-    content = digest_module.discord_payload(message)["content"]
-    assert len(content.encode("utf-16-le")) // 2 <= 2000
-    *kept, last = content.split("\n")
-    assert kept == lines[: len(kept)]
-    assert len(kept) > 10
-    assert last == f"and {len(lines) - len(kept)} more, see the Keep page"
+    content, told = _discord(*(_item(f"{name} {n:03}", n) for n in range(300)))
+    header, *kept, last = content.split("\n")
+    assert header == "Keep daily digest (2026-01-10)"
+    assert len(kept) == told > 5
+    assert [f"{name} {n:03}" in line for n, line in enumerate(kept)] == [True] * told
+    assert last == f"and {300 - told} more: on the Keep page now, here with the next digest"
+
+
+def test_a_link_that_would_fill_the_text_goes_and_the_finding_stays():
+    content, told = _discord(_item(link="https://console.example.com/" + "a" * 3000))
+    assert told == 1
+    assert "TEST-HOST-1" in content and "https" not in content
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "[workstation](https://phish.example.com)",
+        "nas ```",
+        "a ||b|| **c** __d__ ~~e~~ <@1> <https://phish.example.com>",
+        "back\\",
+    ],
+)
+def test_no_name_makes_a_link_or_changes_the_lines_after_it(name):
+    content, _ = _discord(_item(name), _item("TEST-HOST-2", 2, "https://console.example.com/2"))
+    first, second = content.split("\n")[1:]
+    shown = first.removeprefix("- [critical] ")
+    assert not re.search(r"(?<!\\)(?:\\\\)*[`*_~|\[\]<>]", shown)
+    assert not re.search(r"(?<!\\)://", shown)
+    assert re.sub(r"\\(.)", r"\1", shown).startswith(name + ": ")
+    assert second.endswith(" https://console.example.com/2")
+
+
+def test_what_was_cut_out_is_told_the_next_day(tmp_path: Path, monkeypatch):
+    texts: list[str] = []
+
+    def fake_fetch_json(url, *, headers=None, body=None, trust_pem=None, any_success=False):
+        texts.append(json.loads(body)["content"])
+
+    monkeypatch.setattr(digest_module, "fetch_json", fake_fetch_json)
+    store = DigestStore(tmp_path / "state.sqlite3")
+    sender = WebhookSender("https://hooks.example.com/chat", payload=digest_module.discord_payload)
+    hosts = [f"TEST-HOST-{n:02}" for n in range(25)]
+    for day in (DAY1, DAY2, DAY2 + timedelta(days=1), DAY2 + timedelta(days=2)):
+        readings = [
+            _obs(ref=host, name=host, serial=host, vulns_critical=1, at=day) for host in hosts
+        ]
+        deliver_daily_digest(
+            [_ok(*readings, at=day)],
+            day,
+            store,
+            chat_sender=sender,
+            email_sender=digest_module.channel_off,
+        )
+    assert len(texts) > 1
+    assert [sum(host in text for text in texts) for host in hosts] == [1] * 25
 
 
 def test_a_channel_switched_off_fails_nothing_and_speaks_once_it_is_on(tmp_path, monkeypatch):
@@ -1424,6 +1494,25 @@ def test_a_channel_switched_off_fails_nothing_and_speaks_once_it_is_on(tmp_path,
     assert (code, [url for url, _, _ in sent]) == (0, ["https://hooks.example.com/chat"])
     code, sent = _run_with_one_critical(tmp_path, monkeypatch, DAY2, KEEP_DIGEST_EMAIL_URL=email)
     assert (code, [url for url, _, _ in sent]) == (0, [email])
+
+
+def test_a_channel_switched_off_no_longer_fails_over_an_uncertain_send(tmp_path):
+    store = DigestStore(tmp_path / "state.sqlite3")
+
+    def lost(message):
+        raise DeliveryError("read timed out", uncertain=True)
+
+    def run(day, email_sender):
+        return deliver_daily_digest(
+            [_ok(_obs(vulns_critical=1, at=day), at=day)],
+            day,
+            store,
+            chat_sender=lambda message: None,
+            email_sender=email_sender,
+        )
+
+    assert [r.channel for r in run(DAY1, lost).uncertain] == ["email"]
+    assert run(DAY2, digest_module.channel_off).uncertain == ()
 
 
 def test_a_channel_with_no_address_still_fails_the_run_that_needs_it(tmp_path, monkeypatch):

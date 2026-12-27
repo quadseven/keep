@@ -13,9 +13,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from itertools import chain
 from pathlib import Path
@@ -73,6 +74,8 @@ _ACTION_FALLBACK = "Review finding"
 MAX_TEXT_LENGTH = 100
 MAX_SUMMARY_LENGTH = 200
 DISCORD_CONTENT_LIMIT = 2000
+# The colon too: without it an address in a name is no link.
+_DISCORD_MARKS = re.compile(r"[\\`*_~|\[\]<>:]")
 # One daily cycle of slack: a source whose last attempt is older has stopped.
 SOURCE_FRESHNESS = timedelta(hours=25)
 
@@ -157,20 +160,41 @@ class DigestMessage:
         }
 
 
-def discord_payload(message: DigestMessage) -> dict[str, Any]:
-    """The message as a Discord webhook takes it: one text of bounded length.
+def _json_payload(message: DigestMessage) -> tuple[dict[str, Any], int | None]:
+    return message.to_payload(), None
+
+
+def discord_payload(message: DigestMessage) -> tuple[dict[str, Any], int]:
+    """The message as a Discord webhook takes it, one text of bounded length,
+    and how many of its items that text tells.
 
     Whole lines go in, worst first as the digest orders them, and the last
-    line says how many did not fit. No name in it can notify anybody."""
-    lines = message.text.split("\n")
-    fitting = len(lines)
-    text = message.text
-    while _utf16_length(text) > DISCORD_CONTENT_LIMIT and fitting > 1:
-        fitting -= 1
-        rest = f"and {len(lines) - fitting} more, see the Keep page"
-        text = "\n".join([*lines[:fitting], rest])
+    line says how many did not fit. No name in it can notify anybody, make a
+    link or change how the lines after it look."""
+    header = message.text.split("\n", 1)[0]
+    lines = [_discord_line(item) for item in message.items]
+    told = len(lines)
+    text = "\n".join([header, *lines])
+    while _utf16_length(text) > DISCORD_CONTENT_LIMIT and told > 0:
+        told -= 1
+        rest = f"and {len(lines) - told} more: on the Keep page now, here with the next digest"
+        text = "\n".join([header, *lines[:told], rest])
     # Bit 4 leaves out link previews.
-    return {"content": text, "allowed_mentions": {"parse": []}, "flags": 4}
+    return {"content": text, "allowed_mentions": {"parse": []}, "flags": 4}, told
+
+
+def _discord_line(item: DigestItem) -> str:
+    """One item with every mark Discord reads taken as a plain letter. Only
+    the reviewed link stays one, and goes when it alone would fill the text."""
+    plain = replace(
+        item,
+        subject_name=_DISCORD_MARKS.sub(r"\\\g<0>", item.subject_name),
+        summary=_DISCORD_MARKS.sub(r"\\\g<0>", item.summary),
+    )
+    line = _item_line(plain)
+    if _utf16_length(line) > DISCORD_CONTENT_LIMIT // 2:
+        line = _item_line(replace(plain, link=None))
+    return line
 
 
 def _utf16_length(text: str) -> int:
@@ -188,7 +212,8 @@ class DigestRunResult:
     failed: tuple[DeliveryRecord, ...]
 
 
-type ChannelSender = Callable[[DigestMessage], None]
+# How many of the items, from the first, the message told; None for all.
+type ChannelSender = Callable[[DigestMessage], int | None]
 
 
 def _parse_ack_entry(raw: Any) -> Acknowledgement | None:
@@ -411,16 +436,16 @@ def _format_message(day: date, channel: str, items: tuple[DigestItem, ...]) -> D
         if channel == "email"
         else f"Keep daily digest ({day.isoformat()})"
     )
-    lines = [header]
-    for item in items:
-        line = (
-            f"- [{item.severity}] {item.subject_name}: {item.summary} "
-            f"(action: {item.action}, episode {item.episode})"
-        )
-        if item.link:
-            line += f" {item.link}"
-        lines.append(line)
-    return DigestMessage(day=day, channel=channel, items=items, text="\n".join(lines))
+    text = "\n".join([header, *map(_item_line, items)])
+    return DigestMessage(day=day, channel=channel, items=items, text=text)
+
+
+def _item_line(item: DigestItem) -> str:
+    line = (
+        f"- [{item.severity}] {item.subject_name}: {item.summary} "
+        f"(action: {item.action}, episode {item.episode})"
+    )
+    return f"{line} {item.link}" if item.link else line
 
 
 def _held_transitions(
@@ -536,25 +561,27 @@ class WebhookSender:
         self,
         url: str,
         bearer_token: str | None = None,
-        payload: Callable[[DigestMessage], dict[str, Any]] = DigestMessage.to_payload,
+        payload: Callable[[DigestMessage], tuple[dict[str, Any], int | None]] | None = None,
     ):
         self._url = url
         self._bearer_token = bearer_token
-        self._payload = payload
+        self._payload = payload or _json_payload
 
-    def __call__(self, message: DigestMessage) -> None:
+    def __call__(self, message: DigestMessage) -> int | None:
         # Some webhook services refuse a request that names no client.
         headers = {"Content-Type": "application/json", "User-Agent": "keep-digest"}
         if self._bearer_token:
             headers["Authorization"] = f"Bearer {self._bearer_token}"
-        body = json.dumps(self._payload(message), sort_keys=True).encode("utf-8")
+        payload, told = self._payload(message)
+        body = json.dumps(payload, sort_keys=True).encode("utf-8")
         try:
             fetch_json(self._url, headers=headers, body=body, any_success=True)
         except SourceError as error:
             raise DeliveryError(error.reason, uncertain=error.uncertain) from error
+        return told
 
 
-def channel_off(message: DigestMessage) -> None:
+def channel_off(message: DigestMessage) -> int | None:
     """The sender of a channel the operator switched off: nothing is claimed,
     marked or failed for it, so what is still open is told once it is on."""
     raise AssertionError("a channel that is off sends nothing")
@@ -607,7 +634,7 @@ def _send_prepared(
 
     message = _format_message(day, channel, saved_items)
     try:
-        sender(message)
+        told = sender(message)
     except DeliveryError as error:
         target = DeliveryState.UNCERTAIN if error.uncertain else DeliveryState.FAILED
         log.warning(
@@ -650,7 +677,8 @@ def _send_prepared(
 
     reported = [
         (item.subject_id, item.finding_key, item.episode, item.severity_rank)
-        for item in saved_items
+        # What did not fit was not told: it stays new for the next day.
+        for item in saved_items[:told]
     ]
     sent_record = store.mark_sent(
         day=day, channel=channel, now=now, reported=reported, attempts=attempts
@@ -766,11 +794,18 @@ def deliver_daily_digest(
         acknowledgements=acknowledgements,
     )
 
-    uncertain = tuple(
-        _surfaced_uncertain(
-            store.list_deliveries_in_state(DeliveryState.UNCERTAIN), states, acknowledgements
-        )
-    )
+    # A channel that is off has nobody left to look after an old uncertain send.
+    off = {
+        channel
+        for channel, sender in (("chat", chat_sender), ("email", email_sender))
+        if sender is channel_off
+    }
+    unsure = [
+        record
+        for record in store.list_deliveries_in_state(DeliveryState.UNCERTAIN)
+        if record.channel not in off
+    ]
+    uncertain = tuple(_surfaced_uncertain(unsure, states, acknowledgements))
     failed = tuple(
         rec
         for rec in (chat_record, email_record)
@@ -785,7 +820,7 @@ def deliver_daily_digest(
     )
 
 
-_FORMATS = {"": DigestMessage.to_payload, "discord": discord_payload}
+_FORMATS = {"": _json_payload, "discord": discord_payload}
 
 
 def _env_sender(source: Mapping[str, str], channel: str) -> tuple[ChannelSender | None] | None:
