@@ -465,5 +465,5 @@ def test_unready_finding_renders_a_time_element():
 def test_the_page_note_lists_only_what_is_still_missing():
     record = SourceRecord("Action1", SourceState.OK, last_success=NOW, observations=[])
     html = inventory_page(_empty_view(), [record], [], IDENTITY, NOW)
-    assert "Not collected yet: antivirus, SSH hosts, image SBOM matching." in html
+    assert "Not collected yet: SSH hosts, image SBOM matching." in html
     assert "Proxmox" not in html

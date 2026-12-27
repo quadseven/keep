@@ -20,6 +20,7 @@ from keep.collectors import Collector
 from keep.collectors.action1 import Action1Collector
 from keep.collectors.beszel import BeszelCollector
 from keep.collectors.kubernetes import KubernetesCollector
+from keep.collectors.protection import LocalProtectionCollector
 from keep.collectors.proxmox import ProxmoxCollector
 from keep.collectors.tailscale import TailscaleCollector
 from keep.collectors.unifi import UnifiCollector
@@ -27,6 +28,7 @@ from keep.identity import DEFAULT_WHOIS_CACHE_TTL_SECONDS, Gate, localapi_whois
 from keep.inventory import View, build, relative_age_valid_until
 from keep.model import SourceFailure, SourceRecord
 from keep.page import inventory_page, locked_page, security_page
+from keep.protection import OsLifecycleCatalog, protection_valid_until
 from keep.runner import Runner
 from keep.storage import ReadingStore
 
@@ -77,26 +79,42 @@ def _single_header(request: Request, name: str) -> str | None:
     return values[0] if len(values) == 1 else None
 
 
-def _view_valid_until(records: list[SourceRecord], now: datetime) -> datetime | None:
-    return min(
-        (
-            relative_age_valid_until(o.last_seen, now)
-            for record in records
-            for o in record.observations
-            if o.online is False and o.last_seen is not None
-        ),
-        default=None,
-    )
+def _build_view(
+    records: list[SourceRecord],
+    now: datetime,
+    lifecycle: OsLifecycleCatalog | None,
+) -> View:
+    if lifecycle is None:
+        return build(records, now)
+    return build(records, now, lifecycle=lifecycle)
+
+
+def _view_valid_until(
+    records: list[SourceRecord],
+    now: datetime,
+    assessment_valid_until: datetime | None = None,
+) -> datetime | None:
+    candidates = [
+        relative_age_valid_until(o.last_seen, now)
+        for record in records
+        for o in record.observations
+        if o.online is False and o.last_seen is not None
+    ]
+    if assessment_valid_until is not None:
+        candidates.append(assessment_valid_until)
+    return min(candidates, default=None)
 
 
 class _InventoryCache:
     """Caches the built inventory View and security device index per Runner generation."""
 
-    def __init__(self) -> None:
+    def __init__(self, lifecycle: OsLifecycleCatalog | None = None) -> None:
         self._lock = threading.Lock()
+        self._lifecycle = lifecycle
         self._generation: int | None = None
         self._view: View | None = None
         self._valid_until: datetime | None = None
+        self._assessment_valid_until: datetime | None = None
         self._device_index: security.DeviceIndex | None = None
 
     def _is_view_fresh(self, generation: int, now: datetime) -> bool:
@@ -104,45 +122,70 @@ class _InventoryCache:
             return False
         return self._valid_until is None or now < self._valid_until
 
+    def _is_assessment_fresh(self, generation: int, now: datetime) -> bool:
+        if self._generation != generation:
+            return False
+        return self._assessment_valid_until is None or now < self._assessment_valid_until
+
     def _is_newer_generation(self, generation: int) -> bool:
         return self._generation is None or generation > self._generation
 
-    def _store_view_locked(self, generation: int, view: View, valid_until: datetime | None) -> None:
+    def _store_view_locked(
+        self,
+        generation: int,
+        view: View,
+        valid_until: datetime | None,
+        assessment_valid_until: datetime | None,
+        now: datetime,
+    ) -> None:
         if self._is_newer_generation(generation):
             self._generation = generation
             self._view = view
             self._valid_until = valid_until
+            self._assessment_valid_until = assessment_valid_until
             self._device_index = None
             return
         if generation == self._generation:
+            if not self._is_assessment_fresh(generation, now):
+                self._device_index = None
             self._view = view
             self._valid_until = valid_until
+            self._assessment_valid_until = assessment_valid_until
 
     def get_view(self, records: list[SourceRecord], generation: int, now: datetime) -> View:
         with self._lock:
             if self._view is not None and self._is_view_fresh(generation, now):
                 return self._view
-            view = build(records, now)
-            self._store_view_locked(generation, view, _view_valid_until(records, now))
+            view = _build_view(records, now, self._lifecycle)
+            assessment_until = protection_valid_until(records, now)
+            self._store_view_locked(
+                generation,
+                view,
+                _view_valid_until(records, now, assessment_until),
+                assessment_until,
+                now,
+            )
             return view
 
     def get_device_index(
         self, records: list[SourceRecord], generation: int, now: datetime
     ) -> security.DeviceIndex:
         with self._lock:
-            if self._generation == generation:
+            if self._is_assessment_fresh(generation, now):
                 if self._device_index is not None:
                     return self._device_index
                 if self._view is not None:
                     self._device_index = security.index_devices(self._view)
                     return self._device_index
-            view = build(records, now)
-            valid_until = _view_valid_until(records, now)
+            view = _build_view(records, now, self._lifecycle)
+            assessment_until = protection_valid_until(records, now)
+            valid_until = _view_valid_until(records, now, assessment_until)
             index = security.index_devices(view)
-            if self._is_newer_generation(generation):
+            if self._is_newer_generation(generation) or generation == self._generation:
                 self._generation = generation
                 self._view = view
                 self._valid_until = valid_until
+                self._assessment_valid_until = assessment_until
                 self._device_index = index
             return index
 
@@ -162,21 +205,28 @@ def _inventory_view(
     records: list[SourceRecord],
     generation: int | None,
     now: datetime,
+    lifecycle: OsLifecycleCatalog | None = None,
 ) -> View:
     if generation is None:
-        return build(records, now)
+        return _build_view(records, now, lifecycle)
     return cache.get_view(records, generation, now)
 
 
 def _load_security(
-    security_db: Path | None, runner: Runner, cache: _InventoryCache, now: datetime
+    security_db: Path | None,
+    runner: Runner,
+    cache: _InventoryCache,
+    now: datetime,
+    lifecycle: OsLifecycleCatalog | None = None,
 ) -> security.Security | None:
     if security_db is None:
         return security.Security(configured=False)
     records, _, generation = _snapshot_runner(runner)
     device_index = None if generation is None else cache.get_device_index(records, generation, now)
     try:
-        return security.load(security_db, records, now, device_index=device_index)
+        return security.load(
+            security_db, records, now, device_index=device_index, lifecycle=lifecycle
+        )
     except sqlite3.Error:
         log.warning("Security database unavailable")
         return None
@@ -207,11 +257,17 @@ def _readyz_response(runner: Runner) -> PlainTextResponse:
     return PlainTextResponse("collector stopped", 503)
 
 
-def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -> FastAPI:
+def create_app(
+    gate: Gate,
+    runner: Runner,
+    *,
+    security_db: Path | None = None,
+    lifecycle: OsLifecycleCatalog | None = None,
+) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(GZipMiddleware, minimum_size=GZIP_MINIMUM_SIZE)
     app.add_middleware(_SecurityHeadersMiddleware)
-    cache = _InventoryCache()
+    cache = _InventoryCache(lifecycle=lifecycle)
 
     @app.get("/livez")
     def livez() -> PlainTextResponse:
@@ -228,7 +284,9 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
             return _refused_json(verdict.reason)
         now = datetime.now(UTC)
         records, _, generation = _snapshot_runner(runner)
-        return JSONResponse(api.devices(_inventory_view(cache, records, generation, now)))
+        return JSONResponse(
+            api.devices(_inventory_view(cache, records, generation, now, lifecycle))
+        )
 
     @app.get("/api/v1/sources")
     def api_sources(request: Request) -> JSONResponse:
@@ -243,7 +301,7 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
         verdict = _check_gate(gate, request)
         if verdict.identity is None:
             return _refused_json(verdict.reason)
-        data = _load_security(security_db, runner, cache, datetime.now(UTC))
+        data = _load_security(security_db, runner, cache, datetime.now(UTC), lifecycle)
         if data is None:
             return JSONResponse({"error": "Security database unavailable"}, 503)
         return JSONResponse(api.security(data))
@@ -257,7 +315,7 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
                 locked_page(verdict.reason, gate.missing, [], datetime.now(UTC)), 403
             )
         now = datetime.now(UTC)
-        data = _load_security(security_db, runner, cache, now)
+        data = _load_security(security_db, runner, cache, now, lifecycle)
         return HTMLResponse(security_page(data, now), 503 if data is None else 200)
 
     @app.get("/", response_class=HTMLResponse)
@@ -275,7 +333,7 @@ def create_app(gate: Gate, runner: Runner, *, security_db: Path | None = None) -
             return HTMLResponse(locked_page(verdict.reason, gate.missing, records, now), 403)
         return HTMLResponse(
             inventory_page(
-                _inventory_view(cache, records, generation, now),
+                _inventory_view(cache, records, generation, now, lifecycle),
                 records,
                 failures,
                 verdict.identity,
@@ -347,6 +405,11 @@ def collectors_from_env() -> list[Collector]:
             env("KEEP_BESZEL_TOKEN"),
             env("KEEP_BESZEL_CERT_PEM"),
         ),
+        LocalProtectionCollector(
+            env("KEEP_PROTECTION_REPORT_URL"),
+            env("KEEP_PROTECTION_REPORT_TOKEN"),
+            env("KEEP_PROTECTION_CERT_PEM"),
+        ),
     ]
 
 
@@ -363,6 +426,8 @@ def from_env() -> FastAPI:
             ttl_seconds=_whois_cache_ttl(env("KEEP_WHOIS_CACHE_TTL_SECONDS")),
         ),
     )
+    lifecycle_path = env("KEEP_OS_LIFECYCLE_PATH")
+    lifecycle = OsLifecycleCatalog.from_json_file(Path(lifecycle_path)) if lifecycle_path else None
     database = env("KEEP_INVENTORY_DSN")
     interval = poll_interval()
     if database:
@@ -378,10 +443,14 @@ def from_env() -> FastAPI:
                 TailscaleCollector.name,
                 KubernetesCollector.name,
                 BeszelCollector.name,
+                LocalProtectionCollector.name,
             ],
         )
     else:
         runner = Runner(collectors_from_env(), interval)
         runner.start()
     security_path = env("KEEP_SECURITY_DB")
-    return create_app(gate, runner, security_db=Path(security_path) if security_path else None)
+    security_db = Path(security_path) if security_path else None
+    if lifecycle is not None:
+        return create_app(gate, runner, security_db=security_db, lifecycle=lifecycle)
+    return create_app(gate, runner, security_db=security_db)

@@ -164,7 +164,14 @@ def obs(name="<b>host</b>", **over):
 
 
 def client(
-    records, token=TOKEN, *, security_db=None, failures=None, alive: bool = True, whois=None
+    records,
+    token=TOKEN,
+    *,
+    security_db=None,
+    failures=None,
+    alive: bool = True,
+    whois=None,
+    lifecycle=None,
 ):
     who = Who("operator@example.com", "TEST-NODE-1")
     gate = Gate(
@@ -176,7 +183,10 @@ def client(
         TEST_TAILNET,
     )
     app = create_app(
-        gate, FakeRunner(records, failures=failures, alive=alive), security_db=security_db
+        gate,
+        FakeRunner(records, failures=failures, alive=alive),
+        security_db=security_db,
+        lifecycle=lifecycle,
     )
     return TestClient(app, client=("127.0.0.1", 5000))
 
@@ -2470,3 +2480,33 @@ def test_scheduled_publication_runs_daily_retention_once(store, monkeypatch):
         db.execute("UPDATE inventory_publisher SET expires_at = clock_timestamp()")
     assert writer.publish_once()
     assert len(cleaned) == 1
+
+
+def test_source_timeout_survives_database_reader_restart(store):
+    # The two polls have different attempt times but only the first supplied evidence.
+    from keep.model import ProtectionReport
+
+    host = obs(
+        "TEST-RESTART",
+        vulns_critical=0,
+        os_family="windows",
+        protection=ProtectionReport(
+            source_kind="managed",
+            provider="TEST-GUARD",
+            realtime_enabled=True,
+            definitions_current=True,
+            assessed_at=NOW,
+        ),
+    )
+    store.publish(
+        SourceRecord(
+            host.source, SourceState.OK, last_attempt=NOW, last_success=NOW, observations=[host]
+        )
+    )
+    store.publish(
+        SourceRecord(host.source, SourceState.FAILED, "timed out", NOW + timedelta(minutes=1))
+    )
+    rows, _ = Runner([_pages()], 60, store=store).snapshot()
+    [restored] = build(rows, NOW + timedelta(minutes=2)).unknown
+    assert restored.protection.stale and restored.protection.provider == "TEST-GUARD"
+    assert restored.protection.assessed_at == NOW and restored.protection.status == "stale"
