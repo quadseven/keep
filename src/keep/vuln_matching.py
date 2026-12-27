@@ -16,7 +16,9 @@ from keep.model import (
 from keep.protection import ProtectionAssessment
 
 DEFAULT_SCAN_MAX_AGE = timedelta(hours=24)
-DEFAULT_FEED_MAX_AGE = timedelta(hours=24)
+# The scanner's vulnerability database comes out once a day; a tighter
+# limit would call every image stale for a while each day.
+DEFAULT_FEED_MAX_AGE = timedelta(hours=48)
 SCAN_SOURCE_NAME = "ImageScan"
 # Same bound the daily digest uses for one line of finding text.
 REASON_LINE_LENGTH = 200
@@ -92,9 +94,7 @@ def _worst_rows(matches: tuple[VulnerabilityMatch, ...]) -> tuple[VulnerabilityM
         if seen is None or _rank(match.severity) > _rank(seen.severity):
             best[key] = match
         if match.fixed_version:
-            fixes.setdefault(key, set()).update(
-                w for w in match.fixed_version.split(" or ") if w
-            )
+            fixes.setdefault(key, set()).update(w for w in match.fixed_version.split(" or ") if w)
     rows = []
     for match in sorted(
         best.values(),
@@ -292,7 +292,9 @@ def _affected_rows(parts: list[_Evaluation]) -> tuple[VulnerabilityMatch, ...]:
     advisory once and counts the match once - and two containers running
     the same affected build say it once too."""
     return _worst_rows(
-        tuple(m for scan, _findings, _gaps in parts if scan.status == "affected" for m in scan.matches)
+        tuple(
+            m for scan, _findings, _gaps in parts if scan.status == "affected" for m in scan.matches
+        )
     )
 
 

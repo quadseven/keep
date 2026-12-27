@@ -229,7 +229,7 @@ def test_two_replicas_reuse_one_digest_scan_and_replacement_loses_verdict() -> N
         (
             [
                 _ok("Kubernetes", [_wl("w", "old-feed", DIGEST_A)]),
-                _ok("ImageScan", [_scan(DIGEST_A, feed_at=NOW - timedelta(hours=30))]),
+                _ok("ImageScan", [_scan(DIGEST_A, feed_at=NOW - timedelta(hours=49))]),
             ],
             "stale",
         ),
@@ -258,6 +258,32 @@ def test_an_unreadable_or_untimely_scan_fails_closed(
     assert view.unknown[0].protection.status == expected
 
 
+def _scan_verdict(*, scan_hours: int, feed_hours: int) -> str:
+    scan = _scan(
+        DIGEST_A,
+        scanned_at=NOW - timedelta(hours=scan_hours),
+        feed_at=NOW - timedelta(hours=feed_hours),
+    )
+    view = build(
+        [_ok("Kubernetes", [_wl("w", "checkout", DIGEST_A)]), _ok("ImageScan", [scan])], NOW
+    )
+    device = (view.attention + view.unknown + view.healthy)[0]
+    assert device.vulnerability_scan is not None
+    return device.vulnerability_scan.status
+
+
+def test_the_scan_and_the_feed_each_carry_their_own_age_limit() -> None:
+    """The scan itself may be a day old; the scanner's vulnerability
+    database may be two days - it comes out once a day, so a tighter limit
+    would call every image stale for a while each day. Each limit is judged
+    at its edge: the last hour inside stands, the first hour outside is
+    stale."""
+    assert _scan_verdict(scan_hours=23, feed_hours=3) == "clean"
+    assert _scan_verdict(scan_hours=25, feed_hours=3) == "stale"
+    assert _scan_verdict(scan_hours=23, feed_hours=47) == "clean"
+    assert _scan_verdict(scan_hours=23, feed_hours=49) == "stale"
+
+
 def _assert_protected_on_both_surfaces(api_device, html: str) -> None:
     assert api_device["status"] == "healthy"
     assert api_device["protection"]["status"] == "protected"
@@ -277,13 +303,13 @@ def test_protection_on_both_surfaces_and_lost_when_evidence_ages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Box 3: clean current scan + ready instance => protected on API & HTML;
-    past the one-day age of the evidence, the verdict expires on both."""
+    past the age of the evidence, the verdict expires on both."""
     clean = [
         _ok("Kubernetes", [_wl("w1", "checkout-api", DIGEST_A, online=True)]),
         _ok("ImageScan", [_scan(DIGEST_A)]),
     ]
-    # The evidence runs out when the feed turns one day old, not before.
-    assert vulnerability_valid_until(clean, NOW) == NOW + timedelta(hours=21)
+    # The scan's own day expires first now that the feed may be two days old.
+    assert vulnerability_valid_until(clean, NOW) == NOW + timedelta(hours=23)
 
     _freeze(monkeypatch, NOW)
     app = client(clean)
