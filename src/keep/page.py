@@ -9,6 +9,7 @@ from datetime import UTC, date, datetime
 from html import escape
 
 from keep.inventory import Device, Finding, Severity, View, relative_age, unavailable_label
+from keep.links import safe_url
 from keep.model import Kind, SourceFailure, SourceRecord, SourceState
 from keep.protection import ProtectionAssessment, SupportAssessment
 from keep.security import (
@@ -206,6 +207,15 @@ def _finding_summary(
         prefix, _, age = finding.summary.partition(marker)
         prefix = f"{prefix}{marker}"
         matches = offline_seen.get((finding.summary, finding.link))
+        if not matches:
+            matches = next(
+                (
+                    times
+                    for (summary, _), times in offline_seen.items()
+                    if summary == finding.summary and times
+                ),
+                None,
+            )
         if matches:
             moment = matches.pop(0)
             return f"{prefix}{_time_moment(moment, age)}"
@@ -213,13 +223,22 @@ def _finding_summary(
 
 
 def _finding_link(finding: Finding, summary_html: str, device_name: str) -> str:
-    if not (finding.link and finding.link.startswith("https://")):
+    url = safe_url(finding.link)
+    if url is None:
         return summary_html
     clean_name = device_name.strip()
+    if finding.action:
+        aria_attr = (
+            f' aria-label="{escape(f"{finding.action} for {clean_name}")}"' if clean_name else ""
+        )
+        action_link = (
+            f'<a href="{escape(url)}" rel="noreferrer"{aria_attr}>{escape(finding.action)}</a>'
+        )
+        return f"<span>{summary_html} - {action_link}</span>"
     aria_attr = (
         f' aria-label="{escape(f"{finding.summary} for {clean_name}")}"' if clean_name else ""
     )
-    return f'<a href="{escape(finding.link)}" rel="noreferrer"{aria_attr}>{summary_html}</a>'
+    return f'<a href="{escape(url)}" rel="noreferrer"{aria_attr}>{summary_html}</a>'
 
 
 def _finding_row(

@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import IntEnum
 
 from keep.collectors.parse import mac
 from keep.connectors import ConnectorAssessment, ConnectorPolicyCatalog, assess_connector
+from keep.links import Destinations, safe_url
 from keep.model import Kind, Observation, SourceRecord, SourceState
 from keep.protection import (
     OsLifecycleCatalog,
@@ -40,6 +41,7 @@ class Finding:
     link: str | None = None
     days_behind: int | None = None
     stale: bool = False
+    action: str | None = None
 
 
 @dataclass(frozen=True)
@@ -596,8 +598,14 @@ def _observation_key(
     )
 
 
-def _finding_key(finding: Finding) -> tuple[int, str, str, str]:
-    return (-int(finding.severity), finding.kind, finding.summary, finding.link or "")
+def _finding_key(finding: Finding) -> tuple[int, str, str, str, str]:
+    return (
+        -int(finding.severity),
+        finding.kind,
+        finding.summary,
+        finding.link or "",
+        finding.action or "",
+    )
 
 
 def _sorted_norm_values(observations: list[Observation], attr: str) -> list[str]:
@@ -693,6 +701,23 @@ def _attach_conflicts(
     return tuple(sorted(all_conflicts, key=_conflict_sort_key))
 
 
+def _apply_destinations(
+    findings: list[Finding],
+    observation: Observation,
+    destinations: Destinations | None,
+) -> list[Finding]:
+    resolved: list[Finding] = []
+    for finding in findings:
+        if destinations is not None:
+            action, link = destinations.resolve(finding.kind, observation)
+        else:
+            action, link = finding.action, safe_url(finding.link)
+        if action != finding.action or link != finding.link:
+            finding = replace(finding, link=link, action=action)
+        resolved.append(finding)
+    return resolved
+
+
 def _to_findings(raw: list[tuple[str, str, str, str | None]], *, stale: bool) -> list[Finding]:
     return [
         Finding(_SEVERITY_BY_NAME[severity], kind, summary, link, stale=stale)
@@ -709,6 +734,7 @@ def _device(
     quarantined_macs: frozenset[str] = frozenset(),
     lifecycle: OsLifecycleCatalog | None = None,
     catalog: ConnectorPolicyCatalog | None = None,
+    destinations: Destinations | None = None,
 ) -> Device:
     ordered = group if len(group) == 1 else sorted(group, key=_observation_key)
     name = ordered[0].name.strip() or ordered[0].name
@@ -716,7 +742,13 @@ def _device(
     gaps = []
     for observation in ordered:
         record = by_source[observation.source]
-        findings.extend(_findings(observation, record, now))
+        findings.extend(
+            _apply_destinations(
+                _findings(observation, record, now),
+                observation,
+                destinations,
+            )
+        )
         gaps.extend(_gaps(observation, record))
     kinds = {o.kind for o in ordered}
     protection, alerts, missing = assess_protection(ordered, kinds, by_source, now)
@@ -778,6 +810,7 @@ def build(
     *,
     lifecycle: OsLifecycleCatalog | None = None,
     catalog: ConnectorPolicyCatalog | None = None,
+    destinations: Destinations | None = None,
 ) -> View:
     records = list(records)
     by_source = {record.name: record for record in records}
@@ -794,6 +827,7 @@ def build(
             quarantined_macs=join_result.quarantined_macs,
             lifecycle=lifecycle,
             catalog=catalog,
+            destinations=destinations,
         )
         devices_by_root[root] = device
         _bucket(device, view).append(device)

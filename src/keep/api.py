@@ -12,6 +12,7 @@ from typing import Any
 from keep.collectors import parse
 from keep.connectors import ConnectorAssessment, MatchedConnectorNotice
 from keep.inventory import Device, Finding, View
+from keep.links import safe_url
 from keep.model import Observation, SourceRecord
 from keep.protection import ProtectionAssessment, SupportAssessment
 from keep.security import (
@@ -85,12 +86,15 @@ def _identifiers(device: Device) -> dict[str, list[str]]:
 
 
 def _finding(f: Finding) -> dict[str, Any]:
+    link = safe_url(f.link)
     result: dict[str, Any] = {
         "severity": SEVERITY_NAMES[int(f.severity)],
         "kind": f.kind,
         "summary": f.summary,
-        "link": f.link,
+        "link": link,
     }
+    if link is not None and f.action:
+        result["action"] = f.action
     if f.kind in {"updates", "firmware"}:
         result.update(days_behind=f.days_behind, stale=f.stale)
     elif f.kind in {"os_support", "protection"}:

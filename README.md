@@ -130,3 +130,7 @@ reverse_proxy http://keep.example.internal:8080 {
 - Network reach from Keep to each source. The local UniFi API needs a route to the console.
 - An Action1 API credential, and a UniFi Network API key. Keep only sends read requests apart from the Action1 token exchange, but neither vendor's key is restricted to reads by this app, so scope them as tightly as your plan allows.
 - Pull requests run the lint and the tests in `.github/workflows/check.yml`.
+
+## Reviewed external links
+
+Set `KEEP_ALLOWED_LINK_HOSTS` to a space- or comma-separated list of reviewed HTTPS hostnames (or `host:port`), then set `KEEP_GRAPH_URL` for offline findings and `KEEP_ROLLOUT_URL` for update, firmware, vulnerability and reboot findings. URL templates may include `{source}`, `{ref}`, `{name}` or `{kind}` in the path, query or fragment; each value is percent-encoded. Missing, malformed, non-HTTPS or unlisted destinations yield no link while still showing the finding and severity on both the page and JSON API. Keep never requests a linked service in the background, exports no inventory to it and exposes no state-changing links.

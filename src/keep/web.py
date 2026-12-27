@@ -27,6 +27,7 @@ from keep.collectors.tailscale import TailscaleCollector
 from keep.collectors.unifi import UnifiCollector
 from keep.identity import DEFAULT_WHOIS_CACHE_TTL_SECONDS, Gate, localapi_whois
 from keep.inventory import View, build, relative_age_valid_until
+from keep.links import Destinations
 from keep.model import SourceFailure, SourceRecord
 from keep.page import inventory_page, locked_page, security_page
 from keep.protection import OsLifecycleCatalog, protection_valid_until
@@ -85,8 +86,11 @@ def _build_view(
     now: datetime,
     lifecycle: OsLifecycleCatalog | None,
     catalog: connectors.ConnectorPolicyCatalog | None = None,
+    destinations: Destinations | None = None,
 ) -> View:
-    return build(records, now, lifecycle=lifecycle, catalog=catalog)
+    if destinations is None:
+        return build(records, now, lifecycle=lifecycle, catalog=catalog)
+    return build(records, now, lifecycle=lifecycle, catalog=catalog, destinations=destinations)
 
 
 def _view_valid_until(
@@ -121,14 +125,23 @@ def _connector_valid_until(view: View) -> datetime | None:
 class _InventoryCache:
     """Caches the built inventory View and security device index per Runner generation."""
 
-    def __init__(self, lifecycle: OsLifecycleCatalog | None = None) -> None:
+    def __init__(
+        self,
+        lifecycle: OsLifecycleCatalog | None = None,
+        destinations: Destinations | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._lifecycle = lifecycle
+        self._destinations = destinations
         self._generation: int | None = None
         self._view: View | None = None
         self._valid_until: datetime | None = None
         self._assessment_valid_until: datetime | None = None
         self._device_index: security.DeviceIndex | None = None
+
+    @property
+    def destinations(self) -> Destinations | None:
+        return self._destinations
 
     def _is_view_fresh(self, generation: int, now: datetime) -> bool:
         if self._generation != generation or self._view is None:
@@ -190,7 +203,7 @@ class _InventoryCache:
         with self._lock:
             if self._view is not None and self._is_view_fresh(generation, now):
                 return self._view
-            view = _build_view(records, now, self._lifecycle, catalog)
+            view = _build_view(records, now, self._lifecycle, catalog, self._destinations)
             assessment_until = protection_valid_until(records, now)
             self._store_view_locked(
                 generation,
@@ -215,7 +228,7 @@ class _InventoryCache:
                 if self._view is not None:
                     self._device_index = security.index_devices(self._view)
                     return self._device_index
-            view = _build_view(records, now, self._lifecycle, catalog)
+            view = _build_view(records, now, self._lifecycle, catalog, self._destinations)
             assessment_until = protection_valid_until(records, now)
             valid_until = self._freshness(records, view, now, assessment_until)
             index = security.index_devices(view)
@@ -247,7 +260,7 @@ def _inventory_view(
     lifecycle: OsLifecycleCatalog | None = None,
 ) -> View:
     if generation is None:
-        return _build_view(records, now, lifecycle, catalog)
+        return _build_view(records, now, lifecycle, catalog, cache.destinations)
     return cache.get_view(records, generation, now, catalog)
 
 
@@ -262,9 +275,16 @@ def _load_security(
         return security.Security(configured=False)
     records, _, generation = _snapshot_runner(runner)
     catalog = _connector_catalog(security_db)
-    device_index = (
-        None if generation is None else cache.get_device_index(records, generation, now, catalog)
-    )
+    if generation is None:
+        device_index = (
+            security.index_devices(
+                _build_view(records, now, lifecycle, destinations=cache.destinations)
+            )
+            if cache.destinations is not None
+            else None
+        )
+    else:
+        device_index = cache.get_device_index(records, generation, now, catalog)
     try:
         return security.load(
             security_db, records, now, device_index=device_index, lifecycle=lifecycle
@@ -318,11 +338,12 @@ def create_app(
     *,
     security_db: Path | None = None,
     lifecycle: OsLifecycleCatalog | None = None,
+    destinations: Destinations | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(GZipMiddleware, minimum_size=GZIP_MINIMUM_SIZE)
     app.add_middleware(_SecurityHeadersMiddleware)
-    cache = _InventoryCache(lifecycle=lifecycle)
+    cache = _InventoryCache(lifecycle=lifecycle, destinations=destinations)
 
     @app.get("/livez")
     def livez() -> PlainTextResponse:
@@ -514,6 +535,15 @@ def from_env() -> FastAPI:
         runner.start()
     security_path = env("KEEP_SECURITY_DB")
     security_db = Path(security_path) if security_path else None
-    if lifecycle is not None:
-        return create_app(gate, runner, security_db=security_db, lifecycle=lifecycle)
+    destinations = Destinations.from_env()
+    if destinations == Destinations():
+        destinations = None
+    if lifecycle is not None or destinations is not None:
+        return create_app(
+            gate,
+            runner,
+            security_db=security_db,
+            lifecycle=lifecycle,
+            destinations=destinations,
+        )
     return create_app(gate, runner, security_db=security_db)
