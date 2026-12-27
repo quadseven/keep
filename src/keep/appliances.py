@@ -239,24 +239,32 @@ def assess_appliance(
     return assessment, findings, gaps
 
 
+def _report_deadlines(report: ApplianceReport, now: datetime) -> list[datetime]:
+    """Instants at which this report's judgment can change on its own."""
+    deadlines: list[datetime] = []
+    if report.expires_at is not None and report.expires_at > now:
+        deadlines.append(report.expires_at)
+    if report.reported_at is not None:
+        # A report dated ahead of now starts to speak at reported_at;
+        # the cached view must rebuild exactly then.
+        if report.reported_at > now:
+            deadlines.append(report.reported_at)
+        max_age_expiry = report.reported_at + DEFAULT_APPLIANCE_MAX_AGE
+        if max_age_expiry > now:
+            deadlines.append(max_age_expiry)
+    return deadlines
+
+
 def appliance_valid_until(
     records: Iterable[SourceRecord],
     now: datetime,
 ) -> datetime | None:
     """Earliest future instant when a fresh appliance report expires."""
-    deadlines: list[datetime] = []
-    for record in records:
-        for obs in record.observations:
-            if obs.appliance is None:
-                continue
-            if obs.appliance.expires_at is not None and obs.appliance.expires_at > now:
-                deadlines.append(obs.appliance.expires_at)
-            if obs.appliance.reported_at is not None:
-                # A report dated ahead of now starts to speak at reported_at;
-                # the cached view must rebuild exactly then.
-                if obs.appliance.reported_at > now:
-                    deadlines.append(obs.appliance.reported_at)
-                max_age_expiry = obs.appliance.reported_at + DEFAULT_APPLIANCE_MAX_AGE
-                if max_age_expiry > now:
-                    deadlines.append(max_age_expiry)
+    deadlines = [
+        deadline
+        for record in records
+        for obs in record.observations
+        if obs.appliance is not None
+        for deadline in _report_deadlines(obs.appliance, now)
+    ]
     return min(deadlines, default=None)
