@@ -205,16 +205,20 @@ def test_the_fix_names_every_branch_without_a_suggested_version() -> None:
 
 
 def test_an_entry_that_does_not_read_is_unknown() -> None:
-    # A report whose shape the collector cannot read stays one unknown scan;
-    # it never becomes a clean bill of health.
+    # A report whose shape the collector cannot read stays an unknown scan,
+    # and it still carries the digests it names - one unknown observation
+    # per digest - so it never becomes, nor hides behind, a clean bill.
     entry = _entry()
     entry["matches"] = "no"
     observations = _collect([entry])
-    assert len(observations) == 1
+    assert len(observations) == 3
     report = observations[0].image_scan
     assert report is not None
     assert report.status == "unknown"
     assert report.reason == "scan does not read"
+    assert report.digests == (MANIFEST, IMAGE_ID, REPO_DIGEST)
+    assert all(o.image_scan is report for o in observations)
+    assert [o.image_digest for o in observations] == [MANIFEST, IMAGE_ID, REPO_DIGEST]
 
 
 def test_a_short_list_fails_the_source() -> None:
