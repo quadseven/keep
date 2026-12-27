@@ -72,8 +72,12 @@ def _evaluate_router_report(
                 obs.link,
             )
         )
-    elif current is None and target is None:
+    elif not target and current is None:
         gaps.append(f"{obs.source} did not report router firmware version")
+    elif not target:
+        # An installed build with no target says nothing about whether an
+        # update exists; fail closed instead of reading healthy.
+        gaps.append(f"{obs.source} did not report router firmware target")
     return findings, gaps
 
 
@@ -248,6 +252,10 @@ def appliance_valid_until(
             if obs.appliance.expires_at is not None and obs.appliance.expires_at > now:
                 deadlines.append(obs.appliance.expires_at)
             if obs.appliance.reported_at is not None:
+                # A report dated ahead of now starts to speak at reported_at;
+                # the cached view must rebuild exactly then.
+                if obs.appliance.reported_at > now:
+                    deadlines.append(obs.appliance.reported_at)
                 max_age_expiry = obs.appliance.reported_at + DEFAULT_APPLIANCE_MAX_AGE
                 if max_age_expiry > now:
                     deadlines.append(max_age_expiry)

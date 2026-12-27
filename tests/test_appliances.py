@@ -11,6 +11,7 @@ import pytest
 
 from fixtures import mac
 from keep import web as web_module
+from keep.appliances import appliance_valid_until
 from keep.collectors.appliance import ApplianceReportCollector
 from keep.inventory import Severity, build
 from keep.model import (
@@ -177,7 +178,7 @@ def test_repeated_sighting_joins_once_and_conflicting_readings_stay_visible_and_
             role="router",
             reported_at=reported,
             firmware_current="24.10.2",
-            firmware_target=None,
+            firmware_target="24.10.2",
         ),
     )
     router_repeat = Observation(
@@ -309,6 +310,7 @@ def _router_item(**over):
         "role": "router",
         "serial": "TEST-ROUTER-REC",
         "firmware_current": "24.10.2",
+        "firmware_target": "24.10.2",
     }
     item.update(over)
     return item
@@ -476,6 +478,7 @@ def test_web_cache_invalidates_when_appliance_reading_expires(monkeypatch: pytes
             reported_at=NOW - timedelta(minutes=5),
             expires_at=expires,
             firmware_current="24.10.2",
+            firmware_target="24.10.2",
         ),
     )
     web = client([ok_record(obs, name="ApplianceReport")])
@@ -555,6 +558,66 @@ def test_an_old_cache_file_without_appliance_keys_still_loads(tmp_path: Path):
     records_c, _ = runner_b.snapshot()
     assert records_c[0].state.value == "ok"
     assert records_c[0].observations[0].appliance is None
+
+
+def test_a_router_report_without_a_target_is_unknown_on_page_and_api(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # A router that reports its installed build but no target has said
+    # nothing about whether an update exists. Fail closed: unknown coverage
+    # with a gap, never healthy, on the read API and the page alike.
+    _freeze_now(monkeypatch, NOW)
+    reported = NOW - timedelta(hours=2)
+    obs = Observation(
+        source="ApplianceReport",
+        ref="r-notarget",
+        observed_at=NOW,
+        kind=Kind.NETWORK_DEVICE,
+        name="quiet-router.example",
+        serial="TEST-ROUTER-NOTARGET",
+        online=True,
+        appliance=ApplianceReport(
+            role="router",
+            reported_at=reported,
+            expires_at=NOW + timedelta(hours=12),
+            firmware_current="24.10.2",
+            firmware_target=None,
+        ),
+    )
+    web = client([ok_record(obs, name="ApplianceReport")])
+    router = _api_devices(web)["quiet-router.example"]
+    assert router["status"] == "unknown"
+    assert router["appliance"]["status"] == "unknown"
+    assert any("did not report router firmware target" in gap for gap in router["unknown"])
+    assert router["findings"] == []
+
+    html = web.get("/", headers=HEADERS).text
+    assert "quiet-router.example" in html
+    assert "did not report router firmware target" in html
+
+
+def test_a_future_dated_report_becomes_visible_to_the_cache_at_its_reporting_time():
+    # A report dated ahead of now reads unknown today, and the built view is
+    # cached; the cache must know to rebuild at reported_at, when the report
+    # starts to speak, the same way the connector deadline does.
+    obs = Observation(
+        source="ApplianceReport",
+        ref="r-future",
+        observed_at=NOW,
+        kind=Kind.NETWORK_DEVICE,
+        name="misdated-router.example",
+        serial="TEST-ROUTER-FUTURE",
+        online=True,
+        appliance=ApplianceReport(
+            role="router",
+            reported_at=NOW + timedelta(hours=3),
+            expires_at=NOW + timedelta(days=2),
+            firmware_current="24.10.2",
+            firmware_target="24.10.2",
+        ),
+    )
+    records = [ok_record(obs, name="ApplianceReport")]
+    assert appliance_valid_until(records, NOW) == NOW + timedelta(hours=3)
 
 
 class _OneShot:
