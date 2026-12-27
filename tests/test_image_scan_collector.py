@@ -1,85 +1,39 @@
-"""Tests for the image vulnerability scan report collector (#4/#105)."""
+"""Tests for the image vulnerability scan report collector (#4/#105).
+
+Every report shape comes from ``fixture_image_scan_report.REPORT``, the
+scanner's own golden shape at a present release - no fixture is bent to
+fit the reader here.
+"""
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import UTC, datetime
 
 import pytest
 
+from fixture_image_scan_report import REPORT
 from keep.model import Kind, SourceError, SourceState
 
 NOW = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
-FEED_BUILT = "2026-12-27T02:30:00Z"
-DIGEST_A = "sha256:" + "a" * 64
+BUILT_AT = datetime(2026, 12, 27, 2, 30, tzinfo=UTC)
+SCANNED_AT = datetime(2026, 12, 27, 8, 0, tzinfo=UTC)
+MANIFEST = "sha256:" + "1" * 64
+IMAGE_ID = "sha256:" + "2" * 64
+REPO_DIGEST = "sha256:" + "a" * 64
 
 
-def _grype_entry(
-    *,
-    digest: str = DIGEST_A,
-    built: object = FEED_BUILT,
-    timestamp: str = "2026-12-27T08:00:00Z",
-    matches: object | None = None,
-) -> dict:
-    """One scan entry exactly as the scanner writes it (schema read from its
-    own repository: matches, source.target, distro, descriptor)."""
-    if matches is None:
-        matches = [
-            {
-                "vulnerability": {
-                    "id": "CVE-2026-1111",
-                    "dataSource": "https://security.example.test/vuln/CVE-2026-1111",
-                    "severity": "High",
-                    "urls": [],
-                    "description": "A made-up flaw in a made-up package.",
-                    "cvss": [],
-                    "fix": {"versions": ["2.0.0"], "state": "fixed"},
-                    "advisories": [],
-                    "risk": 12.5,
-                },
-                "relatedVulnerabilities": [],
-                "matchDetails": [{"type": "exact-direct-match", "matcher": "dpkg-matcher"}],
-                "artifact": {
-                    "id": "pkg-1",
-                    "name": "libmadeup",
-                    "version": "1.2.3",
-                    "type": "deb",
-                    "locations": [],
-                    "language": "",
-                    "licenses": [],
-                    "cpes": [],
-                    "purl": "pkg:deb/libmadeup@1.2.3",
-                    "upstreams": [],
-                },
-            }
-        ]
-    entry = {
-        "matches": matches,
-        "relatedVulnerabilities": [],
-        "source": {
-            "type": "image",
-            "target": {
-                "userInput": "registry.example.test/team/app:1.0",
-                "imageID": "sha256:" + "b" * 64,
-                "manifestDigest": digest,
-                "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
-                "tags": [],
-                "imageSize": 65,
-                "layers": [],
-                "manifest": None,
-                "config": None,
-                "repoDigests": [],
-                "architecture": "amd64",
-                "os": "linux",
-            },
-        },
-        "distro": {"name": "bookworm", "version": "12", "idLike": ["debian"]},
-        "descriptor": {
-            "name": "grype",
-            "version": "0.87.0",
-            "db": {"Built": built, "SchemaVersion": 5, "Checksum": "sha256:deadbeef"},
-            "timestamp": timestamp,
-        },
-    }
+def _entry() -> dict:
+    # One scan entry exactly as the scanner writes it at a present release;
+    # each test bends the one field it is about.
+    return deepcopy(REPORT)
+
+
+def _without_image_digests(entry: dict) -> dict:
+    target = entry["source"]["target"]
+    del target["manifestDigest"]
+    del target["imageID"]
+    del target["repoDigests"]
     return entry
 
 
@@ -103,64 +57,143 @@ def _collect(document: object):
     return collector.collect()
 
 
-def test_a_scan_document_becomes_digest_keyed_observations() -> None:
-    # Ticket #4/#105: the collector turns each scan entry the scanner wrote
-    # into one digest-keyed observation with the advisory, severity, fix and
-    # the feed time the database itself carries.
-    observations = _collect([_grype_entry()])
-    assert len(observations) == 1
-    obs = observations[0]
+def _assert_report_level(report) -> None:
+    # The report the collector hands over, at its own level: the times are
+    # the scan's own and the database build time, the scanner names itself.
+    assert report.status == "ok"
+    assert report.digest == MANIFEST
+    assert report.scanner == "grype"
+    assert report.scanned_at == SCANNED_AT
+    assert report.feed_updated_at == BUILT_AT
+
+
+def _assert_mapped_match(match) -> None:
+    # One affected row mapped as the matcher reads it: the fix is the
+    # scanner's own suggested version for the installed branch.
+    assert match.advisory == "CVE-2026-1001"
+    assert match.package == "libexample"
+    assert match.installed == "2.0.0"
+    assert match.severity == "Critical"
+    assert match.fixed_version == "3.1.0"
+    assert match.link == "https://advisories.example.test/CVE-2026-1001"
+
+
+def _observation_for(observations, digest: str):
+    keyed = [obs for obs in observations if obs.image_digest == digest]
+    assert len(keyed) == 1
+    return keyed[0]
+
+
+def test_a_present_release_report_reads_ok() -> None:
+    # A report in the shape the scanner writes today (database time under
+    # descriptor.db.status.built) reads as a real scan: the advisory, the
+    # severity, the scanner's suggested fix and the feed time come through.
+    observations = _collect([_entry()])
+    obs = _observation_for(observations, MANIFEST)
     assert obs.source == "ImageScan"
-    assert obs.image_digest == DIGEST_A
     assert obs.kind is Kind.WORKLOAD
+    assert obs.ref == MANIFEST
     report = obs.image_scan
     assert report is not None
-    assert report.status == "ok"
-    assert report.digest == DIGEST_A
-    assert report.scanner == "grype"
-    assert report.scanned_at == datetime(2026, 12, 27, 8, 0, tzinfo=UTC)
-    assert report.feed_updated_at == datetime(2026, 12, 27, 2, 30, tzinfo=UTC)
+    _assert_report_level(report)
     (match,) = report.matches
-    assert match.advisory == "CVE-2026-1111"
-    assert match.package == "libmadeup"
-    assert match.installed == "1.2.3"
-    assert match.severity == "High"
-    assert match.fixed_version == "2.0.0"
-    assert match.link == "https://security.example.test/vuln/CVE-2026-1111"
+    _assert_mapped_match(match)
 
 
-def test_an_entry_without_a_digest_is_unknown_not_clean() -> None:
-    # Doubt never calls an image protected: an entry that names no digest is
-    # one unknown scan, with the reason, and the rest of the batch stands.
-    entry = _grype_entry()
-    entry["source"]["target"]["manifestDigest"] = None
-    entry["source"]["target"]["imageID"] = "not-a-digest"
-    observations = _collect([entry])
-    assert len(observations) == 1
-    report = observations[0].image_scan
+def test_the_scan_stands_for_every_digest_it_carries() -> None:
+    # One scan speaks for the manifest it scanned, the image config and the
+    # repository digest - the cluster names the repository digest for a
+    # multi-platform image, so the report is keyed under each of them, and
+    # it is still ONE scan: one report object behind every digest.
+    observations = _collect([_entry()])
+    assert sorted(obs.image_digest for obs in observations) == sorted(
+        [MANIFEST, IMAGE_ID, REPO_DIGEST]
+    )
+    reports = [obs.image_scan for obs in observations]
+    assert all(report is reports[0] for report in reports)
+    assert all(obs.ref == obs.image_digest for obs in observations)
+    assert reports[0].status == "ok"
+
+
+def test_a_v5_report_with_a_flat_lowercase_built_still_reads() -> None:
+    # Older reports carry the database build time directly under
+    # descriptor.db, lowercase: those still read.
+    entry = _entry()
+    entry["descriptor"]["db"] = {
+        "built": "2026-12-27T02:30:00Z",
+        "schemaVersion": "5.1.0",
+        "checksum": "sha256:" + "c" * 64,
+    }
+    report = _observation_for(_collect([entry]), MANIFEST).image_scan
+    assert report is not None
+    assert report.status == "ok"
+    assert report.feed_updated_at == BUILT_AT
+
+
+def test_a_database_marked_invalid_is_unknown() -> None:
+    # A database that reports itself invalid cannot stand under any row of
+    # the scan: the scan is unknown, with the reason, never clean.
+    entry = _entry()
+    entry["descriptor"]["db"]["status"]["valid"] = False
+    report = _observation_for(_collect([entry]), MANIFEST).image_scan
     assert report is not None
     assert report.status == "unknown"
-    assert report.reason == "scan has no image digest"
+    assert report.reason == "vulnerability database is marked invalid"
+
+
+def test_a_database_reporting_an_error_is_unknown() -> None:
+    # Same for a database status that carries an error.
+    entry = _entry()
+    entry["descriptor"]["db"]["status"]["error"] = "checksum mismatch"
+    report = _observation_for(_collect([entry]), MANIFEST).image_scan
+    assert report is not None
+    assert report.status == "unknown"
+    assert report.reason == "vulnerability database reports an error"
 
 
 def test_an_entry_without_a_database_time_is_unknown() -> None:
     # A scan whose vulnerability database time is missing cannot prove its
     # data is current: that one scan is unknown, with the reason.
-    entry = _grype_entry(built=None)
-    entry["descriptor"]["timestamp"] = ""
-    observations = _collect([entry])
-    report = observations[0].image_scan
+    entry = _entry()
+    del entry["descriptor"]["db"]["status"]["built"]
+    report = _observation_for(_collect([entry]), MANIFEST).image_scan
     assert report is not None
     assert report.status == "unknown"
     assert report.reason == "scan has no database time"
 
 
+def test_an_entry_without_a_digest_is_unknown_not_clean() -> None:
+    # Doubt never calls an image protected: an entry that names no digest at
+    # all is one unknown scan, with the reason, and the rest of the batch
+    # stands.
+    entry = _without_image_digests(_entry())
+    observations = _collect([entry])
+    assert len(observations) == 1
+    report = observations[0].image_scan
+    assert report is not None
+    assert report.status == "unknown"
+    assert report.digest is None
+    assert report.reason == "scan has no image digest"
+
+
+def test_the_fix_names_every_branch_without_a_suggested_version() -> None:
+    # When the scanner does not suggest a fix for the installed branch, the
+    # reader names every fixed branch it published - not just the first.
+    entry = _entry()
+    del entry["matches"][0]["matchDetails"][0]["fix"]
+    report = _observation_for(_collect([entry]), MANIFEST).image_scan
+    assert report is not None
+    (match,) = report.matches
+    assert match.fixed_version == "2.0.1 or 3.1.0"
+
+
 def test_an_entry_that_does_not_read_is_unknown() -> None:
     # A report whose shape the collector cannot read stays one unknown scan;
     # it never becomes a clean bill of health.
-    entry = _grype_entry()
+    entry = _entry()
     entry["matches"] = "no"
     observations = _collect([entry])
+    assert len(observations) == 1
     report = observations[0].image_scan
     assert report is not None
     assert report.status == "unknown"
@@ -174,7 +207,21 @@ def test_a_short_list_fails_the_source() -> None:
     with pytest.raises(SourceError):
         _collect("no")
     with pytest.raises(SourceError):
-        _collect([_grype_entry(), 5])
+        _collect([_entry(), 5])
+
+
+def test_a_failed_fetch_never_yields_a_clean_bill() -> None:
+    # When the fetch itself fails, the collector has nothing to say: the
+    # error carries out of collect() and the runner fails the source - no
+    # clean bill is ever handed over.
+    from keep.collectors.image_scan import ImageScanCollector
+
+    def failing_fetch(url, *, headers=None, trust_pem=None, limits=None):
+        raise TimeoutError("cannot reach the source")
+
+    collector = ImageScanCollector("https://scanner.example.test/reports.json", fetch=failing_fetch)
+    with pytest.raises(TimeoutError):
+        collector.collect()
 
 
 def test_too_many_scans_fail_the_source() -> None:
@@ -182,7 +229,7 @@ def test_too_many_scans_fail_the_source() -> None:
     from keep.collectors.image_scan import MAX_SCANS
 
     with pytest.raises(SourceError):
-        _collect([_grype_entry() for _ in range(MAX_SCANS + 1)])
+        _collect([_entry() for _ in range(MAX_SCANS + 1)])
 
 
 def test_not_configured_names_the_scan_url() -> None:
@@ -219,9 +266,7 @@ def test_an_unknown_scan_survives_the_state_round_trip(tmp_path) -> None:
     # must load back: doubt stays readable, it never breaks the state file.
     from keep.runner import Runner
 
-    entry = _grype_entry()
-    entry["source"]["target"]["manifestDigest"] = None
-    entry["source"]["target"]["imageID"] = "not-a-digest"
+    entry = _without_image_digests(_entry())
 
     class _Collector:
         name = "ImageScan"

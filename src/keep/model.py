@@ -124,6 +124,9 @@ class ImageScanReport:
     scanner: str | None = None
     matches: tuple[VulnerabilityMatch, ...] = ()
     reason: str | None = None
+    # Every digest the scan speaks for - the manifest, the image config and
+    # the repository digest - first is the one `digest` names.
+    digests: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

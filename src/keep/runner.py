@@ -247,6 +247,9 @@ def _deserialize_image_scan(raw: Any) -> ImageScanReport | None:
         )
         for m in raw_matches
     )
+    raw_digests = raw.get("digests", [])
+    if not isinstance(raw_digests, list) or not all(isinstance(d, str) for d in raw_digests):
+        raise ValueError("image_scan digests must be a list of strings")
     return ImageScanReport(
         digest=_opt_str(raw, "digest"),
         status=_req_str(raw, "status"),
@@ -255,6 +258,7 @@ def _deserialize_image_scan(raw: Any) -> ImageScanReport | None:
         scanner=_opt_str(raw, "scanner"),
         matches=matches,
         reason=_opt_str(raw, "reason"),
+        digests=tuple(raw_digests),
     )
 
 

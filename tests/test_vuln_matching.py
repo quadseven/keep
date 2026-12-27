@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from fixture_image_scan_report import REPORT
 from keep import web as keep_web
 from keep.collectors.image_scan import ImageScanCollector
 from keep.inventory import Severity, build
@@ -20,13 +23,33 @@ from keep.model import (
 )
 from keep.runner import Runner
 from keep.vuln_matching import vulnerability_valid_until
-from test_image_scan_collector import _grype_entry
 from test_web import HEADERS, client
 
 NOW = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
 FEED_AT = NOW - timedelta(hours=3)
 DIGEST_A = "sha256:" + "a" * 64
 DIGEST_B = "sha256:" + "b" * 64
+MANIFEST_DIGEST = "sha256:" + "1" * 64
+REPO_DIGEST = "sha256:" + "a" * 64
+
+
+def _clean_entry() -> dict:
+    """The scanner's shape with no match rows: the distribution's own data
+    fixes the package in the build the image carries, so no row exists."""
+    entry = deepcopy(REPORT)
+    entry["matches"] = []
+    return entry
+
+
+def _entry_scanning(entry: dict, digest: str) -> dict:
+    # Point one scan at one image digest: manifest, image config and the
+    # repository digest behind it all carry it, so the scan speaks for that
+    # digest and the workload names it.
+    target = entry["source"]["target"]
+    target["imageID"] = digest
+    target["manifestDigest"] = digest
+    target["repoDigests"] = ["registry.example.test/team/service@" + digest]
+    return entry
 
 
 def _ok(name: str, items: list[Observation]) -> SourceRecord:
@@ -94,6 +117,27 @@ def _freeze(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> None:
     monkeypatch.setattr(keep_web, "datetime", _Frozen)
 
 
+def _assert_patched_device_draws_no_row(device) -> None:
+    # The patched image is clean and protected: no row was invented for it.
+    assert device.findings == []
+    assert device.protection.status == "protected"
+    assert device.vulnerability_scan is not None
+    assert device.vulnerability_scan.status == "clean"
+
+
+def _assert_affected_device_names_the_row(device) -> None:
+    # The affected image draws one row carrying the advisory, the severity,
+    # the scanner's fix, the feed's date and a link to the source.
+    (finding,) = device.findings
+    assert finding.severity is Severity.CRITICAL and finding.kind == "vulnerability"
+    for token in ("CVE-2026-1001", "libexample 2.0.0", "fix 3.1.0", "feed 2026-12-27"):
+        assert token in finding.summary, finding.summary
+    (match,) = device.vulnerability_scan.matches
+    assert match.link == "https://advisories.example.test/CVE-2026-1001"
+    assert match.severity == "critical"
+    assert device.protection.status == "unprotected"
+
+
 def test_a_backported_package_draws_no_row_and_an_affected_one_names_the_advisory() -> None:
     """Box 1, through the real collector: the scanner reads the
     distribution's own data, so a package fixed in the distro build the
@@ -101,54 +145,45 @@ def test_a_backported_package_draws_no_row_and_an_affected_one_names_the_advisor
     protected - while a genuinely affected version draws one row carrying
     the advisory, its severity, the fixed version, a link and the feed's
     date."""
-    backported = _grype_entry(digest=DIGEST_A, matches=[])
-    row = {
-        "vulnerability": {
-            "id": "CVE-2026-1111",
-            "dataSource": "https://security.example.test/vuln/CVE-2026-1111",
-            "severity": "Critical",
-            "urls": [],
-            "cvss": [],
-            "fix": {"versions": ["3.0.7-16.el9_2"], "state": "fixed"},
-            "advisories": [],
-        },
-        "matchDetails": [{"type": "exact-direct-match", "matcher": "dpkg-matcher"}],
-        "artifact": {
-            "name": "openssl",
-            "version": "3.0.7-15.el9_2",
-            "type": "deb",
-            "purl": "pkg:rpm/openssl@3.0.7-15.el9_2",
-        },
-    }
-    affected = _grype_entry(digest=DIGEST_B, matches=[row])
+    patched = _entry_scanning(_clean_entry(), DIGEST_A)
+    affected = _entry_scanning(deepcopy(REPORT), DIGEST_B)
     view = build(
         [
             _ok(
                 "Kubernetes", [_wl("w1", "patched-svc", DIGEST_A), _wl("w2", "vuln-svc", DIGEST_B)]
             ),
-            _scanned_by_collector(backported, affected),
+            _scanned_by_collector(patched, affected),
         ],
         NOW,
     )
     devs = {d.name: d for d in view.attention + view.healthy + view.unknown}
-    assert devs["patched-svc"].findings == []
-    assert devs["patched-svc"].protection.status == "protected"
-    assert devs["patched-svc"].vulnerability_scan is not None
-    assert devs["patched-svc"].vulnerability_scan.status == "clean"
+    _assert_patched_device_draws_no_row(devs["patched-svc"])
+    _assert_affected_device_names_the_row(devs["vuln-svc"])
 
-    f = devs["vuln-svc"].findings[0]
-    assert f.severity is Severity.CRITICAL and f.kind == "vulnerability"
-    for token in (
-        "CVE-2026-1111",
-        "openssl 3.0.7-15.el9_2",
-        "fix 3.0.7-16.el9_2",
-        "feed 2026-12-27",
-    ):
-        assert token in f.summary, f.summary
-    (match,) = devs["vuln-svc"].vulnerability_scan.matches
-    assert match.link == "https://security.example.test/vuln/CVE-2026-1111"
-    assert match.severity == "critical"
-    assert devs["vuln-svc"].protection.status == "unprotected"
+
+def test_one_scan_speaks_once_for_a_workload_naming_two_of_its_digests() -> None:
+    """One scan is stored under the manifest digest AND the repository
+    digest - the cluster names the repository digest for a multi-platform
+    image. A pod whose containers name two of the scan's digests is still
+    one image: the advisory stands once and the match is counted once,
+    never twice."""
+    pod = [
+        _wl("pod:app", "checkout", MANIFEST_DIGEST, serial="TEST-POD-0001"),
+        _wl("pod:proxy", "checkout", REPO_DIGEST, serial="TEST-POD-0001"),
+    ]
+    view = build(
+        [
+            _ok("Kubernetes", pod),
+            _scanned_by_collector(deepcopy(REPORT)),
+        ],
+        NOW,
+    )
+    (device,) = [d for d in view.attention if d.name == "checkout"]
+    assert len(device.findings) == 1, [f.summary for f in device.findings]
+    assert len(device.vulnerability_scan.matches) == 1
+    (match,) = device.vulnerability_scan.matches
+    assert match.advisory == "CVE-2026-1001"
+    assert "1 vulnerability match" in device.vulnerability_scan.reason
 
 
 def test_two_replicas_reuse_one_digest_scan_and_replacement_loses_verdict() -> None:
@@ -223,11 +258,26 @@ def test_an_unreadable_or_untimely_scan_fails_closed(
     assert view.unknown[0].protection.status == expected
 
 
-def test_protection_on_both_surfaces_and_lost_when_unready_stale_or_affected(
+def _assert_protected_on_both_surfaces(api_device, html: str) -> None:
+    assert api_device["status"] == "healthy"
+    assert api_device["protection"]["status"] == "protected"
+    assert api_device["vulnerability_scan"]["status"] == "clean"
+    assert "Protection: protected" in html
+    assert "Image scan: clean" in html
+
+
+def _assert_aged_on_both_surfaces(api_device, html: str) -> None:
+    assert api_device["status"] == "unknown"
+    assert api_device["protection"]["status"] == "stale"
+    assert "Protection: protected" not in html
+    assert "Protection: stale" in html
+
+
+def test_protection_on_both_surfaces_and_lost_when_evidence_ages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Box 3: clean current scan + ready instance => protected on API & HTML;
-    unready instance, aged evidence, or a match removes protected on both."""
+    past the one-day age of the evidence, the verdict expires on both."""
     clean = [
         _ok("Kubernetes", [_wl("w1", "checkout-api", DIGEST_A, online=True)]),
         _ok("ImageScan", [_scan(DIGEST_A)]),
@@ -237,13 +287,23 @@ def test_protection_on_both_surfaces_and_lost_when_unready_stale_or_affected(
 
     _freeze(monkeypatch, NOW)
     app = client(clean)
-    api_ok = app.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]
-    html_ok = app.get("/", headers=HEADERS).text
-    assert api_ok["status"] == "healthy"
-    assert api_ok["protection"]["status"] == "protected"
-    assert api_ok["vulnerability_scan"]["status"] == "clean"
-    assert "Protection: protected" in html_ok and "Image scan: clean" in html_ok
+    _assert_protected_on_both_surfaces(
+        app.get("/api/v1/devices", headers=HEADERS).json()["devices"][0],
+        app.get("/", headers=HEADERS).text,
+    )
 
+    _freeze(monkeypatch, NOW + timedelta(hours=25))
+    _assert_aged_on_both_surfaces(
+        app.get("/api/v1/devices", headers=HEADERS).json()["devices"][0],
+        app.get("/", headers=HEADERS).text,
+    )
+
+
+def test_unready_instance_or_critical_match_removes_protection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Box 3: an unready instance reads unprotected, and a critical match
+    removes protected on BOTH API and HTML page."""
     unready = build(
         [
             _ok("Kubernetes", [_wl("w1", "checkout-api", DIGEST_A, online=False)]),
@@ -253,15 +313,6 @@ def test_protection_on_both_surfaces_and_lost_when_unready_stale_or_affected(
     )
     assert unready.attention[0].protection.status == "unprotected"
 
-    # Aged evidence expires the verdict on BOTH API and HTML page: past the
-    # one-day age of the scan, nothing fresh stands under it any more.
-    _freeze(monkeypatch, NOW + timedelta(hours=25))
-    api_exp = app.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]
-    html_exp = app.get("/", headers=HEADERS).text
-    assert api_exp["status"] == "unknown" and api_exp["protection"]["status"] == "stale"
-    assert "Protection: protected" not in html_exp and "Protection: stale" in html_exp
-
-    # A critical match removes protected on BOTH API and HTML page.
     _freeze(monkeypatch, NOW)
     crit = _m("CVE-2026-9999", "libssl", "3.0.1", "critical", fix="3.0.2")
     crit_app = client(
@@ -272,17 +323,29 @@ def test_protection_on_both_surfaces_and_lost_when_unready_stale_or_affected(
     )
     api_crit = crit_app.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]
     html_crit = crit_app.get("/", headers=HEADERS).text
-    assert api_crit["status"] == "attention" and api_crit["protection"]["status"] == "unprotected"
+    assert api_crit["status"] == "attention"
+    assert api_crit["protection"]["status"] == "unprotected"
     assert api_crit["vulnerability_scan"]["matches"][0]["advisory"] == "CVE-2026-9999"
     assert api_crit["vulnerability_scan"]["matches"][0]["fixed_version"] == "3.0.2"
     assert "Protection: protected" not in html_crit
-    assert "Protection: unprotected" in html_crit and "CVE-2026-9999" in html_crit
+    assert "Protection: unprotected" in html_crit
+    assert "CVE-2026-9999" in html_crit
 
 
 def test_runner_snapshot_round_trips_image_scan(tmp_path: Path) -> None:
-    """Cached snapshots preserve ImageScanReport and VulnerabilityMatch fields."""
+    """Cached snapshots preserve ImageScanReport and VulnerabilityMatch fields,
+    including the digest set: an alias observation must still index after a
+    restart, so the set the scan speaks for cannot be lost on the way
+    through the state file."""
     cache = tmp_path / "snapshot.json"
     match = _m("CVE-2026-1234", "zlib", "1.2.11", "high", fix="1.2.13")
+    observation = _scan(DIGEST_B, matches=(match,))
+    report = observation.image_scan
+    assert report is not None
+    observation = replace(
+        observation,
+        image_scan=replace(report, digest=DIGEST_A, digests=(DIGEST_A, DIGEST_B)),
+    )
 
     class _Collector:
         name = "ImageScan"
@@ -291,12 +354,13 @@ def test_runner_snapshot_round_trips_image_scan(tmp_path: Path) -> None:
             return []
 
         def collect(self):
-            return [_scan(DIGEST_A, matches=(match,))]
+            return [observation]
 
     Runner([_Collector()], 60.0, cache_path=cache).collect_once()  # type: ignore[list-item]
     records, _ = Runner([_Collector()], 60.0, cache_path=cache).snapshot()  # type: ignore[list-item]
     scan = records[0].observations[0].image_scan
     assert scan is not None and scan.digest == DIGEST_A and scan.scanner == "grype"
+    assert scan.digests == (DIGEST_A, DIGEST_B)
     assert len(scan.matches) == 1 and scan.matches[0].advisory == "CVE-2026-1234"
     assert scan.matches[0].fixed_version == "1.2.13"
 

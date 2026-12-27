@@ -99,19 +99,23 @@ def _index_observation(
     obs: Observation, record: SourceRecord, by_digest: _Scans, rejected: dict[str, str]
 ) -> None:
     """One scan observation lands under the digest it names, or is rejected
-    with a fixed reason when the report and the storage disagree."""
+    with a fixed reason when the report and the storage disagree. The
+    disagreement follows the same set the report carries: a digest among
+    those the report speaks for is not a different digest."""
     report = obs.image_scan
     if report is None:
         return
     named = _norm_digest(report.digest)
     stored = _norm_digest(obs.image_digest)
-    if named is None or stored is None or named != stored:
+    carried = {_norm_digest(d) for d in report.digests}
+    carried.discard(None)
+    if named is None or stored is None or (named != stored and stored not in carried):
         reason = _NO_DIGEST if named is None else _OTHER_DIGEST
         for digest in (named, stored):
             if digest is not None:
                 rejected.setdefault(digest, reason)
         return
-    by_digest.setdefault(named, []).append((report, record))
+    by_digest.setdefault(stored, []).append((report, record))
 
 
 def index_image_scans(records: Iterable[SourceRecord]) -> tuple[_Scans, dict[str, str], bool]:
@@ -243,9 +247,26 @@ def _workload_protection(
     )
 
 
+def _affected_rows(parts: list[_Evaluation]) -> tuple[_Findings, list[VulnerabilityMatch]]:
+    """Every affected part's findings and rows, each said once: one scan
+    stored under several digests is still ONE scan, so a workload naming
+    two of its digests reads the advisory once and counts the match once -
+    and two containers running the same affected build say it once too."""
+    findings = [
+        f
+        for _scan, part_findings, _gaps in parts
+        if _scan.status == "affected"
+        for f in part_findings
+    ]
+    matches = [
+        m for scan, _findings, _gaps in parts if scan.status == "affected" for m in scan.matches
+    ]
+    return list(dict.fromkeys(findings)), list(_worst_rows(tuple(matches)))
+
+
 def _merge(parts: list[_Evaluation], observations: list[Observation]) -> _Evaluation:
     """Several images, each with its own verdict: the worst verdict speaks,
-    and every affected image's findings stand side by side."""
+    and every affected image's findings stand side by side - said once."""
     worst = max(
         (part[0] for part in parts),
         key=lambda scan: (
@@ -255,19 +276,12 @@ def _merge(parts: list[_Evaluation], observations: list[Observation]) -> _Evalua
     )
     if worst.status != "affected":
         return worst, [], [gap for _s, _f, part_gaps in parts for gap in part_gaps]
-    findings: _Findings = []
-    matches: list[VulnerabilityMatch] = []
-    gaps = []
-    for scan, part_findings, part_gaps in parts:
-        if scan.status == "affected":
-            findings.extend(part_findings)
-            matches.extend(scan.matches)
-        gaps.extend(part_gaps)
+    findings, matches = _affected_rows(parts)
     matches.sort(key=lambda m: (-_rank(m.severity), m.advisory.casefold(), m.package.casefold()))
     merged = replace(
         worst, matches=tuple(matches), reason=f"{len(matches)} vulnerability match(es)"
     )
-    return merged, findings, gaps
+    return merged, findings, [gap for _s, _f, part_gaps in parts for gap in part_gaps]
 
 
 def _workload_digests(observations: list[Observation]) -> tuple[list[str], bool]:

@@ -1,4 +1,4 @@
-"""Attack tests for the keep#105 draft. These fail on the applied patch."""
+"""Attack tests for ticket 105's matching: verdicts that must split by digest, not blur."""
 
 from __future__ import annotations
 
