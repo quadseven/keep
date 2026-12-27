@@ -640,7 +640,7 @@ def test_workload_has_no_endpoint_antivirus_requirement(tmp_path: Path, monkeypa
 
 
 def test_action1_collector_reads_managed_protection_and_fails_closed_on_bad_payload():
-    # Source: #103 What to build (managed endpoint report) + src/keep/AGENTS.md (collectors fail closed).
+    # Source: #103 What to build (managed endpoint report) + src/keep/AGENTS.md (fail closed).
     good_endpoint = {
         "id": "TEST-EP-1",
         "name": "win-host.example",
