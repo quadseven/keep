@@ -972,14 +972,19 @@ def test_the_digest_link_passes_the_allowlist(tmp_path: Path):
     payload_text = json.dumps(chat.sent[0].to_payload())
     assert "unlisted.example.net" not in payload_text
     by_name = {item.subject_name: item for item in chat.sent[0].items}
-    # The kept link stands on the message as a whole line, compared with
-    # ==: the digest says exactly this line and nothing more about it.
-    kept = by_name["TEST-KEPT"]
-    kept_line = (
-        f"- [{kept.severity}] {kept.subject_name}: {kept.summary} "
-        f"(action: {kept.action}, episode {kept.episode}) {kept.link}"
+    # The kept link stands on the message as one whole line, written out the
+    # way a person reads it and compared with ==: the digest says exactly this
+    # line and nothing more about it.
+    kept_line = next(
+        line
+        for line in chat.sent[0].text.splitlines()
+        if line.startswith("- [critical] TEST-KEPT:")
     )
-    assert kept_line in chat.sent[0].text.splitlines()
+    assert (
+        kept_line == "- [critical] TEST-KEPT: 1 critical vulnerabilities"
+        " (action: Review critical vulnerability, episode 1)"
+        " https://console.example.com/device/2"
+    )
     assert by_name["TEST-GATED"].link is None
     assert by_name["TEST-KEPT"].link == "https://console.example.com/device/2"
 
