@@ -30,6 +30,32 @@ class Kind(Enum):
 
 
 @dataclass(frozen=True)
+class ProtectionReport:
+    """Dated endpoint protection evidence reported by a source."""
+
+    source_kind: str
+    provider: str | None = None
+    realtime_enabled: bool | None = None
+    definitions_current: bool | None = None
+    assessed_at: datetime | None = None
+    last_scan_at: datetime | None = None
+    scan_mode: str | None = None
+    installed: bool | None = None
+
+
+@dataclass(frozen=True)
+class SupportReport:
+    """Dated operating system support lifecycle evidence."""
+
+    edition: str | None = None
+    release: str | None = None
+    end_of_support_on: str | None = None
+    published_on: str | None = None
+    source: str | None = None
+    link: str | None = None
+
+
+@dataclass(frozen=True)
 class ConnectorBuildReport:
     """Installed connector build evidence from a management inventory report.
 
@@ -74,6 +100,11 @@ class Observation:
     parent_ref: str | None = None
     parent_name: str | None = None
     link: str | None = None
+    os_family: str | None = None
+    os_edition: str | None = None
+    os_release: str | None = None
+    protection: ProtectionReport | None = None
+    support: SupportReport | None = None
     # Installed connector build report from the management inventory.
     connector: ConnectorBuildReport | None = None
 

@@ -150,16 +150,22 @@ def test_a_claimed_control_or_breach_status_requires_a_valid_date(security_db):
 
 @pytest.fixture
 def security_with_devices(security_db):
-    with closing(sqlite3.connect(security_db)) as db:
+    with closing(sqlite3.connect(security_db)) as db, db:
         db.execute("PRAGMA synchronous = OFF")
-        db.executescript("""
+        db.execute(
+            """
             INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
                 (1, 'Action1', 'TEST-ENDPOINT-1', 'TEST-LABEL-1'),
-                (1, 'UniFi', '00:00:5e:00:53:01', 'TEST-LABEL-1'),
-                (1, 'UniFi', '00:00:5e:00:53:02', 'TEST-LABEL-2'),
+                (1, 'UniFi', ?, 'TEST-LABEL-1'),
+                (1, 'UniFi', ?, 'TEST-LABEL-2'),
                 (1, 'Action1', 'TEST-ENDPOINT-4', 'TEST-UNREAD'),
                 (2, 'Action1', 'TEST-ENDPOINT-3', 'TEST-LABEL-3');
-        """)
+        """,
+            (
+                mac(1),
+                mac(2),
+            ),
+        )
     worst = obs(
         "TEST-WORST <i>",
         ref="TEST-ENDPOINT-1",
@@ -547,20 +553,23 @@ def test_load_reuses_supplied_device_index_and_matches_standalone_output(monkeyp
 def test_device_owners_match_case_insensitive_source_ref_and_normalized_macs(security_db):
     # RFC 7042 documentation range (00:00:5E:00:53:xx); hyphenated literals are
     # hyphen-formatted variants of 00:00:5E:00:53:xx to test normalization.
-    with closing(sqlite3.connect(security_db)) as db:
-        db.executescript("""
+    with closing(sqlite3.connect(security_db)) as db, db:
+        db.execute(
+            """
             INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
                 (1, 'action1', '  test-endpoint-1  ', 'TEST-LABEL-1'),
                 -- RFC 7042 documentation range (00:00:5E:00:53:xx), hyphen-formatted variant
                 (1, 'UNIFI', '00-00-5E-00-53-01', 'TEST-LABEL-1'),
                 -- RFC 7042 documentation range (00:00:5E:00:53:xx)
-                (1, '  UniFi  ', '00:00:5E:00:53:02', 'TEST-LABEL-2');
-        """)
+                (1, '  UniFi  ', ?, 'TEST-LABEL-2');
+        """,
+            (mac(2).upper(),),
+        )
     computer = obs(
         "TEST-JOINED-HOST",
         ref="TEST-ENDPOINT-1",
         # RFC 7042 documentation range (00:00:5E:00:53:xx), hyphen-formatted variant
-        # of 00:00:5e:00:53:01 to test normalization.
+        # of the first fixture to test normalization.
         macs=("00-00-5E-00-53-01",),
         updates_critical=3,
     )
@@ -573,15 +582,15 @@ def test_device_owners_match_case_insensitive_source_ref_and_normalized_macs(sec
                 source="UniFi",
                 kind=Kind.CLIENT,
                 # RFC 7042 documentation range (00:00:5E:00:53:xx)
-                ref="00:00:5e:00:53:01",
-                macs=("00:00:5e:00:53:01",),
+                ref=mac(1),
+                macs=(mac(1),),
             ),
             obs(
                 "TEST-SWITCH",
                 source="UniFi",
                 kind=Kind.NETWORK_DEVICE,
                 # RFC 7042 documentation range (00:00:5E:00:53:xx), hyphen-formatted variant
-                # of 00:00:5e:00:53:02 to test normalization.
+                # of the second fixture to test normalization.
                 ref="00-00-5e-00-53-02",
                 macs=("00-00-5e-00-53-02",),
                 firmware_pending=True,
@@ -599,13 +608,16 @@ def test_device_owners_match_case_insensitive_source_ref_and_normalized_macs(sec
 
 
 def test_device_owners_deduplicate_equivalent_unmatched_keys_and_ignore_blank_keys(security_db):
-    with closing(sqlite3.connect(security_db)) as db:
-        db.executescript("""
+    with closing(sqlite3.connect(security_db)) as db, db:
+        db.execute(
+            """
             INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
-                (1, 'UniFi', '00:00:5E:00:53:09', 'TEST-OFFLINE-A'),
+                (1, 'UniFi', ?, 'TEST-OFFLINE-A'),
                 (1, 'unifi', '00-00-5e-00-53-09', 'TEST-OFFLINE-B'),
                 (1, '   ', '   ', 'TEST-BLANK-OWNER');
-        """)
+        """,
+            (mac(9).upper(),),
+        )
     blank_record = SourceRecord(
         "   ",
         SourceState.OK,
@@ -623,6 +635,8 @@ def test_device_owners_deduplicate_equivalent_unmatched_keys_and_ignore_blank_ke
             "worst": None,
             "findings": [],
             "unknown": [],
+            "protection": None,
+            "support": None,
         },
         {
             "name": "TEST-OFFLINE-A",
@@ -633,6 +647,8 @@ def test_device_owners_deduplicate_equivalent_unmatched_keys_and_ignore_blank_ke
             "worst": None,
             "findings": [],
             "unknown": [],
+            "protection": None,
+            "support": None,
         },
     ]
 
@@ -662,7 +678,7 @@ def _posture_client(security_db: Path, monkeypatch: pytest.MonkeyPatch):
             (1, "TEST-SOURCE-A", "TEST-REF-ATTN", "TEST-LABEL-ATTN"),
             (1, "TEST-SOURCE-A", "TEST-REF-UNK", "TEST-LABEL-UNK"),
             (1, "TEST-SOURCE-A", "TEST-REF-OK", "TEST-LABEL-OK"),
-            (1, "TEST-SOURCE-B", "00:00:5e:00:53:44", "TEST-LABEL-CLIENT"),
+            (1, "TEST-SOURCE-B", mac(0x44), "TEST-LABEL-CLIENT"),
             (1, "TEST-SOURCE-A", "TEST-REF-NONE", "TEST-UNMATCHED"),
         ],
     )
@@ -698,7 +714,7 @@ def _posture_client(security_db: Path, monkeypatch: pytest.MonkeyPatch):
                 "TEST-CLIENT",
                 source="TEST-SOURCE-B",
                 kind=Kind.CLIENT,
-                ref="00:00:5e:00:53:44",
+                ref=mac(0x44),
                 macs=(mac(0x44),),
                 vulns_critical=None,
             ),

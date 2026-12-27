@@ -16,6 +16,13 @@ from enum import IntEnum
 from keep.collectors.parse import mac
 from keep.connectors import ConnectorAssessment, ConnectorPolicyCatalog, assess_connector
 from keep.model import Kind, Observation, SourceRecord, SourceState
+from keep.protection import (
+    OsLifecycleCatalog,
+    ProtectionAssessment,
+    SupportAssessment,
+    assess_protection,
+    assess_support,
+)
 
 
 class Severity(IntEnum):
@@ -74,6 +81,8 @@ class Device:
     id: str = ""
     join_keys: tuple[JoinKey, ...] = ()
     join_conflicts: tuple[JoinConflict, ...] = ()
+    protection: ProtectionAssessment | None = None
+    support: SupportAssessment | None = None
     # Release-policy judgment of this device's connector build reports.
     connector: ConnectorAssessment | None = None
 
@@ -488,12 +497,25 @@ def _is_connector_inventory_only(observation: Observation) -> bool:
     )
 
 
+def _is_local_protection_only(observation: Observation) -> bool:
+    return (
+        observation.protection is not None
+        and observation.protection.source_kind == "local"
+        and observation.online is None
+        and observation.updates_critical is None
+        and observation.updates_other is None
+        and observation.vulns_critical is None
+        and observation.vulns_other is None
+        and observation.reboot_required is None
+    )
+
+
 def _gaps(observation: Observation, record: SourceRecord) -> list[str]:
     o = observation
     gaps: list[str] = []
     if record.state is not SourceState.OK:
         gaps.append(f"{o.source} reading is stale: {record.reason or 'not read'}")
-    if _is_connector_inventory_only(o):
+    if _is_connector_inventory_only(o) or _is_local_protection_only(o):
         return gaps
     if o.online is None:
         gaps.append(f"{o.source} did not report online state")
@@ -523,7 +545,15 @@ def _gaps(observation: Observation, record: SourceRecord) -> list[str]:
 _KIND_PRIORITY = {
     Kind.COMPUTER: 0,
     Kind.NETWORK_DEVICE: 1,
-    Kind.CLIENT: 2,
+    Kind.WORKLOAD: 2,
+    Kind.CLIENT: 3,
+}
+
+_SEVERITY_BY_NAME = {
+    "low": Severity.LOW,
+    "medium": Severity.MEDIUM,
+    "high": Severity.HIGH,
+    "critical": Severity.CRITICAL,
 }
 
 
@@ -663,17 +693,9 @@ def _attach_conflicts(
     return tuple(sorted(all_conflicts, key=_conflict_sort_key))
 
 
-_SEVERITY_BY_NAME = {
-    "low": Severity.LOW,
-    "medium": Severity.MEDIUM,
-    "high": Severity.HIGH,
-    "critical": Severity.CRITICAL,
-}
-
-
-def _to_findings(raw: list[tuple[str, str, str, str | None]]) -> list[Finding]:
+def _to_findings(raw: list[tuple[str, str, str, str | None]], *, stale: bool) -> list[Finding]:
     return [
-        Finding(_SEVERITY_BY_NAME.get(severity, Severity.MEDIUM), kind, summary, link)
+        Finding(_SEVERITY_BY_NAME[severity], kind, summary, link, stale=stale)
         for severity, kind, summary, link in raw
     ]
 
@@ -685,29 +707,35 @@ def _device(
     *,
     join_keys: tuple[JoinKey, ...] = (),
     quarantined_macs: frozenset[str] = frozenset(),
+    lifecycle: OsLifecycleCatalog | None = None,
     catalog: ConnectorPolicyCatalog | None = None,
 ) -> Device:
-    if len(group) == 1:
-        ordered = group
-        name = group[0].name.strip() or group[0].name
-        kinds = {group[0].kind}
-        record = by_source[group[0].source]
-        findings = _findings(group[0], record, now)
-        gaps = _gaps(group[0], record)
-    else:
-        ordered = sorted(group, key=_observation_key)
-        name = ordered[0].name.strip() or ordered[0].name
-        kinds = {o.kind for o in ordered}
-        findings = []
-        gaps = []
-        for observation in ordered:
-            record = by_source[observation.source]
-            findings.extend(_findings(observation, record, now))
-            gaps.extend(_gaps(observation, record))
+    ordered = group if len(group) == 1 else sorted(group, key=_observation_key)
+    name = ordered[0].name.strip() or ordered[0].name
+    findings = []
+    gaps = []
+    for observation in ordered:
+        record = by_source[observation.source]
+        findings.extend(_findings(observation, record, now))
+        gaps.extend(_gaps(observation, record))
+    kinds = {o.kind for o in ordered}
+    protection, alerts, missing = assess_protection(ordered, kinds, by_source, now)
+    support, support_alerts, support_gaps = assess_support(
+        ordered, kinds, by_source, now, lifecycle
+    )
+    findings.extend(_to_findings(alerts, stale=protection.stale))
+    findings.extend(_to_findings(support_alerts, stale=support is not None and support.stale))
+    gaps.extend(missing)
+    gaps.extend(support_gaps)
     connector, connector_findings, connector_gaps = assess_connector(
         ordered, by_source, now, catalog
     )
-    findings.extend(_to_findings(connector_findings))
+    findings.extend(
+        _to_findings(
+            connector_findings,
+            stale=connector is not None and connector.status == "stale",
+        )
+    )
     for gap in connector_gaps:
         if gap not in gaps:
             gaps.append(gap)
@@ -721,6 +749,8 @@ def _device(
         gaps=gaps,
         id=_device_id(ordered, quarantined_macs),
         join_keys=join_keys,
+        protection=protection,
+        support=support,
         connector=connector,
     )
 
@@ -746,6 +776,7 @@ def build(
     records: Iterable[SourceRecord],
     now: datetime,
     *,
+    lifecycle: OsLifecycleCatalog | None = None,
     catalog: ConnectorPolicyCatalog | None = None,
 ) -> View:
     records = list(records)
@@ -761,6 +792,7 @@ def build(
             now,
             join_keys=join_result.join_keys_by_root.get(root, ()),
             quarantined_macs=join_result.quarantined_macs,
+            lifecycle=lifecycle,
             catalog=catalog,
         )
         devices_by_root[root] = device

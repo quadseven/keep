@@ -13,6 +13,7 @@ from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,11 +26,14 @@ from keep.model import (
     ConnectorBuildReport,
     Kind,
     Observation,
+    ProtectionReport,
     SourceError,
     SourceFailure,
     SourceRecord,
     SourceState,
+    SupportReport,
 )
+from keep.protection import parse_iso_date
 
 if TYPE_CHECKING:
     from keep.storage import ReadingStore
@@ -122,6 +126,46 @@ def _deserialize_connector(raw: Any) -> ConnectorBuildReport | None:
     )
 
 
+def _deserialize_protection(raw: Any) -> ProtectionReport | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("protection must be an object or null")
+    source_kind = _req_str(raw, "source_kind")
+    if source_kind not in {"managed", "local"}:
+        raise ValueError("protection source_kind must be managed or local")
+    scan_mode = _opt_str(raw, "scan_mode")
+    if scan_mode is not None and scan_mode not in {"realtime", "scheduled"}:
+        raise ValueError("protection scan_mode must be realtime or scheduled")
+    return ProtectionReport(
+        source_kind=source_kind,
+        provider=_opt_str(raw, "provider"),
+        realtime_enabled=_opt_bool(raw, "realtime_enabled"),
+        definitions_current=_opt_bool(raw, "definitions_current"),
+        assessed_at=_parse_dt(raw.get("assessed_at"), required=False),
+        last_scan_at=_parse_dt(raw.get("last_scan_at"), required=False),
+        scan_mode=scan_mode,
+        installed=_opt_bool(raw, "installed"),
+    )
+
+
+def _deserialize_support(raw: Any) -> SupportReport | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("support must be an object or null")
+    return SupportReport(
+        edition=_opt_str(raw, "edition"),
+        release=_opt_str(raw, "release"),
+        end_of_support_on=parse_iso_date(
+            _opt_str(raw, "end_of_support_on"), field="end_of_support_on"
+        ),
+        published_on=parse_iso_date(_opt_str(raw, "published_on"), field="published_on"),
+        source=_opt_str(raw, "source"),
+        link=_opt_str(raw, "link"),
+    )
+
+
 def _serialize_observation(obs: Observation) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "source": obs.source,
@@ -147,6 +191,20 @@ def _serialize_observation(obs: Observation) -> dict[str, Any]:
         "parent_name": obs.parent_name,
         "link": obs.link,
     }
+    if obs.os_family is not None:
+        payload["os_family"] = obs.os_family
+    if obs.os_edition is not None:
+        payload["os_edition"] = obs.os_edition
+    if obs.os_release is not None:
+        payload["os_release"] = obs.os_release
+    if obs.protection is not None:
+        payload["protection"] = {
+            **asdict(obs.protection),
+            "assessed_at": _format_dt(obs.protection.assessed_at),
+            "last_scan_at": _format_dt(obs.protection.last_scan_at),
+        }
+    if obs.support is not None:
+        payload["support"] = asdict(obs.support)
     if obs.connector is not None:
         payload["connector"] = _serialize_connector(obs.connector)
     return payload
@@ -185,6 +243,11 @@ def _deserialize_observation(raw: Any, expected_source: str) -> Observation:
         parent_ref=_opt_str(raw, "parent_ref"),
         parent_name=_opt_str(raw, "parent_name"),
         link=_opt_str(raw, "link"),
+        os_family=_opt_str(raw, "os_family"),
+        os_edition=_opt_str(raw, "os_edition"),
+        os_release=_opt_str(raw, "os_release"),
+        protection=_deserialize_protection(raw.get("protection")),
+        support=_deserialize_support(raw.get("support")),
         connector=_deserialize_connector(raw.get("connector")),
     )
 

@@ -15,6 +15,7 @@ from keep.collectors.parse import mac, text
 from keep.connectors import ConnectorNotice, ConnectorPolicy, ConnectorPolicyCatalog
 from keep.inventory import Device, Finding, View, build, device_status
 from keep.model import Kind, Observation, SourceRecord, SourceState
+from keep.protection import OsLifecycleCatalog, ProtectionAssessment, SupportAssessment
 
 CONTROLS = (
     ("equifax_freeze", "Equifax credit freeze"),
@@ -60,13 +61,14 @@ class DeviceReading:
 class DeviceSecurity:
     name: str
     readings: list[DeviceReading] = field(default_factory=list)
-    # Neither collector currently reports these signals.
     av_status: str | None = None
     os_support: str | None = None
     status: str = "unknown"
     worst: str | None = None
     findings: list[Finding] = field(default_factory=list)
     unknown: list[str] = field(default_factory=list)
+    protection: ProtectionAssessment | None = None
+    support: SupportAssessment | None = None
 
 
 @dataclass(frozen=True)
@@ -184,14 +186,24 @@ def index_devices(view: View) -> DeviceIndex:
     return index
 
 
+def _assessment_summary(assessment: ProtectionAssessment | SupportAssessment | None) -> str | None:
+    if assessment is None or assessment.status == "unknown":
+        return None
+    return assessment.status
+
+
 def _device_security(device: Device, states: dict[str, SourceState]) -> DeviceSecurity:
     return DeviceSecurity(
         name=device.name,
         readings=[_reading(item, states[item.source]) for item in device.observations],
+        av_status=_assessment_summary(device.protection),
+        os_support=_assessment_summary(device.support),
         status=device_status(device),
         worst=device.worst.name.lower() if device.findings else None,
         findings=list(device.findings),
         unknown=list(device.gaps),
+        protection=device.protection,
+        support=device.support,
     )
 
 
@@ -454,6 +466,7 @@ def load(
     now: datetime,
     *,
     device_index: DeviceIndex | None = None,
+    lifecycle: OsLifecycleCatalog | None = None,
 ) -> Security:
     if path is None:
         return Security(configured=False)
@@ -477,7 +490,11 @@ def load(
                 (_device_key(row["source"], row["source_ref"]), row["label"])
             )
         if owners:
-            index = index_devices(build(records, now)) if device_index is None else device_index
+            index = (
+                index_devices(build(records, now, lifecycle=lifecycle))
+                if device_index is None
+                else device_index
+            )
         else:
             index = {}
         accounts = _crypto_accounts(db)
