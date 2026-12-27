@@ -1589,6 +1589,28 @@ def test_a_refused_channel_address_logs_only_its_own_cause(tmp_path: Path, monke
     assert "refused" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "postgresql://keep:TEST-PASSWORD@[bad/keep",
+        "postgresql://keep:TEST-PASSWORD@127.0.0.1:1/keep",
+    ],
+    ids=["not an address", "nobody answers"],
+)
+def test_an_unreadable_inventory_fails_the_run_and_names_no_address(tmp_path, caplog, dsn):
+    code = digest_module.run_from_env(
+        {
+            "KEEP_INVENTORY_DSN": dsn,
+            "KEEP_DIGEST_STATE_DB": str(tmp_path / "state.sqlite3"),
+            "KEEP_DIGEST_CHAT_URL": "https://hooks.example.com/chat",
+        },
+        now=DAY1,
+    )
+    assert code == 1
+    assert "digest_inventory_unreadable" in caplog.text
+    assert "TEST-PASSWORD" not in caplog.text and "127.0.0.1" not in caplog.text
+
+
 def test_a_source_that_stopped_answering_fails_the_run(tmp_path: Path, monkeypatch):
     # Ticket #108: a silence must not look like health. A source with no record,
     # or one whose last attempt is days old, makes the run fail even when the

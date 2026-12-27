@@ -577,8 +577,18 @@ class Runner:
             attempts = [future.result() for future in futures]
         published = self.store.commit_batch(claim, attempts)
         if published and claim.cleanup_due:
-            self.store.prune(claim.started_at)
+            self._prune(claim.started_at)
         return published
+
+    def _prune(self, now: datetime) -> bool:
+        """The readings are stored by now, so a failed clean-up is no failed
+        pass. It stays due and the next pass tries it again."""
+        try:
+            self.store.prune(now)
+        except psycopg.Error as error:
+            log.warning("inventory_cleanup_failed error=%s", type(error).__name__)
+            return False
+        return True
 
     def collect_once(self) -> None:
         if len(self.collectors) <= 1:
@@ -597,13 +607,8 @@ class Runner:
         while not self.stop.is_set():
             self.collect_once()
             now = datetime.now(UTC)
-            if self.store is not None and cleaned != now.date():
-                try:
-                    self.store.prune(now)
-                except psycopg.Error as error:
-                    log.warning("inventory_cleanup_failed error=%s", type(error).__name__)
-                else:
-                    cleaned = now.date()
+            if self.store is not None and cleaned != now.date() and self._prune(now):
+                cleaned = now.date()
             self.stop.wait(self.interval)
 
     def start(self) -> None:
