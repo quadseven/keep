@@ -755,10 +755,12 @@ def test_security_page_renders_findings_pills_and_https_links(security_db, monke
         f'<a {href} aria-label="3 critical vulnerabilities for TEST-WORKSTATION">'
         "3 critical vulnerabilities</a></li>"
     ) in html
+    seen = NOW - timedelta(minutes=15)
     assert (
         f'<li><span class="pill high">high</span> '
         f'<a {href} aria-label="Offline, last seen 15 minutes ago for TEST-WORKSTATION">'
-        "Offline, last seen 15 minutes ago</a></li>"
+        f'Offline, last seen <time datetime="{seen.isoformat().replace("+00:00", "Z")}">'
+        "15 minutes ago</time></a></li>"
     ) in html
     assert (
         f'<li><span class="pill low">low</span> '

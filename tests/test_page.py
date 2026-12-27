@@ -419,7 +419,14 @@ def _workload_view() -> View:
                         last_seen=NOW - timedelta(minutes=5),
                     )
                 ],
-                findings=[Finding(Severity.HIGH, "offline", "Unready, last seen 5 minutes ago")],
+                findings=[
+                    Finding(
+                        Severity.HIGH,
+                        "offline",
+                        "Unready, last seen 5 minutes ago",
+                        last_seen=NOW - timedelta(minutes=5),
+                    )
+                ],
                 gaps=["Kubernetes did not report critical vulnerabilities"],
                 id="dev-0001",
             )

@@ -13,6 +13,7 @@ from keep.appliances import ApplianceAssessment
 from keep.collectors import parse
 from keep.connectors import ConnectorAssessment, MatchedConnectorNotice
 from keep.inventory import Device, Finding, JoinConflict, View
+from keep.links import Destinations, reviewed_link, safe_url
 from keep.model import Observation, SourceRecord, StoragePoolReading
 from keep.protection import ProtectionAssessment, SupportAssessment
 from keep.security import (
@@ -38,7 +39,7 @@ def _when(moment: datetime | None) -> str | None:
     return moment.isoformat() if moment else None
 
 
-def _reading(o: Observation) -> dict[str, Any]:
+def _reading(o: Observation, destinations: Destinations | None) -> dict[str, Any]:
     return {
         "source": o.source,
         "kind": o.kind.value,
@@ -57,7 +58,10 @@ def _reading(o: Observation) -> dict[str, Any]:
         "image_digest": o.image_digest,
         "parent_ref": o.parent_ref,
         "parent_name": o.parent_name,
-        "link": o.link,
+        # Same gate as the findings beside it: reviewed hosts only.
+        "link": safe_url(
+            o.link, allowed_hosts=destinations.allowed_hosts if destinations else None
+        ),
     }
 
 
@@ -86,12 +90,15 @@ def _identifiers(device: Device) -> dict[str, list[str]]:
 
 
 def _finding(f: Finding) -> dict[str, Any]:
+    link = safe_url(f.link)
     result: dict[str, Any] = {
         "severity": SEVERITY_NAMES[int(f.severity)],
         "kind": f.kind,
         "summary": f.summary,
-        "link": f.link,
+        "link": link,
     }
+    if link is not None and f.action:
+        result["action"] = f.action
     if f.kind in {"updates", "firmware"}:
         result.update(days_behind=f.days_behind, stale=f.stale)
     elif f.kind in {"os_support", "protection"}:
@@ -99,18 +106,22 @@ def _finding(f: Finding) -> dict[str, Any]:
     return result
 
 
-def _connector_notice(notice: MatchedConnectorNotice) -> dict[str, Any]:
+def _connector_notice(
+    notice: MatchedConnectorNotice, destinations: Destinations | None
+) -> dict[str, Any]:
     return {
         "publisher": notice.publisher,
         "reference": notice.reference,
         "min_safe_version": notice.min_safe_version,
         "severity": notice.severity,
         "action": notice.action,
-        "link": notice.link,
+        "link": reviewed_link(notice.link, destinations),
     }
 
 
-def _connector(assessment: ConnectorAssessment | None) -> dict[str, Any] | None:
+def _connector(
+    assessment: ConnectorAssessment | None, destinations: Destinations | None
+) -> dict[str, Any] | None:
     if assessment is None:
         return None
     return {
@@ -124,7 +135,7 @@ def _connector(assessment: ConnectorAssessment | None) -> dict[str, Any] | None:
         "report_source": assessment.report_source,
         "reported_at": _when(assessment.reported_at),
         "reason": assessment.reason,
-        "advisories": [_connector_notice(item) for item in assessment.advisories],
+        "advisories": [_connector_notice(item, destinations) for item in assessment.advisories],
     }
 
 
@@ -144,7 +155,9 @@ def _protection_assessment(assessment: ProtectionAssessment | None) -> dict[str,
     }
 
 
-def _support_assessment(assessment: SupportAssessment | None) -> dict[str, Any] | None:
+def _support_assessment(
+    assessment: SupportAssessment | None, destinations: Destinations | None
+) -> dict[str, Any] | None:
     if assessment is None:
         return None
     return {
@@ -156,7 +169,7 @@ def _support_assessment(assessment: SupportAssessment | None) -> dict[str, Any] 
         "source": assessment.source,
         "stale": assessment.stale,
         "reason": assessment.reason,
-        "link": assessment.link,
+        "link": reviewed_link(assessment.link, destinations),
     }
 
 
@@ -192,7 +205,7 @@ def _join_conflict(conflict: JoinConflict) -> dict[str, Any]:
     }
 
 
-def _device(device: Device, status: str) -> dict[str, Any]:
+def _device(device: Device, status: str, destinations: Destinations | None) -> dict[str, Any]:
     return {
         "name": device.name,
         "status": status,
@@ -201,17 +214,17 @@ def _device(device: Device, status: str) -> dict[str, Any]:
         "sources": device.sources,
         "identifiers": _identifiers(device),
         "protection": _protection_assessment(device.protection),
-        "support": _support_assessment(device.support),
-        "connector": _connector(device.connector),
+        "support": _support_assessment(device.support, destinations),
+        "connector": _connector(device.connector, destinations),
         "appliance": _appliance_assessment(device.appliance),
         "join_conflicts": [_join_conflict(c) for c in device.join_conflicts],
         "findings": [_finding(f) for f in device.findings],
         "unknown": list(device.gaps),
-        "readings": [_reading(o) for o in device.observations],
+        "readings": [_reading(o, destinations) for o in device.observations],
     }
 
 
-def devices(view: View) -> dict[str, Any]:
+def devices(view: View, destinations: Destinations | None = None) -> dict[str, Any]:
     buckets = {
         "attention": view.attention,
         "unknown": view.unknown,
@@ -220,7 +233,9 @@ def devices(view: View) -> dict[str, Any]:
     }
     return {
         "devices": [
-            _device(device, status) for status in STATUS_ORDER for device in buckets[status]
+            _device(device, status, destinations)
+            for status in STATUS_ORDER
+            for device in buckets[status]
         ]
     }
 
@@ -273,7 +288,7 @@ def _security_reading(r: DeviceReading) -> dict[str, Any]:
     }
 
 
-def _security_device(d: DeviceSecurity) -> dict[str, Any]:
+def _security_device(d: DeviceSecurity, destinations: Destinations | None) -> dict[str, Any]:
     return {
         "name": d.name,
         "readings": [_security_reading(r) for r in d.readings],
@@ -284,7 +299,7 @@ def _security_device(d: DeviceSecurity) -> dict[str, Any]:
         "findings": [_finding(f) for f in d.findings],
         "unknown": list(d.unknown),
         "protection": _protection_assessment(d.protection),
-        "support": _support_assessment(d.support),
+        "support": _support_assessment(d.support, destinations),
     }
 
 
@@ -295,12 +310,12 @@ def _crypto_account(a: CryptoAccount) -> dict[str, Any]:
     }
 
 
-def _person(p: Person) -> dict[str, Any]:
+def _person(p: Person, destinations: Destinations | None) -> dict[str, Any]:
     return {
         "name": p.name,
         "breach": _breach(p.breach),
         "controls": [_control(c) for c in p.controls],
-        "devices": [_security_device(d) for d in p.devices],
+        "devices": [_security_device(d, destinations) for d in p.devices],
         "crypto_accounts": [_crypto_account(a) for a in p.crypto_accounts],
     }
 
@@ -320,7 +335,7 @@ def _incident(i: Incident) -> dict[str, Any]:
     }
 
 
-def _notice_evidence(e: NoticeEvidence) -> dict[str, Any]:
+def _notice_evidence(e: NoticeEvidence, destinations: Destinations | None) -> dict[str, Any]:
     return {
         "id": e.id,
         "publisher": e.publisher,
@@ -328,13 +343,13 @@ def _notice_evidence(e: NoticeEvidence) -> dict[str, Any]:
         "min_safe_version": e.min_safe_version,
         "severity": e.severity,
         "action": e.action,
-        "link": e.link,
+        "link": reviewed_link(e.link, destinations),
         "revised_on": e.revised_on,
         "comparison": e.comparison,
     }
 
 
-def _notice_match(m: NoticeMatch) -> dict[str, Any]:
+def _notice_match(m: NoticeMatch, destinations: Destinations | None) -> dict[str, Any]:
     return {
         "product": m.product,
         "scheme": m.scheme,
@@ -343,16 +358,16 @@ def _notice_match(m: NoticeMatch) -> dict[str, Any]:
         "version_checked_on": m.version_checked_on,
         "status": m.status,
         "floor": m.floor,
-        "notices": [_notice_evidence(e) for e in m.evidence],
+        "notices": [_notice_evidence(e, destinations) for e in m.evidence],
         "unknown": list(m.unknown),
     }
 
 
-def security(data: Security) -> dict[str, Any]:
+def security(data: Security, destinations: Destinations | None = None) -> dict[str, Any]:
     return {
         "configured": data.configured,
-        "people": [_person(p) for p in data.people],
+        "people": [_person(p, destinations) for p in data.people],
         "incidents": [_incident(i) for i in data.incidents],
-        "notices": [_notice_match(m) for m in data.notices],
+        "notices": [_notice_match(m, destinations) for m in data.notices],
         "notices_table": data.notices_table,
     }
