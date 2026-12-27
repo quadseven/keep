@@ -10,6 +10,7 @@ keeps retries and races honest.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from datetime import UTC, date, datetime, timedelta
 from itertools import chain
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import psycopg
 
@@ -378,10 +380,44 @@ def _one_line(text: str, limit: int) -> str:
     return collapsed[:limit].rstrip()
 
 
+# Written like a hardware or network address; _is_address decides.
+_ADDRESS = re.compile(
+    r"(?<![\w:.])(?:[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}|\d{1,3}(?:\.\d{1,3}){3}"
+    r"|[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7})(?![\w:]|\.\d)",
+    re.IGNORECASE,
+)
+_TAILNET = re.compile(r"\.[\w-]+\.ts\.net\b\.?", re.IGNORECASE)
+
+
+def _is_address(word: str) -> bool:
+    if mac_address(word):
+        return True
+    try:
+        ipaddress.ip_address(word)
+    except ValueError:
+        return False
+    return True
+
+
+def _names_address(link: str) -> bool:
+    return any(_is_address(found[0]) for found in _ADDRESS.finditer(unquote(link)))
+
+
 def _without_address(name: str) -> str:
-    """A device without a name is listed under its hardware address, and that
-    stays on the pages."""
-    return "unnamed device" if mac_address(name) else name
+    """The name without the addresses and the tailnet's name in it. A device
+    that has only an address for a name keeps it on the pages."""
+    bare = _ADDRESS.sub(lambda found: "" if _is_address(found[0]) else found[0], name)
+    if bare != name:
+        bare = bare.replace("()", "").strip(" -_([:")
+    return _TAILNET.sub("", bare) or "unnamed device"
+
+
+def _summary_to_send(kind: str, summary: str) -> str:
+    """A storage finding without the appliance's own words about it: they name
+    drives by serial number. The page has them."""
+    if kind == "storage":
+        summary = re.sub(r"( is (?:degraded|faulted)): .*(?= \()", r"\1", summary)
+    return summary
 
 
 def _item_for(
@@ -394,9 +430,9 @@ def _item_for(
         episode=episode,
         severity=SEVERITY_NAMES[finding.severity],
         severity_rank=int(finding.severity),
-        summary=_one_line(finding.summary, MAX_SUMMARY_LENGTH),
+        summary=_one_line(_summary_to_send(kind, finding.summary), MAX_SUMMARY_LENGTH),
         action=_ACTIONS.get((kind, finding.severity), _ACTION_FALLBACK),
-        link=finding.link,
+        link=None if finding.link and _names_address(finding.link) else finding.link,
     )
 
 

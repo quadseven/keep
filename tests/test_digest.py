@@ -1431,6 +1431,49 @@ def test_no_address_at_home_leaves_with_a_message(tmp_path: Path, monkeypatch, f
         assert "192.0.2.1" not in said and "00:00:5e" not in said.replace("\\", "")
 
 
+@pytest.mark.parametrize(
+    ("name", "sent"),
+    [
+        ("192.0.2.15", "unnamed device"),
+        ("2001:db8::42", "unnamed device"),
+        (mac(2), "unnamed device"),
+        (mac(2).replace(":", "-").upper(), "unnamed device"),
+        (f"switch-{mac(2)}", "switch"),
+        ("gateway (192.0.2.1)", "gateway"),
+        ("nas.example-tailnet.ts.net", "nas"),
+        ("TEST-HOST-1", "TEST-HOST-1"),
+        ("web-7d9f-abc", "web-7d9f-abc"),
+        ("backup 04:59:30", "backup 04:59:30"),
+        ("release 24.10.1", "release 24.10.1"),
+    ],
+)
+def test_a_name_is_sent_without_the_address_in_it(name, sent):
+    assert digest_module._without_address(name) == sent
+
+
+def _sent_item(kind: str, summary: str, link: str | None = None):
+    finding = Finding(Severity.HIGH, kind, summary, link)
+    return digest_module._item_for("TEST-1", "TEST-HOST-1", kind, finding, 1)
+
+
+def test_a_link_that_names_an_address_is_not_sent():
+    # A template link carries the source's own id, and UniFi's is the address.
+    ref = mac(3).replace(":", "%3A")
+    assert _sent_item("firmware", "New", f"https://ops.example.com/x?ref={ref}").link is None
+    assert _sent_item("firmware", "New", "https://192.0.2.1/x").link is None
+    kept = "https://ops.example.com/x?ref=TEST-HOST-1"
+    assert _sent_item("firmware", "New", kept).link == kept
+
+
+def test_a_storage_finding_is_sent_without_the_drive_it_names():
+    told = "Storage pool tank is faulted: disk TEST-SERIAL (bay 2) offline (reported 2026-01-01)"
+    assert _sent_item("storage", told).summary == (
+        "Storage pool tank is faulted (reported 2026-01-01)"
+    )
+    bare = "Storage pool tank is degraded (reported 2026-01-01)"
+    assert _sent_item("storage", bare).summary == bare
+
+
 def _item(name: str = "TEST-HOST-1", number: int = 1, link: str | None = None):
     return digest_module.DigestItem(
         subject_id=f"TEST-{number}",
