@@ -4,6 +4,8 @@ Self-hosted single pane of glass for home tech: inventory, updates, vulnerabilit
 
 Keep is read-only. It reads each source's API, joins the records into devices, and shows one list of what needs attention, worst first. Where a fix exists it links out to it.
 
+The [v1 specification](docs/v1.md) lists the decisions, the rules that follow from them and what is not built.
+
 ## What works today
 
 - Action1: managed endpoints, missing updates, vulnerability counts, reboot state, online state.
