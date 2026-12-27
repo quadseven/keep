@@ -362,7 +362,10 @@ def create_app(
         records, _, generation = _snapshot_runner(runner)
         catalog = _connector_catalog(security_db)
         return JSONResponse(
-            api.devices(_inventory_view(cache, records, generation, now, catalog, lifecycle))
+            api.devices(
+                _inventory_view(cache, records, generation, now, catalog, lifecycle),
+                destinations=cache.destinations,
+            )
         )
 
     @app.get("/api/v1/sources")

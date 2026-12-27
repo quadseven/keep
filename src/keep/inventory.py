@@ -718,6 +718,24 @@ def _apply_destinations(
     return resolved
 
 
+def _filter_links(findings: list[Finding], destinations: Destinations | None) -> list[Finding]:
+    """The one gate every link passes after the findings are gathered.
+
+    Plain rule: when a reviewed-host list is set, no link of a finding
+    leaves it - protection, OS support, and connector advisory links from
+    the reviewed stores included.
+    """
+    allowed = destinations.allowed_hosts if destinations is not None else None
+    gated: list[Finding] = []
+    for finding in findings:
+        link = safe_url(finding.link, allowed_hosts=allowed)
+        action = finding.action if link is not None else None
+        if link != finding.link or action != finding.action:
+            finding = replace(finding, link=link, action=action)
+        gated.append(finding)
+    return gated
+
+
 def _to_findings(raw: list[tuple[str, str, str, str | None]], *, stale: bool) -> list[Finding]:
     return [
         Finding(_SEVERITY_BY_NAME[severity], kind, summary, link, stale=stale)
@@ -768,6 +786,7 @@ def _device(
             stale=connector is not None and connector.status == "stale",
         )
     )
+    findings = _filter_links(findings, destinations)
     for gap in connector_gaps:
         if gap not in gaps:
             gaps.append(gap)

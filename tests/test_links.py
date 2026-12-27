@@ -19,7 +19,7 @@ from keep.collectors import Collector
 from keep.identity import Gate, Who
 from keep.inventory import Device, Finding, Severity, View, build
 from keep.links import Destinations, safe_url
-from keep.model import Kind, Observation, SourceRecord, SourceState
+from keep.model import Kind, Observation, ProtectionReport, SourceRecord, SourceState
 from keep.page import inventory_page
 from keep.runner import Runner
 from keep.web import create_app
@@ -225,6 +225,97 @@ def test_only_matching_finding_gets_configured_destination():
     assert "Open graph" in html
     assert "Open rollout" not in html
     assert "3 critical updates missing" in html
+
+
+def test_a_protection_finding_passes_the_allowlist():
+    # Ticket #109: when the reviewed-host list is set, no finding link leaves it,
+    # so a protection finding keeps no link to an unlisted host, on page or API.
+    host = Observation(
+        source="Action1",
+        ref="TEST-REF-PROT",
+        observed_at=NOW,
+        kind=Kind.COMPUTER,
+        name="TEST-A",
+        serial="TEST-SERIAL-0021",
+        online=True,
+        link="https://unlisted.example.net/x",
+        protection=ProtectionReport(
+            source_kind="managed",
+            provider="TEST-PROVIDER",
+            realtime_enabled=False,
+            definitions_current=True,
+            assessed_at=NOW - timedelta(hours=1),
+            installed=True,
+        ),
+    )
+    destinations = Destinations(allowed_hosts=frozenset({"console.example.com"}))
+    web = _app_client([ok_record(host, name="Action1")], destinations=destinations)
+
+    device = web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]
+    kinds = [item["kind"] for item in device["findings"]]
+    assert "protection" in kinds
+    assert all(item["link"] is None for item in device["findings"])
+    assert "unlisted.example.net" not in web.get("/", headers=HEADERS).text
+
+
+def test_an_observation_reading_keeps_no_unlisted_or_unsafe_link_in_the_api():
+    # Ticket #109: the reading beside a clean finding passes the same allowlist -
+    # no http, no user:password, no unlisted host.
+    host = Observation(
+        source="Action1",
+        ref="TEST-REF-READ",
+        observed_at=NOW,
+        kind=Kind.COMPUTER,
+        name="TEST-A",
+        serial="TEST-SERIAL-0022",
+        online=True,
+        link="http://user:pass@unlisted.example.net/x",
+    )
+    destinations = Destinations(allowed_hosts=frozenset({"console.example.com"}))
+    web = _app_client([ok_record(host, name="Action1")], destinations=destinations)
+
+    devices_text = web.get("/api/v1/devices", headers=HEADERS).text
+    assert "unlisted.example.net" not in devices_text
+    assert '"link":null' in devices_text
+
+
+def test_two_offline_readings_of_one_age_cannot_show_each_others_exact_time():
+    # Ticket #109: two offline readings of one device with the same rounded age
+    # render each reading's own exact time, even when one raw link is filtered away.
+    first_seen = NOW - timedelta(minutes=30, seconds=20)
+    second_seen = NOW - timedelta(minutes=30, seconds=50)
+    first = Observation(
+        source="Action1",
+        ref="TEST-REF-T1",
+        observed_at=NOW,
+        kind=Kind.COMPUTER,
+        name="TEST-TWIN",
+        serial="TEST-SERIAL-0023",
+        online=False,
+        last_seen=first_seen,
+        link="https://unlisted.example.net/x",
+    )
+    second = Observation(
+        source="UniFi",
+        ref="TEST-REF-T2",
+        observed_at=NOW,
+        kind=Kind.COMPUTER,
+        name="TEST-TWIN",
+        serial="TEST-SERIAL-0023",
+        online=False,
+        last_seen=second_seen,
+        link=None,
+    )
+    destinations = Destinations(allowed_hosts=frozenset({"console.example.com"}))
+    records = [ok_record(first, name="Action1"), ok_record(second, name="UniFi")]
+    html = _app_client(records, destinations=destinations).get("/", headers=HEADERS).text
+
+    first_marker = f'<time datetime="{first_seen.isoformat().replace("+00:00", "Z")}">'
+    second_marker = f'<time datetime="{second_seen.isoformat().replace("+00:00", "Z")}">'
+    assert first_marker in html
+    assert second_marker in html
+    # Action1 reads first in source order, so its own exact time renders first.
+    assert html.index(first_marker) < html.index(second_marker)
 
 
 @pytest.mark.parametrize(

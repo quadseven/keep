@@ -184,41 +184,33 @@ def _sources(records: list[SourceRecord], now: datetime) -> str:
     )
 
 
-def _offline_last_seen_map(
-    device: Device, now: datetime
-) -> dict[tuple[str, str | None], list[datetime]]:
-    seen: dict[tuple[str, str | None], list[datetime]] = {}
+def _offline_last_seen_map(device: Device, now: datetime) -> dict[str, list[datetime]]:
+    """Exact last-seen moments per offline summary text, in source order.
+
+    Keyed by the summary alone: findings carry filtered links, so a link key
+    could not always match, and a cross-link fallback would hand one reading's
+    exact time to another. Findings render in the same source order the map
+    was built in, so popping in order pairs each finding with its own reading.
+    """
+    seen: dict[str, list[datetime]] = {}
     for observation in device.observations:
         if observation.online is False and observation.last_seen is not None:
-            label = unavailable_label(observation.kind)
-            key = (
-                f"{label}, last seen {relative_age(observation.last_seen, now)}",
-                observation.link,
+            summary = (
+                f"{unavailable_label(observation.kind)}, "
+                f"last seen {relative_age(observation.last_seen, now)}"
             )
-            seen.setdefault(key, []).append(observation.last_seen)
+            seen.setdefault(summary, []).append(observation.last_seen)
     return seen
 
 
-def _finding_summary(
-    finding: Finding, offline_seen: dict[tuple[str, str | None], list[datetime]]
-) -> str:
+def _finding_summary(finding: Finding, offline_seen: dict[str, list[datetime]]) -> str:
     marker = ", last seen "
     if finding.kind == "offline" and marker in finding.summary:
         prefix, _, age = finding.summary.partition(marker)
-        prefix = f"{prefix}{marker}"
-        matches = offline_seen.get((finding.summary, finding.link))
-        if not matches:
-            matches = next(
-                (
-                    times
-                    for (summary, _), times in offline_seen.items()
-                    if summary == finding.summary and times
-                ),
-                None,
-            )
+        matches = offline_seen.get(finding.summary)
         if matches:
             moment = matches.pop(0)
-            return f"{prefix}{_time_moment(moment, age)}"
+            return f"{prefix}{marker}{_time_moment(moment, age)}"
     return escape(finding.summary)
 
 
@@ -244,7 +236,7 @@ def _finding_link(finding: Finding, summary_html: str, device_name: str) -> str:
 def _finding_row(
     finding: Finding,
     device_name: str,
-    offline_seen: dict[tuple[str, str | None], list[datetime]] | None = None,
+    offline_seen: dict[str, list[datetime]] | None = None,
 ) -> str:
     label = SEVERITY_LABELS[finding.severity]
     summary = (

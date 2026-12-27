@@ -12,7 +12,7 @@ from typing import Any
 from keep.collectors import parse
 from keep.connectors import ConnectorAssessment, MatchedConnectorNotice
 from keep.inventory import Device, Finding, View
-from keep.links import safe_url
+from keep.links import Destinations, safe_url
 from keep.model import Observation, SourceRecord
 from keep.protection import ProtectionAssessment, SupportAssessment
 from keep.security import (
@@ -38,7 +38,7 @@ def _when(moment: datetime | None) -> str | None:
     return moment.isoformat() if moment else None
 
 
-def _reading(o: Observation) -> dict[str, Any]:
+def _reading(o: Observation, destinations: Destinations | None) -> dict[str, Any]:
     return {
         "source": o.source,
         "kind": o.kind.value,
@@ -57,7 +57,10 @@ def _reading(o: Observation) -> dict[str, Any]:
         "image_digest": o.image_digest,
         "parent_ref": o.parent_ref,
         "parent_name": o.parent_name,
-        "link": o.link,
+        # Same gate as the findings beside it: reviewed hosts only.
+        "link": safe_url(
+            o.link, allowed_hosts=destinations.allowed_hosts if destinations else None
+        ),
     }
 
 
@@ -163,7 +166,7 @@ def _support_assessment(assessment: SupportAssessment | None) -> dict[str, Any] 
     }
 
 
-def _device(device: Device, status: str) -> dict[str, Any]:
+def _device(device: Device, status: str, destinations: Destinations | None) -> dict[str, Any]:
     return {
         "name": device.name,
         "status": status,
@@ -176,11 +179,11 @@ def _device(device: Device, status: str) -> dict[str, Any]:
         "connector": _connector(device.connector),
         "findings": [_finding(f) for f in device.findings],
         "unknown": list(device.gaps),
-        "readings": [_reading(o) for o in device.observations],
+        "readings": [_reading(o, destinations) for o in device.observations],
     }
 
 
-def devices(view: View) -> dict[str, Any]:
+def devices(view: View, destinations: Destinations | None = None) -> dict[str, Any]:
     buckets = {
         "attention": view.attention,
         "unknown": view.unknown,
@@ -189,7 +192,9 @@ def devices(view: View) -> dict[str, Any]:
     }
     return {
         "devices": [
-            _device(device, status) for status in STATUS_ORDER for device in buckets[status]
+            _device(device, status, destinations)
+            for status in STATUS_ORDER
+            for device in buckets[status]
         ]
     }
 
