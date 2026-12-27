@@ -1136,3 +1136,15 @@ def test_newest_agreeing_complete_report_supplies_the_citation():
     device = _support_pair(replace(original, support=support))
     assert device.support.status == "unsupported"
     assert device.support.source == "TEST-LATEST"
+
+
+def test_support_detail_escapes_malformed_end_date_and_marks_valid_date():
+    from keep.page import _support_detail
+    from keep.protection import SupportAssessment
+
+    evidence = SupportAssessment(status="unsupported", end_of_support_on="<i>untrusted</i>")
+    rendered = _support_detail(evidence, None)
+    assert "&lt;i&gt;untrusted&lt;/i&gt;" in rendered
+    assert "<i>" not in rendered
+    valid = replace(evidence, end_of_support_on="2025-01-01")
+    assert '<time datetime="2025-01-01">2025-01-01</time>' in _support_detail(valid, None)
