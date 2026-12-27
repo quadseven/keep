@@ -910,28 +910,42 @@ def _notice_rows(security_db: Path) -> list[dict]:
     return payload["notices"]
 
 
-def test_a_notice_matches_each_affected_product_once_and_keeps_identity_on_revision(security_db):
-    _seed_products(
-        security_db,
-        """
-        INSERT INTO products (id, name, version_scheme, installed_version, version_checked_on)
-            VALUES (1, 'TEST-PRODUCT-A', 'dotted', '2.3.0', '2026-03-01'),
-                   (2, 'TEST-PRODUCT-B', 'dotted', '2.3.0', '2026-03-01');
-        INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
-                                     severity, action, link, revised_on) VALUES
-            (1, 1, 'TEST-VENDOR', 'TEST-ADV-1', '2.3.4', 'high', 'Update to 2.3.4 or later',
-             'https://advisories.example.com/TEST-ADV-1', '2026-03-02'),
-            (2, 2, 'TEST-VENDOR', 'TEST-ADV-1', '2.3.4', 'high', 'Update to 2.3.4 or later',
-             'https://advisories.example.com/TEST-ADV-1', '2026-03-02');
-    """,
-    )
+TWO_AFFECTED_PRODUCTS = """
+    INSERT INTO products (id, name, version_scheme, installed_version, version_checked_on)
+        VALUES (1, 'TEST-PRODUCT-A', 'dotted', '2.3.0', '2026-03-01'),
+               (2, 'TEST-PRODUCT-B', 'dotted', '2.3.0', '2026-03-01');
+    INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
+                                 severity, action, link, revised_on) VALUES
+        (1, 1, 'TEST-VENDOR', 'TEST-ADV-1', '2.3.4', 'high', 'Update to 2.3.4 or later',
+         'https://advisories.example.com/TEST-ADV-1', '2026-03-02'),
+        (2, 2, 'TEST-VENDOR', 'TEST-ADV-1', '2.3.4', 'high', 'Update to 2.3.4 or later',
+         'https://advisories.example.com/TEST-ADV-1', '2026-03-02');
+"""
+
+REVISE_NOTICE_1 = """
+    INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
+                                 severity, action, link, revised_on) VALUES
+        (1, 1, 'TEST-VENDOR', 'TEST-ADV-1', '2.3.5', 'critical',
+         'Update to 2.3.5 or later', 'https://advisories.example.com/TEST-ADV-1',
+         '2026-03-03')
+    ON CONFLICT (product_id, publisher, reference) DO UPDATE SET
+        min_safe_version = excluded.min_safe_version,
+        severity = excluded.severity,
+        action = excluded.action,
+        revised_on = excluded.revised_on
+"""
+
+
+def test_a_notice_matches_each_affected_product_exactly_once(security_db):
+    _seed_products(security_db, TWO_AFFECTED_PRODUCTS)
     rows = {row["product"]: row for row in _notice_rows(security_db)}
     assert list(rows) == ["TEST-PRODUCT-A", "TEST-PRODUCT-B"]
     for row in rows.values():
-        assert row["status"] == "affected" and row["floor"] == "2.3.4"
-        assert len(row["notices"]) == 1 and row["unknown"] == []
-    first = rows["TEST-PRODUCT-A"]["notices"][0]
-    assert first == {
+        assert row["status"] == "affected"
+        assert row["floor"] == "2.3.4"
+        assert len(row["notices"]) == 1
+        assert row["unknown"] == []
+    assert rows["TEST-PRODUCT-A"]["notices"][0] == {
         "id": 1,
         "publisher": "TEST-VENDOR",
         "reference": "TEST-ADV-1",
@@ -943,6 +957,9 @@ def test_a_notice_matches_each_affected_product_once_and_keeps_identity_on_revis
         "comparison": "older",
     }
 
+
+def test_a_duplicate_notice_row_for_one_product_is_refused(security_db):
+    _seed_products(security_db, TWO_AFFECTED_PRODUCTS)
     with closing(sqlite3.connect(security_db)) as db:
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
@@ -952,75 +969,70 @@ def test_a_notice_matches_each_affected_product_once_and_keeps_identity_on_revis
                 VALUES (1, 'TEST-VENDOR', 'TEST-ADV-1', '9.9.9', 'low', 'Duplicate', '2026-03-04')
                 """
             )
-    revised = _notice_rows(security_db)[0]["notices"]
-    assert len(revised) == 1 and revised[0]["id"] == 1 and revised[0]["severity"] == "high"
+    assert _notice_rows(security_db)[0]["notices"][0]["severity"] == "high"
 
+
+def test_a_notice_revision_keeps_its_identity(security_db):
+    _seed_products(security_db, TWO_AFFECTED_PRODUCTS)
     with closing(sqlite3.connect(security_db)) as db, db:
-        db.execute(
-            """
-            INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
-                                         severity, action, link, revised_on) VALUES
-                (1, 1, 'TEST-VENDOR', 'TEST-ADV-1', '2.3.5', 'critical',
-                 'Update to 2.3.5 or later', 'https://advisories.example.com/TEST-ADV-1',
-                 '2026-03-03')
-            ON CONFLICT (product_id, publisher, reference) DO UPDATE SET
-                min_safe_version = excluded.min_safe_version,
-                severity = excluded.severity,
-                action = excluded.action,
-                revised_on = excluded.revised_on
-            """
-        )
+        db.execute(REVISE_NOTICE_1)
     rows = {row["product"]: row for row in _notice_rows(security_db)}
-    revised_a = rows["TEST-PRODUCT-A"]["notices"]
-    assert len(revised_a) == 1
-    assert revised_a[0]["id"] == 1
-    assert revised_a[0]["min_safe_version"] == "2.3.5"
-    assert revised_a[0]["severity"] == "critical"
-    assert revised_a[0]["comparison"] == "older"
+    revised = rows["TEST-PRODUCT-A"]["notices"]
+    assert len(revised) == 1
+    assert revised[0]["id"] == 1
+    assert revised[0]["min_safe_version"] == "2.3.5"
+    assert revised[0]["severity"] == "critical"
+    assert revised[0]["comparison"] == "older"
     assert rows["TEST-PRODUCT-A"]["floor"] == "2.3.5"
     assert rows["TEST-PRODUCT-B"]["notices"][0]["id"] == 2
     assert rows["TEST-PRODUCT-B"]["notices"][0]["min_safe_version"] == "2.3.4"
 
 
-def test_floor_comparisons_cover_older_equal_newer_and_highest_applicable_floor_wins(
-    security_db,
-):
-    _seed_products(
-        security_db,
-        """
-        INSERT INTO products (id, name, version_scheme, installed_version) VALUES
-            (1, 'TEST-OLDER', 'dotted', '2.2.0'),
-            (2, 'TEST-EQUAL', 'dotted', '2.3.4'),
-            (3, 'TEST-NEWER', 'dotted', '2.4.0');
-        INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
-                                     severity, action, revised_on) VALUES
-            (1, 1, 'TEST-VENDOR', 'TEST-FLOOR-210', '2.1.0', 'low', 'Review notice',
-             '2026-03-02'),
-            (2, 1, 'TEST-VENDOR', 'TEST-FLOOR-234', '2.3.4', 'high', 'Review notice',
-             '2026-03-02'),
-            (3, 2, 'TEST-VENDOR', 'TEST-FLOOR-234', '2.3.4', 'high', 'Review notice',
-             '2026-03-02'),
-            (4, 3, 'TEST-VENDOR', 'TEST-FLOOR-210', '2.1.0', 'low', 'Review notice',
-             '2026-03-02'),
-            (5, 3, 'TEST-VENDOR', 'TEST-FLOOR-234', '2.3.4', 'high', 'Review notice',
-             '2026-03-02');
-    """,
-    )
-    rows = {row["product"]: row for row in _notice_rows(security_db)}
+FLOOR_PRODUCTS = """
+    INSERT INTO products (id, name, version_scheme, installed_version) VALUES
+        (1, 'TEST-OLDER', 'dotted', '2.2.0'),
+        (2, 'TEST-EQUAL', 'dotted', '2.3.4'),
+        (3, 'TEST-NEWER', 'dotted', '2.4.0');
+    INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
+                                 severity, action, revised_on) VALUES
+        (1, 1, 'TEST-VENDOR', 'TEST-FLOOR-210', '2.1.0', 'low', 'Review notice',
+         '2026-03-02'),
+        (2, 1, 'TEST-VENDOR', 'TEST-FLOOR-234', '2.3.4', 'high', 'Review notice',
+         '2026-03-02'),
+        (3, 2, 'TEST-VENDOR', 'TEST-FLOOR-234', '2.3.4', 'high', 'Review notice',
+         '2026-03-02'),
+        (4, 3, 'TEST-VENDOR', 'TEST-FLOOR-210', '2.1.0', 'low', 'Review notice',
+         '2026-03-02'),
+        (5, 3, 'TEST-VENDOR', 'TEST-FLOOR-234', '2.3.4', 'high', 'Review notice',
+         '2026-03-02');
+"""
+
+
+def test_an_older_release_matches_the_highest_applicable_floor(security_db):
+    _seed_products(security_db, FLOOR_PRODUCTS)
     assert [row["product"] for row in _notice_rows(security_db)] == [
         "TEST-OLDER",
         "TEST-EQUAL",
         "TEST-NEWER",
     ]
+    rows = {row["product"]: row for row in _notice_rows(security_db)}
     older = rows["TEST-OLDER"]
-    assert older["status"] == "affected" and older["floor"] == "2.3.4"
+    assert older["status"] == "affected"
+    assert older["floor"] == "2.3.4"
     assert [(item["reference"], item["comparison"]) for item in older["notices"]] == [
         ("TEST-FLOOR-210", "newer"),
         ("TEST-FLOOR-234", "older"),
     ]
-    assert rows["TEST-EQUAL"]["status"] == "safe" and rows["TEST-EQUAL"]["floor"] == "2.3.4"
+
+
+def test_equal_and_newer_releases_meet_the_highest_floor(security_db):
+    _seed_products(security_db, FLOOR_PRODUCTS)
+    rows = {row["product"]: row for row in _notice_rows(security_db)}
+    assert rows["TEST-EQUAL"]["status"] == "safe"
+    assert rows["TEST-EQUAL"]["floor"] == "2.3.4"
     assert rows["TEST-EQUAL"]["notices"][0]["comparison"] == "equal"
-    assert rows["TEST-NEWER"]["status"] == "safe" and rows["TEST-NEWER"]["floor"] == "2.3.4"
+    assert rows["TEST-NEWER"]["status"] == "safe"
+    assert rows["TEST-NEWER"]["floor"] == "2.3.4"
     assert [(item["reference"], item["comparison"]) for item in rows["TEST-NEWER"]["notices"]] == [
         ("TEST-FLOOR-210", "newer"),
         ("TEST-FLOOR-234", "newer"),
@@ -1121,38 +1133,39 @@ def test_product_notices_never_alter_recorded_incidents(security_with_incidents)
     assert len(with_notices) == 4
 
 
-def test_security_page_shows_notice_evidence_safe_links_and_gaps(security_db):
-    unseeded = client([], security_db=security_db).get("/security", headers=HEADERS).text
-    assert "No product notices recorded." in unseeded
+NOTICES_PAGE_PRODUCTS = """
+    INSERT INTO products (id, name, version_scheme, installed_version, version_checked_on)
+        VALUES
+            (1, 'TEST-AFFECTED <i>', 'dotted', '2.3.0', '2026-03-01'),
+            (2, 'TEST-SAFE', 'dotted', '2.5.0', '2026-03-01'),
+            (3, 'TEST-NO-NOTICE', 'dotted', '1.0.0', NULL),
+            (4, 'TEST-HTTP-LINK', 'dotted', '2.0.0', NULL),
+            (5, 'TEST-JS-LINK', 'dotted', '2.0.0', NULL);
+    INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
+                                 severity, action, link, revised_on) VALUES
+        (1, 1, 'TEST-VENDOR', 'TEST-ADV-1', '2.3.4', 'high', 'Update <version> or later',
+         'https://advisories.example.com/TEST-ADV-1', '2026-03-02'),
+        (2, 2, 'TEST-VENDOR', 'TEST-FLOOR-234', '2.3.4', 'medium', 'Review notice',
+         'https://advisories.example.com/TEST-FLOOR-234', '2026-03-02'),
+        (3, 2, 'TEST-VENDOR', 'TEST-FLOOR-210', '2.1.0', 'low', 'Review notice',
+         'https://advisories.example.com/TEST-FLOOR-210', '2026-03-02'),
+        (4, 4, 'TEST-VENDOR', 'TEST-ADV-HTTP', '2.3.4', 'high', 'Review notice',
+         'http://advisories.example.com/TEST-ADV-HTTP', '2026-03-02'),
+        (5, 5, 'TEST-VENDOR', 'TEST-ADV-JS', '2.3.4', 'high', 'Review notice',
+         'javascript:alert(1)', '2026-03-02');
+"""
 
-    _seed_products(
-        security_db,
-        """
-        INSERT INTO products (id, name, version_scheme, installed_version, version_checked_on)
-            VALUES
-                (1, 'TEST-AFFECTED <i>', 'dotted', '2.3.0', '2026-03-01'),
-                (2, 'TEST-SAFE', 'dotted', '2.5.0', '2026-03-01'),
-                (3, 'TEST-NO-NOTICE', 'dotted', '1.0.0', NULL),
-                (4, 'TEST-HTTP-LINK', 'dotted', '2.0.0', NULL),
-                (5, 'TEST-JS-LINK', 'dotted', '2.0.0', NULL);
-        INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
-                                     severity, action, link, revised_on) VALUES
-            (1, 1, 'TEST-VENDOR', 'TEST-ADV-1', '2.3.4', 'high', 'Update <version> or later',
-             'https://advisories.example.com/TEST-ADV-1', '2026-03-02'),
-            (2, 2, 'TEST-VENDOR', 'TEST-FLOOR-234', '2.3.4', 'medium', 'Review notice',
-             'https://advisories.example.com/TEST-FLOOR-234', '2026-03-02'),
-            (3, 2, 'TEST-VENDOR', 'TEST-FLOOR-210', '2.1.0', 'low', 'Review notice',
-             'https://advisories.example.com/TEST-FLOOR-210', '2026-03-02'),
-            (4, 4, 'TEST-VENDOR', 'TEST-ADV-HTTP', '2.3.4', 'high', 'Review notice',
-             'http://advisories.example.com/TEST-ADV-HTTP', '2026-03-02'),
-            (5, 5, 'TEST-VENDOR', 'TEST-ADV-JS', '2.3.4', 'high', 'Review notice',
-             'javascript:alert(1)', '2026-03-02');
-    """,
-    )
-    page = client([], security_db=security_db).get("/security", headers=HEADERS).text
-    notices_start = page.index("<h2>Product notices</h2>")
-    assert notices_start < page.index("<h2>Incident feed</h2>")
-    assert "TEST-AFFECTED &lt;i&gt;" in page and "TEST-AFFECTED <i>" not in page
+
+def _notice_page(security_db: Path) -> str:
+    return client([], security_db=security_db).get("/security", headers=HEADERS).text
+
+
+def test_security_page_shows_notice_evidence_and_safe_links(security_db):
+    _seed_products(security_db, NOTICES_PAGE_PRODUCTS)
+    page = _notice_page(security_db)
+    assert page.index("<h2>Product notices</h2>") < page.index("<h2>Incident feed</h2>")
+    assert "TEST-AFFECTED &lt;i&gt;" in page
+    assert "TEST-AFFECTED <i>" not in page
     assert '<span class="pill high">high</span>' in page
     assert 'Installed 2.3.0 (checked <time datetime="2026-03-01">2026-03-01</time>)' in page
     assert "Minimum safe version: 2.3.4 (installed 2.3.0 is older)" in page
@@ -1162,10 +1175,23 @@ def test_security_page_shows_notice_evidence_safe_links_and_gaps(security_db):
         in page
     )
     assert '(revised <time datetime="2026-03-02">2026-03-02</time>)' in page
+
+
+def test_security_page_omits_unsafe_notice_links(security_db):
+    _seed_products(security_db, NOTICES_PAGE_PRODUCTS)
+    page = _notice_page(security_db)
+    assert "http://advisories.example.com" not in page
+    assert "javascript:alert(1)" not in page
+    assert "TEST-ADV-HTTP" in page
+    assert "TEST-ADV-JS" in page
+
+
+def test_security_page_shows_safe_unknown_products_and_triage_count(security_db):
+    assert "No product notices recorded." in _notice_page(security_db)
+    _seed_products(security_db, NOTICES_PAGE_PRODUCTS)
+    page = _notice_page(security_db)
     assert '<span class="state ok">Safe</span>' in page
     assert "Meets minimum safe version: 2.3.4 (highest applicable)" in page
     assert '<span class="state wait">Unknown</span>' in page
     assert '<li class="meta">Unknown: No reviewed notices for this product.</li>' in page
-    assert "http://advisories.example.com" not in page
-    assert "javascript:alert(1)" not in page
     assert '<b>Affected products</b> <span class="state bad">3</span>' in page
