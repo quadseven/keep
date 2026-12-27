@@ -7,7 +7,7 @@ unknown pool states yield unknown coverage and never become healthy.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from keep.model import (
@@ -147,6 +147,46 @@ def _check_freshness(
     return False, None, []
 
 
+@dataclass
+class _ApplianceAccumulator:
+    """Rolls per-report findings into the device-wide appliance state."""
+
+    roles: list[str] = field(default_factory=list)
+    pools: list[StoragePoolReading] = field(default_factory=list)
+    firmware_current: str | None = None
+    firmware_target: str | None = None
+
+    def take(self, obs: Observation, report: ApplianceReport) -> tuple[list, list]:
+        findings: list[tuple[str, str, str, str | None]] = []
+        gaps: list[str] = []
+        if report.role not in self.roles:
+            self.roles.append(report.role)
+        if report.role == "router":
+            if self.firmware_current is None and report.firmware_current is not None:
+                self.firmware_current = report.firmware_current
+            if self.firmware_target is None and report.firmware_target is not None:
+                self.firmware_target = report.firmware_target
+            findings, gaps = _evaluate_router_report(obs, report)
+        elif report.role == "storage":
+            self.pools.extend(report.pools)
+            findings, gaps = _evaluate_storage_report(obs, report)
+        else:
+            gaps.append(f"{obs.source} reported unrecognized appliance role")
+        return findings, gaps
+
+
+def _appliance_status(
+    findings: list[tuple[str, str, str, str | None]], any_stale: bool, gaps: list[str]
+) -> str:
+    if findings:
+        return "attention"
+    if any_stale:
+        return "stale"
+    if gaps:
+        return "unknown"
+    return "healthy"
+
+
 def assess_appliance(
     observations: list[Observation],
     by_source: dict[str, SourceRecord],
@@ -165,54 +205,27 @@ def assess_appliance(
     gaps: list[str] = []
     any_stale = False
     first_reason: str | None = None
-    roles: list[str] = []
-    pools: list[StoragePoolReading] = []
-    firmware_current: str | None = None
-    firmware_target: str | None = None
+    acc = _ApplianceAccumulator()
 
     for obs, report, record in entries:
-        if report.role not in roles:
-            roles.append(report.role)
         stale, reason, time_gaps = _check_freshness(obs, report, record, now)
         any_stale = any_stale or stale
         if reason is not None and first_reason is None:
             first_reason = reason
         gaps.extend(time_gaps)
-
-        if report.role == "router":
-            if firmware_current is None and report.firmware_current is not None:
-                firmware_current = report.firmware_current
-            if firmware_target is None and report.firmware_target is not None:
-                firmware_target = report.firmware_target
-            r_findings, r_gaps = _evaluate_router_report(obs, report)
-            findings.extend(r_findings)
-            gaps.extend(r_gaps)
-        elif report.role == "storage":
-            pools.extend(report.pools)
-            s_findings, s_gaps = _evaluate_storage_report(obs, report)
-            findings.extend(s_findings)
-            gaps.extend(s_gaps)
-        else:
-            gaps.append(f"{obs.source} reported unrecognized appliance role")
+        role_findings, role_gaps = acc.take(obs, report)
+        findings.extend(role_findings)
+        gaps.extend(role_gaps)
 
     gaps.extend(_check_reading_conflicts(entries))
 
     primary_obs, primary_report, _ = entries[0]
-    if findings:
-        status = "attention"
-    elif any_stale:
-        status = "stale"
-    elif gaps:
-        status = "unknown"
-    else:
-        status = "healthy"
-
     assessment = ApplianceAssessment(
-        role=", ".join(roles),
-        status=status,
-        firmware_current=firmware_current,
-        firmware_target=firmware_target,
-        pools=tuple(pools),
+        role=", ".join(acc.roles),
+        status=_appliance_status(findings, any_stale, gaps),
+        firmware_current=acc.firmware_current,
+        firmware_target=acc.firmware_target,
+        pools=tuple(acc.pools),
         reported_at=primary_report.reported_at,
         expires_at=primary_report.expires_at,
         source=primary_obs.source,

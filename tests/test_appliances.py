@@ -39,24 +39,35 @@ def _freeze_now(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> None:
 # --- Box 1: Router firmware target + degraded storage reading raise dated findings ---
 
 
-def test_router_firmware_target_and_degraded_storage_raise_dated_findings_on_page_and_api(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    # Source: #110 box 1 ("A router firmware target and a degraded storage reading each raise a
-    # finding with dated evidence in the page and read API.")
-    _freeze_now(monkeypatch, NOW)
-    reported = NOW - timedelta(hours=2)
-
-    router_obs = Observation(
+def _appliance_observation(
+    name: str,
+    serial: str,
+    mac_value: int,
+    link: str,
+    appliance: ApplianceReport,
+    ref: str,
+) -> Observation:
+    return Observation(
         source="ApplianceReport",
-        ref="router-1",
+        ref=ref,
         observed_at=NOW,
         kind=Kind.NETWORK_DEVICE,
+        name=name,
+        serial=serial,
+        macs=(mac(mac_value),),
+        online=True,
+        link=link,
+        appliance=appliance,
+    )
+
+
+def _router_observation(reported: datetime) -> Observation:
+    return _appliance_observation(
         name="edge-router.example",
         serial="TEST-ROUTER-0001",
-        macs=(mac(0x51),),
-        online=True,
+        mac_value=0x51,
         link="https://router.example.com/firmware",
+        ref="router-1",
         appliance=ApplianceReport(
             role="router",
             reported_at=reported,
@@ -65,16 +76,15 @@ def test_router_firmware_target_and_degraded_storage_raise_dated_findings_on_pag
             firmware_target="24.10.2",
         ),
     )
-    storage_obs = Observation(
-        source="ApplianceReport",
-        ref="storage-1",
-        observed_at=NOW,
-        kind=Kind.NETWORK_DEVICE,
+
+
+def _storage_observation(reported: datetime) -> Observation:
+    return _appliance_observation(
         name="nas-array.example",
         serial="TEST-STORAGE-0001",
-        macs=(mac(0x52),),
-        online=True,
+        mac_value=0x52,
         link="https://storage.example.com/pools",
+        ref="storage-1",
         appliance=ApplianceReport(
             role="storage",
             reported_at=reported,
@@ -86,12 +96,24 @@ def test_router_firmware_target_and_degraded_storage_raise_dated_findings_on_pag
         ),
     )
 
-    web = client([ok_record(router_obs, storage_obs, name="ApplianceReport")])
-    devices = {d["name"]: d for d in web.get("/api/v1/devices", headers=HEADERS).json()["devices"]}
+
+def _api_devices(web) -> dict:
+    payload = web.get("/api/v1/devices", headers=HEADERS).json()
+    return {d["name"]: d for d in payload["devices"]}
+
+
+def test_router_firmware_target_raises_a_dated_finding_on_page_and_api(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Source: #110 box 1 ("A router firmware target and a degraded storage reading each raise a
+    # finding with dated evidence in the page and read API.")
+    _freeze_now(monkeypatch, NOW)
+    reported = NOW - timedelta(hours=2)
+
+    web = client([ok_record(_router_observation(reported), name="ApplianceReport")])
+    router = _api_devices(web)["edge-router.example"]
     html = web.get("/", headers=HEADERS).text
 
-    # Router firmware finding with dated evidence in API and page.
-    router = devices["edge-router.example"]
     assert router["status"] == "attention"
     assert router["appliance"]["role"] == "router"
     assert router["appliance"]["firmware_current"] == "24.10.0"
@@ -102,9 +124,21 @@ def test_router_firmware_target_and_degraded_storage_raise_dated_findings_on_pag
     assert router["findings"][0]["severity"] == "medium"
     assert "24.10.2" in router["findings"][0]["summary"]
     assert "2026-06-15" in router["findings"][0]["summary"]
+    assert "edge-router.example" in html
+    assert "24.10.2" in html
 
-    # Degraded storage finding with dated evidence in API and page.
-    storage = devices["nas-array.example"]
+
+def test_degraded_storage_raises_a_dated_finding_on_page_and_api(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Source: #110 box 1 (degraded storage half).
+    _freeze_now(monkeypatch, NOW)
+    reported = NOW - timedelta(hours=2)
+
+    web = client([ok_record(_storage_observation(reported), name="ApplianceReport")])
+    storage = _api_devices(web)["nas-array.example"]
+    html = web.get("/", headers=HEADERS).text
+
     assert storage["status"] == "attention"
     assert storage["appliance"]["role"] == "storage"
     assert storage["appliance"]["reported_at"] == reported.isoformat()
@@ -114,11 +148,6 @@ def test_router_firmware_target_and_degraded_storage_raise_dated_findings_on_pag
     assert "tank" in storage["findings"][0]["summary"]
     assert "degraded" in storage["findings"][0]["summary"]
     assert "2026-06-15" in storage["findings"][0]["summary"]
-
-    # HTML page agrees with API on both findings and dated evidence.
-    assert "edge-router.example" in html
-    assert "24.10.2" in html
-    assert "nas-array.example" in html
     assert "Storage pool tank is degraded" in html
     assert f'datetime="{reported.isoformat().replace("+00:00", "Z")}"' in html
 
@@ -266,69 +295,39 @@ def test_same_device_conflicting_pool_states_stay_visible_and_never_healthy():
 # --- Box 3: Truncated report, expired reading, timed-out source, and recovery ---
 
 
-def test_truncated_expired_and_timed_out_yield_unknown_and_recovery_preserves_failure_history():
-    # Source: #110 box 3 ("A truncated status report, expired reading or timed-out source yields
-    # unknown coverage. Confirm a later complete report recovers without erasing the failure.")
-    truncated_payload = {
-        "complete": False,
-        "total_items": 2,
-        "items": [
-            {
-                "id": "r-1",
-                "name": "edge-router.example",
-                "role": "router",
-                "serial": "TEST-ROUTER-REC",
-                "reported_at": (NOW - timedelta(minutes=5)).isoformat(),
-                "firmware_current": "24.10.2",
-            }
-        ],
-    }
-    expired_payload = {
-        "complete": True,
-        "total_items": 1,
-        "items": [
-            {
-                "id": "r-1",
-                "name": "edge-router.example",
-                "role": "router",
-                "serial": "TEST-ROUTER-REC",
-                "reported_at": (NOW - timedelta(hours=30)).isoformat(),
-                "expires_at": (NOW - timedelta(hours=6)).isoformat(),
-                "firmware_current": "24.10.2",
-            }
-        ],
-    }
-    complete_payload = {
-        "complete": True,
-        "total_items": 2,
-        "items": [
-            {
-                "id": "r-1",
-                "name": "edge-router.example",
-                "role": "router",
-                "serial": "TEST-ROUTER-REC",
-                "reported_at": (NOW - timedelta(minutes=5)).isoformat(),
-                "expires_at": (NOW + timedelta(hours=6)).isoformat(),
-                "firmware_current": "24.10.2",
-            },
-            {
-                "id": "s-1",
-                "name": "nas-array.example",
-                "role": "storage",
-                "serial": "TEST-STORAGE-REC",
-                "reported_at": (NOW - timedelta(minutes=5)).isoformat(),
-                "expires_at": (NOW + timedelta(hours=6)).isoformat(),
-                "pools": [{"name": "tank", "state": "healthy"}],
-            },
-        ],
-    }
-    responses: list[object] = [
-        truncated_payload,
-        SourceError("timed out"),
-        expired_payload,
-        complete_payload,
-    ]
+def _status_payload(*items, complete=True):
+    payload = {"complete": complete, "total_items": len(items), "items": list(items)}
+    for item in items:
+        item.setdefault("reported_at", (NOW - timedelta(minutes=5)).isoformat())
+    return payload
 
+
+def _router_item(**over):
+    item = {
+        "id": "r-1",
+        "name": "edge-router.example",
+        "role": "router",
+        "serial": "TEST-ROUTER-REC",
+        "firmware_current": "24.10.2",
+    }
+    item.update(over)
+    return item
+
+
+def _storage_item(**over):
+    item = {
+        "id": "s-1",
+        "name": "nas-array.example",
+        "role": "storage",
+        "serial": "TEST-STORAGE-REC",
+        "expires_at": (NOW + timedelta(hours=6)).isoformat(),
+        "pools": [{"name": "tank", "state": "healthy"}],
+    }
+    item.update(over)
+    return item
+
+
+def _runner_over_responses(responses: list[object]) -> Runner:
     def fake_fetch(url, headers=None, trust_pem=None, limits=None):
         item = responses.pop(0)
         if isinstance(item, Exception):
@@ -337,9 +336,12 @@ def test_truncated_expired_and_timed_out_yield_unknown_and_recovery_preserves_fa
 
     collector = ApplianceReportCollector(REPORT_URL, "TEST-SECRET-TOKEN", fetch=fake_fetch)
     assert "TEST-SECRET-TOKEN" not in repr(collector)
-    runner = Runner([collector], 60.0)
+    return Runner([collector], 60.0)
 
-    # 1. Truncated status report fails -> no healthy coverage, failure recorded.
+
+def test_a_truncated_report_fails_and_covers_nothing():
+    # Source: #110 box 3 (truncated half).
+    runner = _runner_over_responses([_status_payload(_router_item(), complete=False)])
     runner.collect_once()
     records, failures = runner.snapshot()
     assert records[0].state.value == "failed"
@@ -347,29 +349,53 @@ def test_truncated_expired_and_timed_out_yield_unknown_and_recovery_preserves_fa
     assert len(failures) == 1
     assert not build(records, NOW).healthy
 
-    # 2. Timed-out source fails -> still no healthy coverage, second failure appended.
+
+def test_a_timed_out_source_fails_and_the_failure_is_kept():
+    # Source: #110 box 3 (timed-out half).
+    runner = _runner_over_responses([SourceError("timed out"), _status_payload(_router_item())])
     runner.collect_once()
     records, failures = runner.snapshot()
     assert records[0].state.value == "failed"
     assert records[0].reason == "timed out"
-    assert len(failures) == 2
-
-    # 3. Expired reading yields unknown coverage (never healthy).
     runner.collect_once()
     records, failures = runner.snapshot()
-    view_expired = build(records, NOW)
-    assert not view_expired.healthy
-    assert [d.name for d in view_expired.unknown] == ["edge-router.example"]
-    assert view_expired.unknown[0].appliance is not None
-    assert view_expired.unknown[0].appliance.stale is True
-    assert any("expired" in gap.lower() for gap in view_expired.unknown[0].gaps)
-
-    # 4. Later complete report recovers to healthy WITHOUT erasing earlier failed attempts.
-    runner.collect_once()
-    records, failures = runner.snapshot()
-    view_recovered = build(records, NOW)
     assert records[0].state.value == "ok"
-    assert sorted(d.name for d in view_recovered.healthy) == [
+    assert [f.reason for f in failures] == ["timed out"]
+
+
+def test_an_expired_reading_is_unknown_and_never_healthy():
+    # Source: #110 box 3 (expired half).
+    expired = _router_item(
+        reported_at=(NOW - timedelta(hours=30)).isoformat(),
+        expires_at=(NOW - timedelta(hours=6)).isoformat(),
+    )
+    runner = _runner_over_responses([_status_payload(expired)])
+    runner.collect_once()
+    records, _ = runner.snapshot()
+    view = build(records, NOW)
+    assert not view.healthy
+    assert [d.name for d in view.unknown] == ["edge-router.example"]
+    assert view.unknown[0].appliance is not None
+    assert view.unknown[0].appliance.stale is True
+    assert any("expired" in gap.lower() for gap in view.unknown[0].gaps)
+
+
+def test_a_later_complete_report_recovers_without_erasing_the_failure_history():
+    # Source: #110 box 3 (recovery half).
+    runner = _runner_over_responses(
+        [
+            _status_payload(_router_item(), complete=False),
+            SourceError("timed out"),
+            _status_payload(_router_item(), _storage_item()),
+        ]
+    )
+    runner.collect_once()
+    runner.collect_once()
+    runner.collect_once()
+    records, failures = runner.snapshot()
+    view = build(records, NOW)
+    assert records[0].state.value == "ok"
+    assert sorted(d.name for d in view.healthy) == [
         "edge-router.example",
         "nas-array.example",
     ]

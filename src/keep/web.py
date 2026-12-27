@@ -524,6 +524,7 @@ def from_env() -> FastAPI:
                 BeszelCollector.name,
                 LocalProtectionCollector.name,
                 ConnectorInventoryCollector.name,
+                ApplianceReportCollector.name,
             ],
         )
     else:
