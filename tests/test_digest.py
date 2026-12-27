@@ -1357,6 +1357,86 @@ def test_the_documented_environment_tokens_reach_the_channel_senders(tmp_path: P
     assert sent[1][1]["Authorization"] == "Bearer TEST-EMAIL-TOKEN"
 
 
+def _run_with_one_critical(tmp_path: Path, monkeypatch, day: datetime = DAY1, **settings: str):
+    """One run from the environment, all sources well, one critical finding.
+    Gives the exit code and the (address, headers, body) of every send."""
+    sent: list[tuple[str, dict[str, str], dict]] = []
+
+    class _FakeReadingStore:
+        def __init__(self, dsn: str):
+            pass
+
+        def read(self, names):
+            records = {name: _ok(name=name, at=day) for name in DIGEST_SOURCES}
+            records["Action1"] = _ok(_obs(vulns_critical=1, at=day), at=day)
+            return records, []
+
+    def fake_fetch_json(url, *, headers=None, body=None, trust_pem=None, any_success=False):
+        sent.append((url, headers, json.loads(body)))
+        return {}
+
+    monkeypatch.setattr(digest_module, "ReadingStore", _FakeReadingStore)
+    monkeypatch.setattr(digest_module, "fetch_json", fake_fetch_json)
+    code = digest_module.run_from_env(
+        {
+            "KEEP_INVENTORY_DSN": "postgresql://localhost/test",
+            "KEEP_DIGEST_STATE_DB": str(tmp_path / "state.sqlite3"),
+            "KEEP_DIGEST_CHAT_URL": "https://hooks.example.com/chat",
+            **settings,
+        },
+        now=day,
+    )
+    return code, sent
+
+
+def test_a_discord_channel_gets_one_text_that_can_notify_nobody(tmp_path: Path, monkeypatch):
+    code, sent = _run_with_one_critical(
+        tmp_path, monkeypatch, KEEP_DIGEST_CHAT_FORMAT="discord", KEEP_DIGEST_EMAIL_URL="off"
+    )
+    assert code == 0
+    [(_, headers, body)] = sent
+    assert headers["User-Agent"] == "keep-digest"
+    assert body == {
+        "content": "Keep daily digest (2026-01-10)\n"
+        "- [critical] TEST-HOST-1: 1 critical vulnerabilities"
+        " (action: Review critical vulnerability, episode 1)"
+        " https://console.example.com/device/1",
+        "allowed_mentions": {"parse": []},
+        "flags": 4,
+    }
+
+
+@pytest.mark.parametrize("name", ["TEST-HOST", "\U0001f5a5" * 40], ids=["plain", "wide letters"])
+def test_a_long_digest_is_cut_at_whole_lines_and_says_what_is_missing(name):
+    lines = ["Keep daily digest (2026-01-10)"] + [f"- {name} {n:03}" for n in range(300)]
+    message = DigestMessage(day=date(2026, 1, 10), channel="chat", items=(), text="\n".join(lines))
+    content = digest_module.discord_payload(message)["content"]
+    assert len(content.encode("utf-16-le")) // 2 <= 2000
+    *kept, last = content.split("\n")
+    assert kept == lines[: len(kept)]
+    assert len(kept) > 10
+    assert last == f"and {len(lines) - len(kept)} more, see the Keep page"
+
+
+def test_a_channel_switched_off_fails_nothing_and_speaks_once_it_is_on(tmp_path, monkeypatch):
+    email = "https://hooks.example.com/email"
+    code, sent = _run_with_one_critical(tmp_path, monkeypatch, KEEP_DIGEST_EMAIL_URL="off")
+    assert (code, [url for url, _, _ in sent]) == (0, ["https://hooks.example.com/chat"])
+    code, sent = _run_with_one_critical(tmp_path, monkeypatch, DAY2, KEEP_DIGEST_EMAIL_URL=email)
+    assert (code, [url for url, _, _ in sent]) == (0, [email])
+
+
+def test_a_channel_with_no_address_still_fails_the_run_that_needs_it(tmp_path, monkeypatch):
+    code, _ = _run_with_one_critical(tmp_path, monkeypatch)
+    assert code == 1
+
+
+def test_a_form_nobody_knows_is_refused_before_anything_is_sent(tmp_path, monkeypatch, caplog):
+    code, sent = _run_with_one_critical(tmp_path, monkeypatch, KEEP_DIGEST_CHAT_FORMAT="dicsord")
+    assert (code, sent) == (2, [])
+    assert "KEEP_DIGEST_CHAT_FORMAT" in caplog.text
+
+
 def test_a_refused_channel_address_logs_only_its_own_cause(tmp_path: Path, monkeypatch, caplog):
     # One true line per cause: an address the environment cannot mean is
     # refused with its own log line, and no line claims the two required
