@@ -520,9 +520,11 @@ def _send_prepared(
     sender: ChannelSender | None,
     store: DigestStore,
     now: datetime,
-    refresh_items_json: str | None = None,
 ) -> tuple[DeliveryState, DeliveryRecord]:
-    """Send one claimed message and record the honest outcome of the attempt."""
+    """Send one claimed message and record the honest outcome of the attempt.
+
+    The record already carries the items the claim wrote; nothing here
+    rewrites them, so what was on its way is what the record keeps."""
     if sender is None:
         updated = store.mark_outcome(
             day=day,
@@ -530,7 +532,6 @@ def _send_prepared(
             state=DeliveryState.FAILED,
             error="channel sender not configured",
             now=now,
-            items_json=refresh_items_json,
         )
         return DeliveryState.FAILED, updated
 
@@ -552,7 +553,6 @@ def _send_prepared(
             state=target,
             error=error.reason,
             now=now,
-            items_json=refresh_items_json,
         )
         return target, updated
     except Exception as error:  # noqa: BLE001 - unexpected error after send attempt is uncertain
@@ -569,7 +569,6 @@ def _send_prepared(
             state=DeliveryState.UNCERTAIN,
             error=f"sender error: {type(error).__name__}",
             now=now,
-            items_json=refresh_items_json,
         )
         return DeliveryState.UNCERTAIN, updated
 
@@ -608,31 +607,21 @@ def _deliver_channel(
             return None, None
         return _CLAIM_STATES[outcome], record
 
-    saved_items = tuple(DigestItem.from_dict(raw) for raw in decode_items(record.items_json))
-    if record.attempts > 1:
-        # A retry: nothing was delivered, so send what is true now, not what
-        # the failed attempt saved. When nothing is left, settle without a send.
-        if not candidate_items:
-            closed = store.close_delivery(
-                day=day,
-                channel=channel,
-                now=now,
-                note="closed without a send: nothing left to deliver",
-            )
-            return DeliveryState.CLOSED, closed
-        return _send_prepared(
+    # The claim itself wrote what is true now into the record, so a retry
+    # killed on its way still leaves behind exactly what it said. A retry
+    # with nothing left to say settles without a send.
+    if record.attempts > 1 and not candidate_items:
+        closed = store.close_delivery(
             day=day,
             channel=channel,
-            saved_items=tuple(candidate_items),
-            sender=sender,
-            store=store,
             now=now,
-            refresh_items_json=encode_items([item.to_dict() for item in candidate_items]),
+            note="closed without a send: nothing left to deliver",
         )
+        return DeliveryState.CLOSED, closed
     return _send_prepared(
         day=day,
         channel=channel,
-        saved_items=saved_items,
+        saved_items=tuple(candidate_items),
         sender=sender,
         store=store,
         now=now,

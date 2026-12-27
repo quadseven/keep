@@ -22,7 +22,7 @@ from keep.digest import (
     deliver_daily_digest,
     load_acknowledgements,
 )
-from keep.digest_store import DeliveryState, DigestStore, encode_items
+from keep.digest_store import DeliveryState, DigestStore, decode_items, encode_items
 from keep.inventory import Severity, build
 from keep.links import Destinations
 from keep.model import Kind, Observation, SourceError, SourceRecord, SourceState, UpdateEpisode
@@ -1156,3 +1156,71 @@ def test_an_acknowledged_uncertain_item_is_no_longer_surfaced(tmp_path: Path):
     )
     assert not result.uncertain
     assert len(chat.sent) == 1
+
+
+def test_a_retry_killed_on_its_way_leaves_what_it_really_said_in_the_record(tmp_path: Path):
+    # Ticket #108: the retry's fresh items are written by the claim itself,
+    # before the send. A worker killed while the retry is on its way leaves a
+    # record carrying everything the retry really carried - not the earlier
+    # attempt's shorter list.
+    store = DigestStore(tmp_path / "killed-retry.sqlite3")
+    failing = _RecordingSender([DeliveryError("unexpected HTTP 400")])
+    first = deliver_daily_digest(
+        [_ok(_obs(updates_other=2), at=DAY1)], DAY1, store, chat_sender=failing, email_sender=None
+    )
+    assert first.chat_status == DeliveryState.FAILED
+
+    later = DAY1 + timedelta(hours=1)
+    sent: list[DigestMessage] = []
+
+    def killed(message: DigestMessage) -> None:
+        sent.append(message)
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        deliver_daily_digest(
+            [_ok(_obs(updates_other=2, vulns_critical=2, at=later), at=later)],
+            later,
+            store,
+            chat_sender=killed,
+            email_sender=None,
+        )
+    assert {item.finding_key for item in sent[0].items} == {"updates", "vulnerability"}
+
+    chat_record = next(d for d in store.list_deliveries(DAY1.date()) if d.channel == "chat")
+    carried = {raw["finding_key"] for raw in decode_items(chat_record.items_json)}
+    assert carried == {"updates", "vulnerability"}
+
+
+def test_the_day_after_a_killed_retry_nothing_is_sent_again(tmp_path: Path):
+    # Ticket #108: what a killed retry may have said stays out of the next
+    # day's message - the hold reads the list the claim wrote, not the stale
+    # one from the first attempt.
+    store = DigestStore(tmp_path / "killed-retry-next-day.sqlite3")
+    failing = _RecordingSender([DeliveryError("unexpected HTTP 400")])
+    deliver_daily_digest(
+        [_ok(_obs(updates_other=2), at=DAY1)], DAY1, store, chat_sender=failing, email_sender=None
+    )
+    later = DAY1 + timedelta(hours=1)
+
+    def killed(message: DigestMessage) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        deliver_daily_digest(
+            [_ok(_obs(updates_other=2, vulns_critical=2, at=later), at=later)],
+            later,
+            store,
+            chat_sender=killed,
+            email_sender=None,
+        )
+
+    again = _RecordingSender()
+    deliver_daily_digest(
+        [_ok(_obs(updates_other=2, vulns_critical=2, at=DAY2), at=DAY2)],
+        DAY2,
+        store,
+        chat_sender=again,
+        email_sender=None,
+    )
+    assert again.sent == []

@@ -5,6 +5,7 @@ import socket
 import ssl
 import threading
 import time
+from contextlib import contextmanager
 from http.client import HTTPException
 from urllib.parse import urlsplit
 
@@ -644,3 +645,80 @@ def test_a_strict_reader_still_rejects_a_non_json_2xx_as_uncertain():
         server.close()
     assert caught.value.reason == "malformed JSON"
     assert caught.value.uncertain is True
+
+
+def _wired_read(monkeypatch, status, read1):
+    """A connection whose answer head arrives on its own but whose body read
+    is whatever ``read1`` does - for breaks that a clean FIN never produces."""
+
+    class Reply:
+        length = None
+
+        def __init__(self):
+            self.status = status
+
+        def read1(self, size):
+            return read1(size)
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return Reply()
+
+    class Plug:
+        context = None
+
+    @contextmanager
+    def verified(*args, **kwargs):
+        yield Plug()
+
+    monkeypatch.setattr(net, "_verified_socket", verified)
+    monkeypatch.setattr(net.http.client, "HTTPSConnection", Connection)
+
+
+def test_a_strict_reader_refuses_an_empty_answer():
+    # Only the lenient sender reading may take an empty body; for a reader an
+    # empty answer is a broken one, never a document.
+    server = Server(http(200, b""))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=server.pem)
+    finally:
+        server.close()
+    assert caught.value.reason == "malformed JSON"
+
+
+def test_an_empty_answer_still_satisfies_a_lenient_sender():
+    server = Server(http(200, b""))
+    try:
+        assert fetch_json(server.url, trust_pem=server.pem, any_success=True) is None
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("error", [ConnectionResetError, TimeoutError])
+def test_a_break_while_the_answer_is_read_is_never_confirmed_not_taken(monkeypatch, error):
+    # The answer head arrived, so the request went out; however the body read
+    # breaks, nobody may call the delivery known not to have been taken.
+    def broken(size):
+        raise error()
+
+    _wired_read(monkeypatch, 200, broken)
+    with pytest.raises(SourceError) as caught:
+        fetch_json("https://reader.example.com/devices")
+    assert caught.value.uncertain is True
+
+
+def test_a_lenient_sender_whose_answer_breaks_while_being_read_is_delivered(monkeypatch):
+    # The 2xx head already is the delivery: the body need not be read to the
+    # end, and a break out of it cannot unsend the message.
+    def broken(size):
+        raise ConnectionResetError()
+
+    _wired_read(monkeypatch, 200, broken)
+    assert fetch_json("https://hooks.example.com/x", body=b"{}", any_success=True) is None

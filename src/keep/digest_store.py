@@ -396,6 +396,7 @@ class DigestStore:
         *,
         day_str: str,
         channel: str,
+        items_json: str | None,
         now: datetime,
         now_str: str,
         lease_str: str,
@@ -434,16 +435,20 @@ class DigestStore:
             return ClaimOutcome.IN_PROGRESS, record
         if record.attempts >= max_attempts:
             return ClaimOutcome.EXHAUSTED, record
+        # The claim writes what is true now into the record, in the same
+        # transaction that takes the attempt: a retry killed on its way still
+        # leaves behind exactly what it said, and the hold reads that list.
         db.execute(
             """
             UPDATE digest_delivery
             SET state = 'sending',
                 attempts = attempts + 1,
+                items_json = COALESCE(?, items_json),
                 lease_until = ?,
                 updated_at = ?
             WHERE day = ? AND channel = ? AND state = 'failed'
             """,
-            (lease_str, now_str, day_str, channel),
+            (items_json, lease_str, now_str, day_str, channel),
         )
         updated = db.execute(
             "SELECT * FROM digest_delivery WHERE day = ? AND channel = ?",
@@ -461,7 +466,10 @@ class DigestStore:
         lease_seconds: float = DEFAULT_LEASE_SECONDS,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     ) -> tuple[ClaimOutcome, DeliveryRecord | None]:
-        """Atomically inspect or claim the single delivery record for (day, channel)."""
+        """Atomically inspect or claim the single delivery record for (day, channel).
+
+        The claim writes ``items_json`` into the record in the same transaction,
+        so a retry carries what is true now from the moment it is claimed."""
         day_str = day.isoformat()
         now_str = _iso(now)
         lease_str = _iso(now + timedelta(seconds=lease_seconds))
@@ -478,6 +486,7 @@ class DigestStore:
                         _row_to_delivery(row),
                         day_str=day_str,
                         channel=channel,
+                        items_json=items_json,
                         now=now,
                         now_str=now_str,
                         lease_str=lease_str,
@@ -550,15 +559,13 @@ class DigestStore:
         state: DeliveryState,
         error: str | None,
         now: datetime,
-        items_json: str | None = None,
     ) -> DeliveryRecord:
         """Record a confirmed failure or uncertain outcome for a delivery.
 
-        An uncertain outcome also advances this channel's reported markers for
-        the items it carried: the peer may have taken the message, so what it
-        said stays quiet while the uncertainty itself keeps being surfaced.
-        ``items_json`` replaces the stored items when the attempt sent fresh
-        ones."""
+        The record keeps the items the claim wrote, so an uncertain outcome
+        advances this channel's reported markers for exactly what may have
+        been said: it stays quiet while the uncertainty itself keeps being
+        surfaced."""
         if state not in (DeliveryState.FAILED, DeliveryState.UNCERTAIN):
             raise ValueError(f"unsupported failure state: {state}")
         day_str = day.isoformat()
@@ -572,7 +579,7 @@ class DigestStore:
                 ).fetchone()
                 if row is None:
                     raise ValueError(f"no delivery record for {day_str} {channel}")
-                carried = items_json if items_json is not None else row["items_json"]
+                carried = row["items_json"]
                 db.execute(
                     """
                     UPDATE digest_delivery

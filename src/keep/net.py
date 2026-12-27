@@ -157,29 +157,13 @@ def _read_body(response: http.client.HTTPResponse, max_bytes: int) -> bytes:
     while chunk := response.read1(65536):
         size += len(chunk)
         if size > max_bytes:
-            raise SourceError("response too large")
+            # The answer head arrived, so the peer took the request; only the
+            # body is unusable, and the delivery cannot be called refused.
+            raise SourceError("response too large", uncertain=True)
         chunks.append(chunk)
     if response.length not in (None, 0):
-        raise SourceError("response truncated")
+        raise SourceError("response truncated", uncertain=True)
     return b"".join(chunks)
-
-
-def _send_request(
-    connection: http.client.HTTPConnection,
-    method: str,
-    target: str,
-    body: bytes | None,
-    headers: dict[str, str],
-    expired: threading.Event,
-) -> http.client.HTTPResponse:
-    """Write the request and read the answer head. Everything from the first
-    written byte on leaves the delivery unknown, whatever breaks next."""
-    try:
-        connection.request(method, target, body=body, headers=headers)
-        return connection.getresponse()
-    except (OSError, http.client.HTTPException) as error:
-        reason = "timed out" if expired.is_set() else _reason(error)
-        raise SourceError(reason, uncertain=True) from error
 
 
 def _answer_error(status: int, any_success: bool) -> SourceError | None:
@@ -202,27 +186,30 @@ def _exchange(
     body: bytes | None,
     max_bytes: int,
     *,
-    expired: threading.Event,
     any_success: bool = False,
     write_state: list[bool] | None = None,
 ) -> bytes:
     """One request/response exchange. Flags ``write_state`` once the request
-    began to go out: every failure past that line leaves the delivery unknown."""
+    began to go out; fetch_json decides uncertainty from that one flag."""
     connection = http.client.HTTPSConnection(parts.hostname, parts.port or 443, context=tls.context)
     connection.sock = tls
     target = parts.path + (f"?{parts.query}" if parts.query else "")
     method = "POST" if body is not None else "GET"
     if write_state is not None:
         write_state[0] = True
-    response = _send_request(connection, method, target, body, headers or {}, expired)
+    connection.request(method, target, body=body, headers=headers or {})
+    response = connection.getresponse()
     error = _answer_error(response.status, any_success)
     if error is not None:
         raise error
-    try:
-        return _read_body(response, max_bytes)
-    except SourceError as read_error:
-        # The response started but did not complete cleanly: the request went out.
-        raise SourceError(read_error.reason, uncertain=True) from read_error
+    if any_success:
+        # The 2xx answer already is the delivery: the body need not be read to
+        # the end, and nothing that breaks out of reading it can unsend.
+        try:
+            return _read_body(response, max_bytes)
+        except (OSError, http.client.HTTPException, SourceError):
+            return b""
+    return _read_body(response, max_bytes)
 
 
 _HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
@@ -253,6 +240,24 @@ def _reason(error: Exception) -> str:
     if isinstance(error, http.client.HTTPException):
         return "bad HTTP response"
     return "connection failed"
+
+
+def _document(data: bytes, any_success: bool) -> Any:
+    """The answer body under the strict or the lenient reading.
+
+    Only ``any_success`` - the sender's reading - may take an empty body or
+    a body that is not JSON; a reader gets a failed read for both, and both
+    failures say the peer took the request."""
+    if not data:
+        if any_success:
+            return None
+        raise SourceError("malformed JSON", uncertain=True)
+    try:
+        return json.loads(data)
+    except ValueError as error:
+        if any_success:
+            return data.decode("utf-8", "replace")
+        raise SourceError("malformed JSON", uncertain=True) from error
 
 
 def fetch_json(
@@ -288,24 +293,18 @@ def fetch_json(
                 headers,
                 body,
                 limits.max_bytes,
-                expired=expired,
                 any_success=any_success,
                 write_state=write_state,
             )
     except SourceError:
         raise
     except (OSError, http.client.HTTPException) as error:
-        # Pre-write failures only: the request never began to go out.
+        # The one place uncertainty is decided from how far the exchange got:
+        # before the first written byte the peer is known not to have taken
+        # the request; past it, whether it took it is unknown.
         raise SourceError(
-            "timed out" if expired.is_set() else _reason(error), uncertain=False
+            "timed out" if expired.is_set() else _reason(error), uncertain=write_state[0]
         ) from error
     if expired.is_set():
         raise SourceError("timed out", uncertain=write_state[0])
-    if not data:
-        return None
-    try:
-        return json.loads(data)
-    except ValueError as error:
-        if any_success:
-            return data.decode("utf-8", "replace")
-        raise SourceError("malformed JSON", uncertain=True) from error
+    return _document(data, any_success)
