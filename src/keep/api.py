@@ -19,6 +19,8 @@ from keep.security import (
     DeviceReading,
     DeviceSecurity,
     Incident,
+    NoticeEvidence,
+    NoticeMatch,
     Person,
     Security,
 )
@@ -213,9 +215,38 @@ def _incident(i: Incident) -> dict[str, Any]:
     }
 
 
+def _notice_evidence(e: NoticeEvidence) -> dict[str, Any]:
+    return {
+        "id": e.id,
+        "publisher": e.publisher,
+        "reference": e.reference,
+        "min_safe_version": e.min_safe_version,
+        "severity": e.severity,
+        "action": e.action,
+        "link": e.link,
+        "revised_on": e.revised_on,
+        "comparison": e.comparison,
+    }
+
+
+def _notice_match(m: NoticeMatch) -> dict[str, Any]:
+    return {
+        "product": m.product,
+        "scheme": m.scheme,
+        "installed": m.installed,
+        "available": m.available,
+        "version_checked_on": m.version_checked_on,
+        "status": m.status,
+        "floor": m.floor,
+        "notices": [_notice_evidence(e) for e in m.evidence],
+        "unknown": list(m.unknown),
+    }
+
+
 def security(data: Security) -> dict[str, Any]:
     return {
         "configured": data.configured,
         "people": [_person(p) for p in data.people],
         "incidents": [_incident(i) for i in data.incidents],
+        "notices": [_notice_match(m) for m in data.notices],
     }

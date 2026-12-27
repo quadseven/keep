@@ -80,4 +80,40 @@ CREATE TABLE incidents (
            (kind = 'vendor' AND service_id IS NOT NULL AND person_id IS NULL))
 ) STRICT;
 
+-- Reviewed products and their notices. A product declares the version scheme
+-- used to compare releases; a notice names the minimum safe version, so every
+-- release older than it is affected. A release that only has a newer version
+-- available has no floor until a reviewed notice declares one.
+CREATE TABLE products (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE CHECK (length(trim(name)) > 0),
+    version_scheme TEXT NOT NULL CHECK (version_scheme IN ('dotted')),
+    installed_version TEXT CHECK (installed_version IS NULL
+                                  OR length(trim(installed_version)) > 0),
+    available_version TEXT CHECK (available_version IS NULL
+                                  OR length(trim(available_version)) > 0),
+    version_checked_on TEXT CHECK (date(version_checked_on, '+0 days') IS version_checked_on)
+) STRICT;
+
+-- One row per affected product. The identity of a notice is its publisher and
+-- reference; revising a notice upserts on that identity and keeps its id, so a
+-- revised notice matches once and keeps the finding it already produced. The
+-- scheme comparison of min_safe_version happens in the app: a floor the
+-- declared scheme cannot parse stays stored but yields an unknown verdict, so
+-- invalid input cannot clear a prior finding.
+CREATE TABLE product_notices (
+    id INTEGER PRIMARY KEY,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    publisher TEXT NOT NULL CHECK (length(trim(publisher)) > 0),
+    reference TEXT NOT NULL CHECK (length(trim(reference)) > 0),
+    min_safe_version TEXT NOT NULL CHECK (length(trim(min_safe_version)) > 0),
+    severity TEXT NOT NULL CHECK (severity IN ('low', 'medium', 'high', 'critical')),
+    action TEXT NOT NULL CHECK (length(trim(action)) > 0),
+    link TEXT CHECK (link IS NULL OR length(trim(link)) > 0),
+    revised_on TEXT NOT NULL CHECK (date(revised_on, '+0 days') IS revised_on),
+    UNIQUE (product_id, publisher, reference)
+) STRICT;
+
+CREATE INDEX idx_product_notices_product_id ON product_notices(product_id);
+
 COMMIT;

@@ -80,6 +80,8 @@ Link existing devices to a person in `device_owners`. Set `source` to `Action1` 
 
 Record services in `services` and link their users in `service_accounts`. Enter notices in `incidents` with a report date, severity, short title, and concrete action. A `vendor` incident, including a supply-chain notice, uses `service_id` and appears for everyone linked to that service. A `breach` notice uses `person_id` and can also reference a known `service_id`. Enter `open`, `done`, or `dismissed` with its `state_checked_on` date. Update both fields together when the operator confirms a change.
 
+Record reviewed software in `products` with the `dotted` version scheme and the release currently installed; `available_version` is informational only and never proves safety on its own. Enter reviewed advisories in `product_notices`: one row per affected product with the publisher, the publisher's own reference (a standard vulnerability number is not required), the minimum safe version, a severity, a concrete action, and an optional HTTPS link. Every release older than the minimum safe version is affected. Revising a notice keeps its identity: upsert on the product, publisher, and reference together and the same notice keeps matching once. A floor or release the declared scheme cannot parse leaves the product `unknown` with the reason shown; it never clears an existing finding, and notices never alter the recorded incident feed.
+
 For a linked custodial crypto account, record passkey or 2FA and withdrawal controls in `crypto_accounts`. Each control has its own check date. Use `not offered` for withdrawal controls only after verifying that the provider does not offer them. Leave unverified controls `unknown`.
 
 ## JSON API
@@ -88,7 +90,7 @@ All routes take the same sign-in as the page and answer 403 with a reason to any
 
 - `GET /api/v1/devices`: every device in page order (needs attention worst first, then unknown, healthy, and network-only clients). Each has a `status`, its normalized `identifiers`, its findings, what is unknown about it, and the raw reading from each source.
 - `GET /api/v1/sources`: each source's state and reason, matching the page's source panel.
-- `GET /api/v1/security`: the Security page's per-person breach summary, dated protective controls, device roll-up (including each device's `status`, `worst` severity, `findings` with remediation links, `unknown` gaps, and source `readings`), custodial account protections, and matched incident feed. Unknown readings, counts, and dates are `null`.
+- `GET /api/v1/security`: the Security page's per-person breach summary, dated protective controls, device roll-up (including each device's `status`, `worst` severity, `findings` with remediation links, `unknown` gaps, and source `readings`), custodial account protections, matched incident feed, and product notices with matching evidence, the highest applicable minimum safe version, and unknown gaps. Unknown readings, counts, and dates are `null`.
 
 An unknown count is `null`, never `0`, and a device read only from a failed source is never `healthy`.
 
