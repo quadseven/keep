@@ -1,6 +1,7 @@
 import errno
 import functools
 import json
+import re
 import socket
 import ssl
 import threading
@@ -47,6 +48,13 @@ class Server:
             raw, _ = self.listener.accept()
             tls = self.context.wrap_socket(raw, server_side=True)
             self.received = tls.recv(65536)
+            # The body can come after the headers. An answer to half a request
+            # closes the line on the other half, and the answer is lost.
+            length = re.search(rb"(?i)content-length: (\d+)", self.received)
+            while length and len(self.received.partition(b"\r\n\r\n")[2]) < int(length[1]):
+                if not (more := tls.recv(65536)):
+                    break
+                self.received += more
             if self.hold is not None:
                 self.hold.wait(5)
             if self.stall:
