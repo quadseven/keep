@@ -13,6 +13,7 @@ log = logging.getLogger("keep.collect")
 
 
 def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     dsn = os.environ.get("KEEP_INVENTORY_DSN")
     if not dsn:
         log.error("KEEP_INVENTORY_DSN is required for scheduled collection")

@@ -21,6 +21,8 @@ from itertools import chain
 from pathlib import Path
 from typing import Any
 
+import psycopg
+
 from keep.digest_store import (
     DEFAULT_LEASE_SECONDS,
     DEFAULT_MAX_ATTEMPTS,
@@ -853,7 +855,12 @@ def run_from_env(env: Mapping[str, str] | None = None, *, now: datetime | None =
         return 2
     dsn, state_path, acks, chat_sender, email_sender, destinations = inputs
 
-    records_by_name, _ = ReadingStore(dsn).read(DIGEST_SOURCES)
+    try:
+        records_by_name, _ = ReadingStore(dsn).read(DIGEST_SOURCES)
+    except (psycopg.Error, ValueError, TypeError) as error:
+        # The error's own text can quote the address with its password.
+        log.error("digest_inventory_unreadable error=%s", type(error).__name__)
+        return 1
     store = DigestStore(state_path)
     utc_now = (now or datetime.now(UTC)).astimezone(UTC)
     result = deliver_daily_digest(

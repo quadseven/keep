@@ -1,14 +1,17 @@
 import json
+import logging
 import math
 import threading
 from datetime import UTC, datetime
 
+import psycopg
 import pytest
 
-from keep import inventory
+from keep import collect, inventory
 from keep import runner as runner_mod
 from keep.model import Kind, Observation, SourceError, SourceRecord, SourceState
 from keep.runner import FAILURES_KEPT, Runner
+from keep.storage import Claim
 
 
 class Fake:
@@ -836,3 +839,38 @@ def test_load_cache_skips_unknown_and_empty_source_entries(tmp_path):
     assert record.observations == []
     assert record.last_success is None
     assert not failures
+
+
+class _Shelf:
+    """A store that takes every batch and cannot clean up."""
+
+    def __init__(self, dsn):
+        self.batches = []
+
+    def claim(self, interval):
+        return Claim(1, datetime(2026, 1, 10, tzinfo=UTC), cleanup_due=True)
+
+    def commit_batch(self, claim, attempts):
+        self.batches.append(attempts)
+        return True
+
+    def prune(self, now):
+        raise psycopg.errors.QueryCanceled("statement timeout")
+
+
+def test_a_failed_clean_up_does_not_fail_a_pass_whose_readings_are_stored(caplog):
+    shelf = _Shelf("")
+    assert Runner([Fake([[]])], 900, store=shelf).publish_once() is True
+    assert len(shelf.batches) == 1
+    assert "inventory_cleanup_failed error=QueryCanceled" in caplog.text
+
+
+def test_the_collector_command_says_what_it_did(monkeypatch, capfd):
+    monkeypatch.setenv("KEEP_INVENTORY_DSN", "postgresql://localhost/test")
+    monkeypatch.setattr(collect, "ReadingStore", _Shelf)
+    monkeypatch.setattr(collect, "collectors_from_env", lambda: [Fake([[]])])
+    # The command starts with no logging set up, which pytest has already done.
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    monkeypatch.setattr(logging.getLogger(), "level", logging.WARNING)
+    assert collect.main() == 0
+    assert "INFO keep.collect published" in capfd.readouterr().err
