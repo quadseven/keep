@@ -47,6 +47,7 @@ def test_security_is_linked_and_read_only():
         "people": [],
         "incidents": [],
         "notices": [],
+        "notices_table": False,
     }
     for path in ("/security", "/api/v1/security"):
         assert web.post(path, headers=HEADERS).status_code == 405
@@ -1199,3 +1200,74 @@ def test_security_page_shows_safe_unknown_products_and_triage_count(security_db)
     assert '<span class="state wait">Unknown</span>' in page
     assert '<li class="meta">Unknown: No reviewed notices for this product.</li>' in page
     assert '<b>Affected products</b> <span class="state bad">3</span>' in page
+
+
+@pytest.fixture
+def old_schema_db(security_db):
+    """A file made with the schema that shipped before the notices work: the
+    two notices tables and their index are absent, while the operator rows the
+    template recorded (two people, one control) and one incident remain."""
+    with closing(sqlite3.connect(security_db)) as db:
+        db.executescript("""
+            DROP INDEX IF EXISTS idx_product_notices_product_id;
+            DROP TABLE IF EXISTS product_notices;
+            DROP TABLE IF EXISTS products;
+            INSERT INTO services (id, name) VALUES (1, 'TEST-SERVICE');
+            INSERT INTO service_accounts (person_id, service_id) VALUES (1, 1), (2, 1);
+            INSERT INTO incidents (id, kind, service_id, person_id, title, severity, action,
+                                   reported_on, state, state_checked_on) VALUES
+                (1, 'vendor', 1, NULL, 'TEST-VENDOR', 'high', 'Update the service',
+                 '2026-02-01', 'open', '2026-02-01');
+        """)
+    return security_db
+
+
+def test_a_file_without_the_notices_tables_still_shows_people_and_incidents(old_schema_db):
+    data = security.load(old_schema_db, [], NOW)
+    assert data.configured is True
+    assert data.notices_table is False
+    assert data.notices == []
+    # The names and titles come from the fixture's rows, not from any verdict.
+    assert [person.name for person in data.people] == ["TEST-ADULT <b>", "TEST-SECOND"]
+    assert [incident.title for incident in data.incidents] == ["TEST-VENDOR"]
+
+
+def test_the_api_marks_a_missing_notices_table(old_schema_db):
+    payload = client([], security_db=old_schema_db).get(
+        "/api/v1/security", headers=HEADERS
+    ).json()
+    assert payload["configured"] is True
+    assert payload["notices_table"] is False
+    assert payload["notices"] == []
+    assert [person["name"] for person in payload["people"]] == ["TEST-ADULT <b>", "TEST-SECOND"]
+    assert [incident["title"] for incident in payload["incidents"]] == ["TEST-VENDOR"]
+
+
+def test_the_page_names_the_missing_table_instead_of_claiming_safety(old_schema_db):
+    page = client([], security_db=old_schema_db).get("/security", headers=HEADERS).text
+    assert "The security file has no product notices table yet." in page
+    assert "No product notices recorded." not in page
+    assert '<span class="state ok">Safe</span>' not in page
+    assert "TEST-ADULT &lt;b&gt;" in page
+    assert "TEST-VENDOR" in page
+    assert '<b>Affected products</b> <span class="state wait">Unknown</span>' in page
+
+
+def test_rerunning_the_init_adds_the_notices_tables_and_touches_no_other_rows(old_schema_db):
+    keeper = ("people", "controls", "services", "service_accounts", "incidents")
+    with closing(sqlite3.connect(old_schema_db)) as db:
+        before = {table: db.execute(f"SELECT * FROM {table}").fetchall() for table in keeper}
+        db.executescript(SCHEMA.read_text(encoding="ascii"))
+        after = {table: db.execute(f"SELECT * FROM {table}").fetchall() for table in keeper}
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
+    assert before == after
+    assert {"products", "product_notices"} <= tables
+
+
+def test_a_file_with_only_the_products_table_still_reads_as_no_table(tmp_path):
+    path = tmp_path / "partial.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(SCHEMA.read_text(encoding="ascii"))
+        db.executescript("DROP INDEX idx_product_notices_product_id; DROP TABLE product_notices;")
+    data = security.load(path, [], NOW)
+    assert data.notices_table is False and data.notices == []
