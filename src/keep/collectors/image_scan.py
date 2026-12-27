@@ -71,6 +71,8 @@ def _entry_db_time(entry: dict[str, Any]) -> tuple[datetime | None, str | None]:
     if isinstance(status, dict):
         if status.get("valid") is False:
             return None, "vulnerability database is marked invalid"
+        if status.get("valid") is not True:
+            return None, "vulnerability database does not prove itself valid"
         if _word(status.get("error")):
             return None, "vulnerability database reports an error"
         built = _word(status.get("built"))
@@ -97,42 +99,47 @@ def _entry_scanned_at(entry: dict[str, Any], now: datetime) -> datetime:
 
 
 def _word(value: Any) -> str | None:
-    return value if isinstance(value, str) and value else None
+    # A word is non-blank text: the blanks around it are stripped before it
+    # is read, and blanks alone are no word at all.
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _suggested_fix(row: dict[str, Any]) -> str | None:
+def _suggested_fixes(row: dict[str, Any]) -> str | None:
     # The scanner's own choice of fix for the installed package:
-    # fix.versions is every branch's oldest fix, the suggested one is the
-    # fix that applies to what is installed.
+    # fix.versions is every branch's oldest fix, the suggested ones are the
+    # fixes that apply to what is installed. Several details may suggest
+    # several branches; every branch is named once, in a fixed order.
     details = row.get("matchDetails")
     if not isinstance(details, list):
         return None
+    words: set[str] = set()
     for detail in details:
-        if not isinstance(detail, dict):
-            continue
-        fix = detail.get("fix")
+        fix = detail.get("fix") if isinstance(detail, dict) else None
         if isinstance(fix, dict):
             word = _word(fix.get("suggestedVersion"))
             if word:
-                return word
-    return None
+                words.add(word)
+    if not words:
+        return None
+    return " or ".join(sorted(words))
 
 
 def _joined_fixes(vulnerability: dict[str, Any]) -> str | None:
     # Without a suggested version, every fixed branch the feed published is
-    # named - one was dropped for hiding the other branches.
+    # named - one was dropped for hiding the other branches. Fixed order,
+    # each named once.
     fix = vulnerability.get("fix")
     versions = fix.get("versions") if isinstance(fix, dict) else None
     if not isinstance(versions, list):
         return None
-    words = [word for word in (_word(v) for v in versions) if word]
+    words = {word for word in (_word(v) for v in versions) if word}
     if not words:
         return None
-    return " or ".join(words)
+    return " or ".join(sorted(words))
 
 
 def _fix_word(row: dict[str, Any], vulnerability: dict[str, Any]) -> str | None:
-    return _suggested_fix(row) or _joined_fixes(vulnerability)
+    return _suggested_fixes(row) or _joined_fixes(vulnerability)
 
 
 def _row(row: Any) -> VulnerabilityMatch | None:
