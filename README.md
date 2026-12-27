@@ -48,6 +48,14 @@ A failed or missing reading pauses confirmation. The next positive poll resumes 
 
 The separate Security database still owns person links, which match the restored source and reference.
 
+### Endpoint protection and OS support
+
+Keep uses the latest managed `antivirus` assessment where available. For other computers, set `KEEP_PROTECTION_REPORT_URL` on the collector to a read-only HTTPS JSON feed. Optional `KEEP_PROTECTION_REPORT_TOKEN` and `KEEP_PROTECTION_CERT_PEM` supply a bearer token and certificate. Each page includes a stable integer `total_items`, an `items` array and an optional same-origin `next_page`. Give each item a unique `id`, a `name`, a matching device identity such as `serial`, an `os_family` and a `protection` object. Partial collections and timeouts leave prior readings stale.
+
+Both report types use `provider`, a timezone-aware `assessed_at`, `definitions_current` and `realtime_enabled`. Active monitoring and current definitions count through 24 hours. Linux also accepts `scan_mode` set to `scheduled` with a successful `last_scan_at` within 24 hours when real-time state is absent. Installation alone leaves protection unknown. Workloads have no endpoint antivirus requirement.
+
+For OS support, supply `os_edition` and `os_release`. Set `KEEP_OS_LIFECYCLE_PATH` on the reader to a JSON file with an `entries` array keyed by exact `edition` and `release`. Each entry includes `source`, `published_on`, `end_of_support_on` and an optional HTTPS `link`. A report can also supply these fields in `os_support`. Use ISO calendar dates. Missing dates leave support unknown. An expired release produces its own finding even with active protection.
+
 ## How missing data shows up
 
 A source that is unconfigured, unreachable, refused or malformed is labeled on the page with its reason. Its devices are never called healthy: a device is healthy only when every signal it should have was read successfully. A partial response fails the whole source, and an unknown count stays unknown rather than becoming zero.
@@ -76,7 +84,7 @@ sqlite3 "$KEEP_SECURITY_DB" < src/keep/security.sql
 
 Use a local database editor with foreign keys enabled (`PRAGMA foreign_keys = ON`) to add enrolled people and record verifications. The `people` table holds a display name, breach count, latest breach name and date, whether passwords were involved, and the check date. In `controls`, use the person ID and one of `equifax_freeze`, `experian_freeze`, `transunion_freeze`, `irs_ip_pin`, `ssa_lock`, `e_verify_self_lock`, `email_mfa`, or `watchtower_review`. Status is `in place`, `missing`, or `unknown`, and known statuses require a check date in `YYYY-MM-DD` format. Leave unverified values empty. Keep personal details in the database and omit credentials.
 
-Link existing devices to a person in `device_owners`. Set `source` to `Action1` and `source_ref` to the endpoint ID, or use `UniFi` and the lowercase MAC address with colon separators. Use `label` to identify the device when there is no matching reading. The roll-up uses the inventory page's worst-first order and shows each device's status, severity-tagged findings with HTTPS remediation links, unknown data gaps, and relative-aged patch and firmware readings. Antivirus and OS support are unknown because the existing collectors do not report them.
+Link existing devices to a person in `device_owners`. Set `source` to `Action1` and `source_ref` to the endpoint ID, or use `UniFi` and the lowercase MAC address with colon separators. Use `label` to identify the device when there is no matching reading. The roll-up uses the inventory page's worst-first order and shows each device's status, severity-tagged findings with HTTPS remediation links, unknown data gaps, and relative-aged patch and firmware readings. The inventory and Security pages share the same protection and OS support assessments.
 
 Record services in `services` and link their users in `service_accounts`. Enter notices in `incidents` with a report date, severity, short title, and concrete action. A `vendor` incident, including a supply-chain notice, uses `service_id` and appears for everyone linked to that service. A `breach` notice uses `person_id` and can also reference a known `service_id`. Enter `open`, `done`, or `dismissed` with its `state_checked_on` date. Update both fields together when the operator confirms a change.
 

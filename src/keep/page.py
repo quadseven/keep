@@ -10,6 +10,7 @@ from html import escape
 
 from keep.inventory import Device, Finding, Severity, View, relative_age, unavailable_label
 from keep.model import Kind, SourceFailure, SourceRecord, SourceState
+from keep.protection import ProtectionAssessment, SupportAssessment
 from keep.security import (
     Breach,
     Control,
@@ -37,7 +38,7 @@ CONTROL_STATUS_STYLES = {
 }
 
 NOT_COLLECTED = (
-    "Not collected yet: antivirus, SSH hosts, image SBOM matching. "
+    "Not collected yet: SSH hosts, image SBOM matching. "
     "A device here has been checked only for what its listed sources report."
 )
 MEMORY_NOTE = "Device readings live in memory, so a restart clears them."
@@ -242,6 +243,68 @@ def _gap_row(gap: str) -> str:
     return f'<li class="meta">Unknown: {escape(gap)}</li>'
 
 
+def _protection_detail(
+    assessment: ProtectionAssessment | None, av_status: str | None, now: datetime
+) -> str:
+    status = av_status
+    if status is None and assessment is not None and assessment.status != "unknown":
+        status = assessment.status
+    if status is None:
+        return "Unknown"
+    details: list[str] = []
+    if assessment is not None:
+        if assessment.provider:
+            details.append(escape(assessment.provider))
+        if assessment.assessed_at is not None:
+            details.append(f"assessed {_time_age(assessment.assessed_at, now)}")
+        if assessment.stale and assessment.reason:
+            details.append(escape(assessment.reason))
+    label = escape(status)
+    return f"{label} ({', '.join(details)})" if details else label
+
+
+def _support_detail(assessment: SupportAssessment | None, os_support: str | None) -> str:
+    status = os_support
+    if status is None and assessment is not None and assessment.status != "unknown":
+        status = assessment.status
+    if status is None:
+        return "Unknown"
+    details: list[str] = []
+    if assessment is not None:
+        edition_release = " ".join(
+            part for part in (assessment.edition, assessment.release) if part
+        )
+        if edition_release:
+            details.append(escape(edition_release))
+        if assessment.end_of_support_on:
+            prefix = "ended " if assessment.status == "unsupported" else "until "
+            details.append(f"{prefix}{_time_date(assessment.end_of_support_on)}")
+        if assessment.stale and assessment.reason:
+            details.append(escape(assessment.reason))
+    label = escape(status)
+    return f"{label} ({', '.join(details)})" if details else label
+
+
+def _assessment_rows(device: Device, now: datetime) -> list[str]:
+    rows: list[str] = []
+    if device.protection is not None and (
+        device.protection.status not in {"unknown", "not required"}
+        or device.protection.provider is not None
+        or device.protection.assessed_at is not None
+        or device.protection.os_family is not None
+    ):
+        rows.append(
+            f'<li class="meta">Protection: {_protection_detail(device.protection, None, now)}</li>'
+        )
+    if device.support is not None and (
+        device.support.status != "unknown"
+        or device.support.edition is not None
+        or device.support.release is not None
+    ):
+        rows.append(f'<li class="meta">OS support: {_support_detail(device.support, None)}</li>')
+    return rows
+
+
 def _workload_rows(device: Device) -> list[str]:
     """Image digests and parent references, one row per reading that has one."""
     rows: list[str] = []
@@ -265,6 +328,7 @@ def _device(device: Device, now: datetime) -> str:
     )
     offline_seen = _offline_last_seen_map(device, now)
     rows = [_finding_row(finding, device.name, offline_seen) for finding in device.findings]
+    rows.extend(_assessment_rows(device, now))
     rows.extend(_gap_row(gap) for gap in device.gaps)
     rows.extend(_workload_rows(device))
     body = f'<ul role="list">{"".join(rows)}</ul>' if rows else ""
@@ -584,14 +648,16 @@ def _device_security(device: DeviceSecurity, now: datetime) -> str:
     findings = "".join(_finding_row(finding, device.name) for finding in device.findings)
     readings = "".join(_device_reading(reading, now) for reading in device.readings)
     gaps = "".join(_gap_row(gap) for gap in device.unknown)
+    antivirus = _protection_detail(device.protection, device.av_status, now)
+    os_support = _support_detail(device.support, device.os_support)
     return (
         f'<li><div class="top"><h4 class="name">{escape(device.name)}</h4>'
         f'<span class="meta">{escape(device.status)}</span></div><ul role="list">'
         f"{findings}"
         f"{readings or '<li>No device reading available.</li>'}"
         f"{gaps}"
-        f"<li>Antivirus: {_known(device.av_status)}</li>"
-        f"<li>OS support: {_known(device.os_support)}</li></ul></li>"
+        f"<li>Antivirus: {antivirus}</li>"
+        f"<li>OS support: {os_support}</li></ul></li>"
     )
 
 

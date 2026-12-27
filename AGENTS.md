@@ -146,7 +146,7 @@ Keep collects inventory, versions, update counts, health and vulnerability data 
 
 ## Current state
 
-A FastAPI app under `src/keep/` with one worst-first page, a Security page and a read-only JSON API behind Tailscale identity. It has six collectors in `src/keep/collectors/`: Action1, UniFi, Proxmox VE, Tailscale, Kubernetes and Beszel. Device readings live in memory by default or in the shared inventory database via `KEEP_INVENTORY_DSN`; the Security page reads a SQLite file made from `security.sql`, opened read-only. Shared readers use a separate scheduled publisher. Antivirus is not built yet. Issue #1 is the open map toward the full spec; issues #2 to #9 hold the closed decisions. Read them before proposing a design.
+A FastAPI app under `src/keep/` with one worst-first page, a Security page and a read-only JSON API behind Tailscale identity. It has seven collectors in `src/keep/collectors/`: Action1, UniFi, Proxmox VE, Tailscale, Kubernetes, Beszel and optional local protection reports. Device readings live in memory by default or in the shared inventory database via `KEEP_INVENTORY_DSN`; the Security page reads a SQLite file made from `security.sql`, opened read-only. Shared readers use a separate scheduled publisher. Use dated endpoint and OS lifecycle evidence for desktop protection and support. Issue #1 is the open map toward the full spec; issues #2 to #9 hold the closed decisions. Read them before proposing a design.
 
 ## Commands
 
@@ -222,6 +222,8 @@ AI brains work this repo beside the operator. No brain outranks another. **Loom 
 **When stuck.** Reusable workflows: `docs/reusables.md` in `quadseven/infra-public`. Chief's rules and every `/grug` verb: the README in `quadseven/grug`, whose `make chief-check` tests a body before posting. Fleet log: issue 30 in `quadseven/loom`. Poll `gh` at most once per 5 minutes.
 
 ## Pitfalls
+
+- A report can expire between polls. Invalidate the inventory view and the owner index together when their protection evidence expires.
 
 - The in-memory runner tests include opaque readings. A direct field lookup can stop the polling loop. Treat absent update fields as unknown.
 

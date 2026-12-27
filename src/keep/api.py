@@ -12,6 +12,7 @@ from typing import Any
 from keep.collectors import parse
 from keep.inventory import Device, Finding, View
 from keep.model import Observation, SourceRecord
+from keep.protection import ProtectionAssessment, SupportAssessment
 from keep.security import (
     Breach,
     Control,
@@ -92,6 +93,38 @@ def _finding(f: Finding) -> dict[str, Any]:
     return result
 
 
+def _protection_assessment(assessment: ProtectionAssessment | None) -> dict[str, Any] | None:
+    if assessment is None:
+        return None
+    return {
+        "status": assessment.status,
+        "source": assessment.source,
+        "source_kind": assessment.source_kind,
+        "os_family": assessment.os_family,
+        "provider": assessment.provider,
+        "assessed_at": _when(assessment.assessed_at),
+        "last_scan_at": _when(assessment.last_scan_at),
+        "stale": assessment.stale,
+        "reason": assessment.reason,
+    }
+
+
+def _support_assessment(assessment: SupportAssessment | None) -> dict[str, Any] | None:
+    if assessment is None:
+        return None
+    return {
+        "status": assessment.status,
+        "edition": assessment.edition,
+        "release": assessment.release,
+        "end_of_support_on": assessment.end_of_support_on,
+        "published_on": assessment.published_on,
+        "source": assessment.source,
+        "stale": assessment.stale,
+        "reason": assessment.reason,
+        "link": assessment.link,
+    }
+
+
 def _device(device: Device, status: str) -> dict[str, Any]:
     return {
         "name": device.name,
@@ -100,6 +133,8 @@ def _device(device: Device, status: str) -> dict[str, Any]:
         "kinds": sorted(kind.value for kind in device.kinds),
         "sources": device.sources,
         "identifiers": _identifiers(device),
+        "protection": _protection_assessment(device.protection),
+        "support": _support_assessment(device.support),
         "findings": [_finding(f) for f in device.findings],
         "unknown": list(device.gaps),
         "readings": [_reading(o) for o in device.observations],
@@ -178,6 +213,8 @@ def _security_device(d: DeviceSecurity) -> dict[str, Any]:
         "worst": d.worst,
         "findings": [_finding(f) for f in d.findings],
         "unknown": list(d.unknown),
+        "protection": _protection_assessment(d.protection),
+        "support": _support_assessment(d.support),
     }
 
 
