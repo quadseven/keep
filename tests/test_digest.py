@@ -1358,7 +1358,9 @@ def test_the_documented_environment_tokens_reach_the_channel_senders(tmp_path: P
     assert sent[1][1]["Authorization"] == "Bearer TEST-EMAIL-TOKEN"
 
 
-def _run_with_one_critical(tmp_path: Path, monkeypatch, day: datetime = DAY1, **settings: str):
+def _run_with_one_critical(
+    tmp_path: Path, monkeypatch, day: datetime = DAY1, sick: Observation | None = None, **settings
+):
     """One run from the environment, all sources well, one critical finding.
     Gives the exit code and the (address, headers, body) of every send."""
     sent: list[tuple[str, dict[str, str], dict]] = []
@@ -1369,7 +1371,7 @@ def _run_with_one_critical(tmp_path: Path, monkeypatch, day: datetime = DAY1, **
 
         def read(self, names):
             records = {name: _ok(name=name, at=day) for name in DIGEST_SOURCES}
-            records["Action1"] = _ok(_obs(vulns_critical=1, at=day), at=day)
+            records["Action1"] = _ok(sick or _obs(vulns_critical=1, at=day), at=day)
             return records, []
 
     def fake_fetch_json(url, *, headers=None, body=None, trust_pem=None, any_success=False):
@@ -1392,7 +1394,11 @@ def _run_with_one_critical(tmp_path: Path, monkeypatch, day: datetime = DAY1, **
 
 def test_a_discord_channel_gets_one_text_that_can_notify_nobody(tmp_path: Path, monkeypatch):
     code, sent = _run_with_one_critical(
-        tmp_path, monkeypatch, KEEP_DIGEST_CHAT_FORMAT="discord", KEEP_DIGEST_EMAIL_URL="off"
+        tmp_path,
+        monkeypatch,
+        KEEP_DIGEST_CHAT_FORMAT="discord",
+        KEEP_DIGEST_EMAIL_URL="off",
+        KEEP_ALLOWED_LINK_HOSTS="console.example.com",
     )
     assert code == 0
     [(_, headers, body)] = sent
@@ -1405,6 +1411,24 @@ def test_a_discord_channel_gets_one_text_that_can_notify_nobody(tmp_path: Path, 
         "allowed_mentions": {"parse": []},
         "flags": 4,
     }
+
+
+@pytest.mark.parametrize("form", ["", "discord"], ids=["plain", "discord"])
+def test_no_address_at_home_leaves_with_a_message(tmp_path: Path, monkeypatch, form):
+    sick = _obs(mac(1), vulns_critical=1, at=DAY1)
+    sick = replace(sick, link="https://192.0.2.1")
+    code, sent = _run_with_one_critical(
+        tmp_path,
+        monkeypatch,
+        sick=sick,
+        KEEP_DIGEST_CHAT_FORMAT=form,
+        KEEP_DIGEST_EMAIL_URL="https://hooks.example.com/email",
+    )
+    assert (code, len(sent)) == (0, 2)
+    for _, _, body in sent:
+        said = json.dumps(body)
+        assert "unnamed device" in said
+        assert "192.0.2.1" not in said and "00:00:5e" not in said.replace("\\", "")
 
 
 def _item(name: str = "TEST-HOST-1", number: int = 1, link: str | None = None):

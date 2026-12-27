@@ -22,6 +22,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any
 
+from keep.collectors.parse import mac_address
 from keep.digest_store import (
     DEFAULT_LEASE_SECONDS,
     DEFAULT_MAX_ATTEMPTS,
@@ -375,12 +376,18 @@ def _one_line(text: str, limit: int) -> str:
     return collapsed[:limit].rstrip()
 
 
+def _without_address(name: str) -> str:
+    """A device without a name is listed under its hardware address, and that
+    stays on the pages."""
+    return "unnamed device" if mac_address(name) else name
+
+
 def _item_for(
     subject_id: str, subject_name: str, kind: str, finding: Finding, episode: int
 ) -> DigestItem:
     return DigestItem(
         subject_id=subject_id,
-        subject_name=_one_line(subject_name, MAX_TEXT_LENGTH),
+        subject_name=_one_line(_without_address(subject_name), MAX_TEXT_LENGTH),
         finding_key=kind,
         episode=episode,
         severity=SEVERITY_NAMES[finding.severity],
@@ -884,6 +891,10 @@ def _env_inputs(source: Mapping[str, str]) -> tuple | None:
     if chat is None or email is None:
         return None
     destinations = Destinations.from_env(source)
+    if destinations.allowed_hosts is None:
+        # The pages show an unreviewed link to a signed-in person. A message
+        # leaves the house, and a console's link is an address at home.
+        destinations = replace(destinations, allowed_hosts=frozenset())
     return (
         dsn,
         state_path,
