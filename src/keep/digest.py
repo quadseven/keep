@@ -26,7 +26,6 @@ from urllib.parse import unquote
 
 import psycopg
 
-from keep.collectors.parse import mac_address
 from keep.digest_store import (
     DEFAULT_LEASE_SECONDS,
     DEFAULT_MAX_ATTEMPTS,
@@ -397,33 +396,47 @@ def _one_line(text: str, limit: int) -> str:
     return collapsed[:limit].rstrip()
 
 
-# Written like a hardware or network address; _is_address decides.
-_ADDRESS = re.compile(
-    r"(?<![\w:.])(?:[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}|\d{1,3}(?:\.\d{1,3}){3}"
-    r"|[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7})(?![\w:]|\.\d)",
+# A hardware address with any separator or none. The last group of a UUID is
+# twelve hex digits too and stays.
+_HARDWARE_ADDRESS = re.compile(
+    r"(?<![0-9a-f])(?<![0-9a-f][:-])"
+    r"(?<![0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-)"
+    r"(?:[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}|[0-9a-f]{4}(?:\.[0-9a-f]{4}){2}|[0-9a-f]{12})"
+    r"(?![0-9a-f]|[:-][0-9a-f]{2}(?![0-9a-f]))",
+    re.IGNORECASE,
+)
+# Written like a network address, with its port or prefix length.
+_NETWORK_ADDRESS = re.compile(
+    r"(?:(?<!\d)(?<!\d[.-])(?P<v4>\d{1,3}(?P<dot>[.-])\d{1,3}(?:(?P=dot)\d{1,3}){2})(?!\d|[.-]\d)"
+    r"|\[?(?<![0-9a-z:])(?P<v6>[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7})(?![0-9a-z:]|\.\d)\]?)"
+    r"(?::\d{1,5}(?!\d)|/\d{1,3}(?!\d))?",
     re.IGNORECASE,
 )
 _TAILNET = re.compile(r"\.[\w-]+\.ts\.net\b\.?", re.IGNORECASE)
 
 
-def _is_address(word: str) -> bool:
-    if mac_address(word):
-        return True
+def _drop_network_address(found: re.Match[str]) -> str:
     try:
-        ipaddress.ip_address(word)
+        ipaddress.ip_address(found["v6"] or found["v4"].replace("-", "."))
     except ValueError:
-        return False
-    return True
+        return found[0]
+    return ""
+
+
+def _drop_addresses(text: str) -> str:
+    return _NETWORK_ADDRESS.sub(_drop_network_address, _HARDWARE_ADDRESS.sub("", text))
 
 
 def _names_address(link: str) -> bool:
-    return any(_is_address(found[0]) for found in _ADDRESS.finditer(unquote(link)))
+    # Twice: an id that was already escaped is escaped again in a template.
+    plain = unquote(unquote(link))
+    return _drop_addresses(plain) != plain
 
 
 def _without_address(name: str) -> str:
     """The name without the addresses and the tailnet's name in it. A device
     that has only an address for a name keeps it on the pages."""
-    bare = _ADDRESS.sub(lambda found: "" if _is_address(found[0]) else found[0], name)
+    bare = _drop_addresses(name)
     if bare != name:
         bare = bare.replace("()", "").strip(" -_([:")
     return _TAILNET.sub("", bare) or "unnamed device"

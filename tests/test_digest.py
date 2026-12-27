@@ -1449,11 +1449,23 @@ def test_no_address_at_home_leaves_with_a_message(tmp_path: Path, monkeypatch, f
         (mac(2).replace(":", "-").upper(), "unnamed device"),
         (f"switch-{mac(2)}", "switch"),
         ("gateway (192.0.2.1)", "gateway"),
+        ("gateway 192.0.2.1:8443", "gateway"),
+        ("gateway_192.0.2.1", "gateway"),
+        ("gateway 192.0.2.0/24", "gateway"),
+        ("ip-192-0-2-1", "ip"),
+        ("gateway [2001:db8::42]:443", "gateway"),
+        ("gateway_2001:db8::42", "gateway"),
+        (f"switch_{mac(2)}", "switch"),
+        (f"ap {mac(2).replace(':', '')}", "ap"),
+        (f"ap{mac(2).replace(':', '').upper()}", "ap"),
+        ("ap 0000.5e00.5302", "ap"),
         ("nas.example-tailnet.ts.net", "nas"),
         ("TEST-HOST-1", "TEST-HOST-1"),
         ("web-7d9f-abc", "web-7d9f-abc"),
         ("backup 04:59:30", "backup 04:59:30"),
         ("release 24.10.1", "release 24.10.1"),
+        ("backup 2026-12-27 04:59", "backup 2026-12-27 04:59"),
+        ("vm 7d444840-9dc0-41d1-b245-5ffdce74fad2", "vm 7d444840-9dc0-41d1-b245-5ffdce74fad2"),
     ],
 )
 def test_a_name_is_sent_without_the_address_in_it(name, sent):
@@ -1467,11 +1479,21 @@ def _sent_item(kind: str, summary: str, link: str | None = None):
 
 def test_a_link_that_names_an_address_is_not_sent():
     # A template link carries the source's own id, and UniFi's is the address.
-    ref = mac(3).replace(":", "%3A")
-    assert _sent_item("firmware", "New", f"https://ops.example.com/x?ref={ref}").link is None
-    assert _sent_item("firmware", "New", "https://192.0.2.1/x").link is None
-    kept = "https://ops.example.com/x?ref=TEST-HOST-1"
-    assert _sent_item("firmware", "New", kept).link == kept
+    own_id = mac(3)
+    for link in (
+        "https://ops.example.com/x?ref=" + own_id.replace(":", "%3A"),
+        "https://ops.example.com/x?ref=" + own_id.replace(":", "%253A"),
+        "https://ops.example.com/device_" + own_id.replace(":", ""),
+        "https://192.0.2.1/x",
+        "https://192.0.2.1:8443/x",
+        "https://[2001:db8::42]:8443/x",
+    ):
+        assert _sent_item("firmware", "New", link).link is None, link
+    for kept in (
+        "https://ops.example.com/x?ref=TEST-HOST-1",
+        "https://ops.example.com:8443/x/24.10.1",
+    ):
+        assert _sent_item("firmware", "New", kept).link == kept
 
 
 def test_a_storage_finding_is_sent_without_the_drive_it_names():
