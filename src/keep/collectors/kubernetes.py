@@ -277,6 +277,12 @@ class KubernetesCollector:
             status = {}
         elif not isinstance(status, dict):
             raise SourceError("malformed payload: status")
+        if status.get("phase") == "Succeeded":
+            # A finished run is not a running workload: its containers ended
+            # cleanly, readiness no longer applies, and completed Job pods
+            # linger until the cluster garbage-collects them, so listing them
+            # would surface every finished job as an unready finding.
+            return []
         online, last_seen = _ready_state(status)
         parent_ref, parent_name = _parent(metadata)
         if parent_ref is None and parent_name is None:

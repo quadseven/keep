@@ -383,6 +383,7 @@ def pod(
     owner=None,
     containers=None,
     with_status=True,
+    phase=None,
 ):
     """A synthetic pod. owner is (kind, name, uid) or None."""
     metadata = {"name": name, "namespace": namespace}
@@ -421,11 +422,15 @@ def pod(
                 for entry_name, _ in containers
             ]
         status["containerStatuses"] = []
+        if phase is not None:
+            status["phase"] = phase
         return {
             "metadata": metadata,
             "spec": {"containers": declared},
             "status": status,
         }
+    if phase is not None:
+        status["phase"] = phase
     return {"metadata": metadata, "status": status}
 
 
@@ -486,6 +491,45 @@ def test_an_unready_workload_reports_false_readiness():
             pod(
                 "web-2",
                 uid="TEST-POD-UID-0003",
+                ready_status="False",
+                transition="2026-01-02T05:06:07Z",
+            ),
+        ),
+    )
+    (workload,) = both_collector(fetch).collect()
+    assert workload.online is False
+    assert workload.last_seen == datetime(2026, 1, 2, 5, 6, 7, tzinfo=UTC)
+
+
+def test_a_succeeded_pod_is_not_a_running_workload():
+    # A finished run is not a running workload: it must never surface as an
+    # unready finding (job history lingers until the cluster garbage-collects).
+    fetch = api(
+        nodes_page(node("node-1.example")),
+        pods_page(
+            pod(
+                "job-1",
+                uid="TEST-POD-DONE-0001",
+                namespace="batch",
+                phase="Succeeded",
+                ready_status="False",
+            ),
+        ),
+    )
+    observations = both_collector(fetch).collect()
+    assert [item.name for item in observations] == ["node-1.example"]
+    assert not any(item.kind is Kind.WORKLOAD for item in observations)
+
+
+def test_a_failed_pod_still_reads_unready():
+    fetch = api(
+        nodes_page(),
+        pods_page(
+            pod(
+                "job-2",
+                uid="TEST-POD-FAIL-0001",
+                namespace="batch",
+                phase="Failed",
                 ready_status="False",
                 transition="2026-01-02T05:06:07Z",
             ),
