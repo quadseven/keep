@@ -61,6 +61,7 @@ DIGEST_SOURCES = (
     "Tailscale",
     "Kubernetes",
     "Beszel",
+    "ImageScan",
     "LocalProtection",
     "ConnectorInventory",
     "ApplianceReport",
@@ -331,6 +332,19 @@ def _representative(findings: list[Finding]) -> Finding:
     )
 
 
+def _with_more(group: list[Finding], representative: Finding) -> Finding:
+    """The digest tells one line per device and kind. Findings of the
+    representative's own level that sit behind that line are counted on it,
+    so none of them is dropped without a word."""
+    more = [f for f in group if f.severity == representative.severity and f is not representative]
+    if not more:
+        return representative
+    word = SEVERITY_NAMES[int(representative.severity)]
+    suffix = f"; {len(more)} more {word} finding" + ("s" if len(more) > 1 else "")
+    summary = _one_line(representative.summary, MAX_SUMMARY_LENGTH - len(suffix)) + suffix
+    return replace(representative, summary=summary)
+
+
 def _subject_confirmed(device, source_states: dict[str, SourceState]) -> bool:
     """Recovery needs proof: every source read OK, no gap, no stale finding."""
     return bool(
@@ -367,7 +381,10 @@ def _confirmed_findings(
             if not finding.stale:
                 candidates.setdefault(finding.kind, []).append(finding)
         for kind, group in candidates.items():
-            observed[(device.id, kind)] = _representative(group)
+            representative = _representative(group)
+            if kind == "vulnerability":
+                representative = _with_more(group, representative)
+            observed[(device.id, kind)] = representative
         if _subject_confirmed(device, source_states):
             confirmed_subjects.add(device.id)
     return observed, device_names, confirmed_subjects

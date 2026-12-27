@@ -14,7 +14,7 @@ from keep.collectors import parse
 from keep.connectors import ConnectorAssessment, MatchedConnectorNotice
 from keep.inventory import Device, Finding, JoinConflict, View
 from keep.links import Destinations, reviewed_link, safe_url
-from keep.model import Observation, SourceRecord, StoragePoolReading
+from keep.model import Observation, SourceRecord, StoragePoolReading, VulnerabilityMatch
 from keep.protection import ProtectionAssessment, SupportAssessment
 from keep.security import (
     Breach,
@@ -28,6 +28,7 @@ from keep.security import (
     Person,
     Security,
 )
+from keep.vuln_matching import WorkloadScanAssessment
 
 SEVERITY_NAMES = {1: "low", 2: "medium", 3: "high", 4: "critical"}
 # Page order: what needs attention first, then what cannot be called, then
@@ -194,6 +195,35 @@ def _appliance_assessment(assessment: ApplianceAssessment | None) -> dict[str, A
     }
 
 
+def _vuln_match(match: VulnerabilityMatch, destinations: Destinations | None) -> dict[str, Any]:
+    return {
+        "advisory": match.advisory,
+        "package": match.package,
+        "installed": match.installed,
+        "severity": match.severity,
+        "fixed_version": match.fixed_version,
+        "link": reviewed_link(match.link, destinations),
+    }
+
+
+def _vuln_scan(
+    assessment: WorkloadScanAssessment | None, destinations: Destinations | None
+) -> dict[str, Any] | None:
+    if assessment is None:
+        return None
+    return {
+        "status": assessment.status,
+        "digest": assessment.digest,
+        "scanner": assessment.scanner,
+        "source": assessment.source,
+        "scanned_at": _when(assessment.scanned_at),
+        "feed_updated_at": _when(assessment.feed_updated_at),
+        "stale": assessment.stale,
+        "reason": assessment.reason,
+        "matches": [_vuln_match(m, destinations) for m in assessment.matches],
+    }
+
+
 def _join_conflict(conflict: JoinConflict) -> dict[str, Any]:
     return {
         "key_kind": conflict.key_kind,
@@ -217,6 +247,7 @@ def _device(device: Device, status: str, destinations: Destinations | None) -> d
         "support": _support_assessment(device.support, destinations),
         "connector": _connector(device.connector, destinations),
         "appliance": _appliance_assessment(device.appliance),
+        "vulnerability_scan": _vuln_scan(device.vulnerability_scan, destinations),
         "join_conflicts": [_join_conflict(c) for c in device.join_conflicts],
         "findings": [_finding(f) for f in device.findings],
         "unknown": list(device.gaps),
