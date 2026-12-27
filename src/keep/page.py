@@ -8,7 +8,16 @@ from collections.abc import Iterable
 from datetime import UTC, date, datetime
 from html import escape
 
-from keep.inventory import Device, Finding, Severity, View, relative_age, unavailable_label
+from keep.appliances import ApplianceAssessment
+from keep.inventory import (
+    Device,
+    Finding,
+    JoinConflict,
+    Severity,
+    View,
+    relative_age,
+    unavailable_label,
+)
 from keep.links import safe_url
 from keep.model import Kind, SourceFailure, SourceRecord, SourceState
 from keep.protection import ProtectionAssessment, SupportAssessment
@@ -343,6 +352,33 @@ def _connector_rows(device: Device, now: datetime) -> list[str]:
     return [f'<li class="meta">Connector: {", ".join(parts)}</li>']
 
 
+def _appliance_row(assessment: ApplianceAssessment, now: datetime) -> str:
+    parts = [escape(assessment.role)]
+    if assessment.firmware_current:
+        fw = escape(assessment.firmware_current)
+        if assessment.firmware_target and assessment.firmware_target != assessment.firmware_current:
+            fw += f" -> {escape(assessment.firmware_target)}"
+        parts.append(f"firmware {fw}")
+    elif assessment.firmware_target:
+        parts.append(f"firmware target {escape(assessment.firmware_target)}")
+    if assessment.pools:
+        pool_summary = ", ".join(f"{escape(p.name)}: {escape(p.state)}" for p in assessment.pools)
+        parts.append(f"pools {pool_summary}")
+    if assessment.reported_at is not None:
+        parts.append(f"reported {_time_age(assessment.reported_at, now)}")
+    if assessment.stale and assessment.reason:
+        parts.append(escape(assessment.reason))
+    return f'<li class="meta">Appliance: {", ".join(parts)}</li>'
+
+
+def _conflict_row(conflict: JoinConflict) -> str:
+    names = " / ".join(escape(name) for name in conflict.device_names)
+    return (
+        f'<li class="meta">Join conflict on {escape(conflict.key_kind)} '
+        f"({escape(conflict.reason)} mismatch across {names})</li>"
+    )
+
+
 def _workload_rows(device: Device) -> list[str]:
     """Image digests and parent references, one row per reading that has one."""
     rows: list[str] = []
@@ -368,6 +404,9 @@ def _device(device: Device, now: datetime) -> str:
     rows = [_finding_row(finding, device.name, offline_seen) for finding in device.findings]
     rows.extend(_assessment_rows(device, now))
     rows.extend(_connector_rows(device, now))
+    if device.appliance is not None:
+        rows.append(_appliance_row(device.appliance, now))
+    rows.extend(_conflict_row(conflict) for conflict in device.join_conflicts)
     rows.extend(_gap_row(gap) for gap in device.gaps)
     rows.extend(_workload_rows(device))
     body = f'<ul role="list">{"".join(rows)}</ul>' if rows else ""

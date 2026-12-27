@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from fixtures import TAILNET_CLIENT, TEST_TAILNET, mac
 from keep import security as security_module
 from keep import web as web_module
+from keep.collectors.appliance import ApplianceReportCollector
 from keep.collectors.unifi import UnifiCollector
 from keep.identity import Gate, Who
 from keep.inventory import build
@@ -2320,6 +2321,16 @@ def _assert_overdue(web):
     assert "TEST-LAST" in page and "collection overdue" in page and "TEST-LATE" not in page
     [device] = web.get("/api/v1/devices", headers=HEADERS).json()["devices"]
     assert any("stale" in gap for gap in device["unknown"])
+
+
+def test_database_reader_reads_the_appliance_source(inventory_database, monkeypatch):
+    # The durable reader pulls every source the writer can publish, including
+    # the appliance report; missing it would hide the whole appliance reading.
+    _clear_keep_env(monkeypatch)
+    monkeypatch.setenv("KEEP_INVENTORY_DSN", inventory_database)
+    _, captured, started = _capture_from_env(monkeypatch)
+    assert started == []
+    assert ApplianceReportCollector.name in captured["runner"].records
 
 
 def test_shared_restart_uses_no_poller_and_keeps_gate_when_database_fails(

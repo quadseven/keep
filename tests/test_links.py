@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from keep.model import Kind, Observation, ProtectionReport, SourceRecord, Source
 from keep.page import inventory_page
 from keep.runner import Runner
 from keep.web import create_app
+from test_appliances import _freeze_now, _storage_observation
 from test_web import HEADERS, NOW, SECURITY_SCHEMA, TOKEN, obs, ok_record
 
 
@@ -277,6 +279,22 @@ def test_an_observation_reading_keeps_no_unlisted_or_unsafe_link_in_the_api():
     devices_text = web.get("/api/v1/devices", headers=HEADERS).text
     assert "unlisted.example.net" not in devices_text
     assert '"link":null' in devices_text
+
+
+def test_an_appliance_finding_passes_the_allowlist(monkeypatch):
+    # Ticket #109: appliance findings from keep#110 pass the same gate - with the
+    # reviewed-host list set, a degraded storage pool keeps no unlisted source link.
+    _freeze_now(monkeypatch, NOW)
+    raw = _storage_observation(NOW - timedelta(hours=1))
+    host = replace(raw, link="https://unlisted.example.net/x")
+    destinations = Destinations(allowed_hosts=frozenset({"console.example.com"}))
+    web = _app_client([ok_record(host, name="ApplianceReport")], destinations=destinations)
+
+    device = web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]
+    kinds = [item["kind"] for item in device["findings"]]
+    assert "storage" in kinds
+    assert all(item["link"] is None for item in device["findings"])
+    assert "unlisted.example.net" not in web.get("/", headers=HEADERS).text
 
 
 def test_two_offline_readings_of_one_age_cannot_show_each_others_exact_time():

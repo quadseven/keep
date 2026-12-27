@@ -23,6 +23,7 @@ import psycopg
 from keep.collectors import Collector
 from keep.episodes import advance
 from keep.model import (
+    ApplianceReport,
     ConnectorBuildReport,
     Kind,
     Observation,
@@ -31,6 +32,7 @@ from keep.model import (
     SourceFailure,
     SourceRecord,
     SourceState,
+    StoragePoolReading,
     SupportReport,
 )
 from keep.protection import parse_iso_date
@@ -166,6 +168,55 @@ def _deserialize_support(raw: Any) -> SupportReport | None:
     )
 
 
+def _serialize_appliance(report: ApplianceReport | None) -> dict[str, Any] | None:
+    if report is None:
+        return None
+    return {
+        "role": report.role,
+        "reported_at": _format_dt(report.reported_at),
+        "expires_at": _format_dt(report.expires_at),
+        "firmware_current": report.firmware_current,
+        "firmware_target": report.firmware_target,
+        "pools": [
+            {"name": pool.name, "state": pool.state, "detail": pool.detail} for pool in report.pools
+        ],
+    }
+
+
+def _deserialize_pools(raw: Any) -> tuple[StoragePoolReading, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("appliance pools must be a list")
+    pools: list[StoragePoolReading] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("storage pool must be an object")
+        pools.append(
+            StoragePoolReading(
+                name=_req_str(item, "name"),
+                state=_req_str(item, "state"),
+                detail=_opt_str(item, "detail"),
+            )
+        )
+    return tuple(pools)
+
+
+def _deserialize_appliance(raw: Any) -> ApplianceReport | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("appliance must be an object or null")
+    return ApplianceReport(
+        role=_req_str(raw, "role"),
+        reported_at=_parse_dt(raw.get("reported_at"), required=False),
+        expires_at=_parse_dt(raw.get("expires_at"), required=False),
+        firmware_current=_opt_str(raw, "firmware_current"),
+        firmware_target=_opt_str(raw, "firmware_target"),
+        pools=_deserialize_pools(raw.get("pools")),
+    )
+
+
 def _serialize_observation(obs: Observation) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "source": obs.source,
@@ -207,6 +258,8 @@ def _serialize_observation(obs: Observation) -> dict[str, Any]:
         payload["support"] = asdict(obs.support)
     if obs.connector is not None:
         payload["connector"] = _serialize_connector(obs.connector)
+    if obs.appliance is not None:
+        payload["appliance"] = _serialize_appliance(obs.appliance)
     return payload
 
 
@@ -249,6 +302,7 @@ def _deserialize_observation(raw: Any, expected_source: str) -> Observation:
         protection=_deserialize_protection(raw.get("protection")),
         support=_deserialize_support(raw.get("support")),
         connector=_deserialize_connector(raw.get("connector")),
+        appliance=_deserialize_appliance(raw.get("appliance")),
     )
 
 

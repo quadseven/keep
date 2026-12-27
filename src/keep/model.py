@@ -56,6 +56,27 @@ class SupportReport:
 
 
 @dataclass(frozen=True)
+class StoragePoolReading:
+    """One storage pool health reading from a read-only appliance report."""
+
+    name: str
+    state: str
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class ApplianceReport:
+    """Dated read-only status evidence for a router or storage appliance."""
+
+    role: str
+    reported_at: datetime | None = None
+    expires_at: datetime | None = None
+    firmware_current: str | None = None
+    firmware_target: str | None = None
+    pools: tuple[StoragePoolReading, ...] = ()
+
+
+@dataclass(frozen=True)
 class ConnectorBuildReport:
     """Installed connector build evidence from a management inventory report.
 
@@ -107,6 +128,7 @@ class Observation:
     support: SupportReport | None = None
     # Installed connector build report from the management inventory.
     connector: ConnectorBuildReport | None = None
+    appliance: ApplianceReport | None = None
 
 
 @dataclass(frozen=True)

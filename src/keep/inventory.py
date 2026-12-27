@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import IntEnum
 
+from keep.appliances import ApplianceAssessment, assess_appliance
 from keep.collectors.parse import mac
 from keep.connectors import ConnectorAssessment, ConnectorPolicyCatalog, assess_connector
 from keep.links import Destinations, safe_url
@@ -87,6 +88,7 @@ class Device:
     support: SupportAssessment | None = None
     # Release-policy judgment of this device's connector build reports.
     connector: ConnectorAssessment | None = None
+    appliance: ApplianceAssessment | None = None
 
     @property
     def worst(self) -> Severity:
@@ -469,7 +471,7 @@ def _findings(observation: Observation, record: SourceRecord, now: datetime) -> 
                 f"{o.updates_other} other updates missing",
             )
         )
-    if o.firmware_pending:
+    if o.firmware_pending and (o.appliance is None or o.appliance.role != "router"):
         target = f": {o.firmware_target}" if o.firmware_target else ""
         found.append(
             _pending_update(
@@ -518,6 +520,8 @@ def _gaps(observation: Observation, record: SourceRecord) -> list[str]:
     if record.state is not SourceState.OK:
         gaps.append(f"{o.source} reading is stale: {record.reason or 'not read'}")
     if _is_connector_inventory_only(o) or _is_local_protection_only(o):
+        return gaps
+    if o.appliance is not None:
         return gaps
     if o.online is None:
         gaps.append(f"{o.source} did not report online state")
@@ -786,8 +790,13 @@ def _device(
             stale=connector is not None and connector.status == "stale",
         )
     )
-    findings = _filter_links(findings, destinations)
     for gap in connector_gaps:
+        if gap not in gaps:
+            gaps.append(gap)
+    appliance, app_findings, app_gaps = assess_appliance(ordered, by_source, now)
+    findings.extend(_to_findings(app_findings, stale=appliance is not None and appliance.stale))
+    findings = _filter_links(findings, destinations)
+    for gap in app_gaps:
         if gap not in gaps:
             gaps.append(gap)
     if len(findings) > 1:
@@ -803,6 +812,7 @@ def _device(
         protection=protection,
         support=support,
         connector=connector,
+        appliance=appliance,
     )
 
 
