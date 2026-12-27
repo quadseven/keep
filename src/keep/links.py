@@ -25,13 +25,17 @@ def _has_unsafe_chars(text: str) -> bool:
     )
 
 
+def _valid_host(host: str | None) -> bool:
+    if not host or host.startswith(".") or host.endswith(".") or ".." in host or "*" in host:
+        return False
+    return not _has_unsafe_chars(host)
+
+
 def _canonical_authority(parts: SplitResult) -> str | None:
     if parts.username is not None or parts.password is not None or "@" in parts.netloc:
         return None
     host = parts.hostname
-    if not host or host.startswith(".") or host.endswith(".") or ".." in host or "*" in host:
-        return None
-    if _has_unsafe_chars(host):
+    if not _valid_host(host):
         return None
     try:
         port = parts.port
@@ -48,10 +52,12 @@ def _has_dot_dot_segment(path: str) -> bool:
     return False
 
 
+def _has_url_syntax(raw: str) -> bool:
+    return "://" in raw or "*" in raw or any(char in raw for char in ("/", "?", "#", "@"))
+
+
 def _parse_allowlist_entry(raw: str) -> str | None:
-    if not raw or _has_unsafe_chars(raw) or "://" in raw or "*" in raw:
-        return None
-    if any(char in raw for char in ("/", "?", "#", "@")):
+    if not raw or _has_unsafe_chars(raw) or _has_url_syntax(raw):
         return None
     try:
         parts = urlsplit(f"https://{raw}")
@@ -115,9 +121,8 @@ def _substitute_part(part: str, values: dict[str, str]) -> str | None:
     return expanded
 
 
-def _expand_template(
-    template: str, values: dict[str, str], allowed_hosts: frozenset[str]
-) -> str | None:
+def _template_parts(template: str) -> SplitResult | None:
+    """Split a template, refusing unsafe text and placeholders in the authority."""
     if not template or _has_unsafe_chars(template):
         return None
     try:
@@ -125,6 +130,15 @@ def _expand_template(
     except ValueError:
         return None
     if parts.scheme != "https" or "{" in parts.netloc or "}" in parts.netloc:
+        return None
+    return parts
+
+
+def _expand_template(
+    template: str, values: dict[str, str], allowed_hosts: frozenset[str]
+) -> str | None:
+    parts = _template_parts(template)
+    if parts is None:
         return None
     authority = _canonical_authority(parts)
     if authority is None or authority not in allowed_hosts:

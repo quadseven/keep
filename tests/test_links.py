@@ -6,7 +6,7 @@ import http.server
 import re
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import timedelta
 from pathlib import Path
 
@@ -90,11 +90,8 @@ def _app_client(
     return TestClient(app, client=("127.0.0.1", 5000))
 
 
-def test_reviewed_destinations_open_from_correct_finding_and_page_and_api_agree(
-    owner_security_db,
-):
-    # Ticket #109 box 1: a reviewed secure destination opens from the correct finding,
-    # and the page and read API agree on the action and link.
+def _agree_client(owner_security_db):
+    """A workstation and a switch, both linked to reviewed destinations."""
     offline_at = NOW - timedelta(hours=2)
     host = Observation(
         source="Action1",
@@ -131,9 +128,18 @@ def test_reviewed_destinations_open_from_correct_finding_and_page_and_api_agree(
         allowed_hosts=frozenset({"graphs.example.com", "rollout.example.com"}),
     )
     records = [ok_record(host, name="Action1"), ok_record(switch, name="UniFi")]
-    web = _app_client(records, destinations=destinations, security_db=owner_security_db)
+    return _app_client(
+        records, destinations=destinations, security_db=owner_security_db
+    ), offline_at
 
-    # Read API assertions.
+
+def test_reviewed_destinations_open_from_the_correct_finding_in_the_read_api(
+    owner_security_db,
+):
+    # Ticket #109 box 1: a reviewed secure destination opens from the correct finding.
+    web, _ = _agree_client(owner_security_db)
+
+    api_devices = web.get("/api/v1/devices", headers=HEADERS).json()["devices"]
     api_devices = web.get("/api/v1/devices", headers=HEADERS).json()["devices"]
     by_name = {device["name"]: device for device in api_devices}
     ws_findings = {item["kind"]: item for item in by_name["TEST-WORKSTATION"]["findings"]}
@@ -150,7 +156,12 @@ def test_reviewed_destinations_open_from_correct_finding_and_page_and_api_agree(
     assert sw_finding["action"] == "Open rollout"
     assert sw_finding["link"] == "https://rollout.example.com/updates?source=UniFi&ref=TEST-SW-1"
 
-    # Inventory HTML page agrees on both action label and href, preserving <time>.
+
+def test_the_inventory_and_security_pages_agree_with_the_read_api(owner_security_db):
+    # Ticket #109 box 1: the page and security views agree on the action and link.
+    web, offline_at = _agree_client(owner_security_db)
+
+    # Inventory HTML page: both action label and href, preserving <time>.
     page_html = web.get("/", headers=HEADERS).text
     assert (
         '<a href="https://graphs.example.com/hosts/TEST-REF-1" rel="noreferrer" '
@@ -404,27 +415,27 @@ def test_safe_url_direct_finding_check_matches_page_and_api():
     }
 
 
-def test_integration_zero_background_requests_no_inventory_export_and_no_state_change(
-    owner_security_db,
-):
-    # Ticket #109 box 3: zero background requests to the linked service,
-    # no inventory export, and a link cannot initiate a state change.
+class _RecordingHandler(http.server.BaseHTTPRequestHandler):
     hits: list[tuple[str, str]] = []
 
-    class _RecordingHandler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            hits.append(("GET", self.path))
-            self.send_response(200)
-            self.end_headers()
+    def do_GET(self):  # noqa: N802
+        _RecordingHandler.hits.append(("GET", self.path))
+        self.send_response(200)
+        self.end_headers()
 
-        def do_POST(self):  # noqa: N802
-            hits.append(("POST", self.path))
-            self.send_response(200)
-            self.end_headers()
+    def do_POST(self):  # noqa: N802
+        _RecordingHandler.hits.append(("POST", self.path))
+        self.send_response(200)
+        self.end_headers()
 
-        def log_message(self, format, *args):  # noqa: A002
-            return
+    def log_message(self, format, *args):  # noqa: A002
+        return
 
+
+@contextmanager
+def _linked_app(owner_security_db):
+    """An app whose reviewed links point at a local recording server."""
+    _RecordingHandler.hits = hits = []
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RecordingHandler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -450,7 +461,6 @@ def test_integration_zero_background_requests_no_inventory_export_and_no_state_c
         )
         runner = Runner([_StaticCollector([host])], 60)
         runner.collect_once()
-
         destinations = Destinations(
             graph_url=f"https://127.0.0.1:{port}/graphs/{{ref}}",
             rollout_url=f"https://127.0.0.1:{port}/rollouts/{{ref}}",
@@ -462,26 +472,28 @@ def test_integration_zero_background_requests_no_inventory_export_and_no_state_c
             security_db=owner_security_db,
             destinations=destinations,
         )
-        web = TestClient(app, client=("127.0.0.1", 5000))
+        yield hits, TestClient(app, client=("127.0.0.1", 5000)), port
+    finally:
+        server.shutdown()
+        server.server_close()
 
-        page_resp = web.get("/", headers=HEADERS)
-        api_dev_resp = web.get("/api/v1/devices", headers=HEADERS)
-        api_src_resp = web.get("/api/v1/sources", headers=HEADERS)
-        sec_page_resp = web.get("/security", headers=HEADERS)
-        sec_api_resp = web.get("/api/v1/security", headers=HEADERS)
 
-        assert page_resp.status_code == 200
-        assert api_dev_resp.status_code == 200
-        assert api_src_resp.status_code == 200
-        assert sec_page_resp.status_code == 200
-        assert sec_api_resp.status_code == 200
+def _device_links(web) -> list[str]:
+    findings = web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]["findings"]
+    return [item["link"] for item in findings if item["link"]]
 
-        # Zero background requests to the linked service during collect and all reads.
+
+def test_reads_never_touch_the_linked_service_and_links_export_nothing(
+    owner_security_db,
+):
+    # Ticket #109 box 3: zero background requests to the linked service,
+    # and no inventory export in any generated link.
+    with _linked_app(owner_security_db) as (hits, web, port):
+        for path in ("/", "/api/v1/devices", "/api/v1/sources", "/security", "/api/v1/security"):
+            assert web.get(path, headers=HEADERS).status_code == 200
         assert hits == []
 
-        # No inventory export in any generated link.
-        findings = api_dev_resp.json()["devices"][0]["findings"]
-        links = [item["link"] for item in findings if item["link"]]
+        links = _device_links(web)
         assert set(links) == {
             f"https://127.0.0.1:{port}/graphs/TEST-REF-1",
             f"https://127.0.0.1:{port}/rollouts/TEST-REF-1",
@@ -491,28 +503,31 @@ def test_integration_zero_background_requests_no_inventory_export_and_no_state_c
             assert "TEST-MID-9999" not in url
             assert mac(9) not in url
             assert "vulns" not in url
+        assert hits == []
 
-        # Read-only HTML surface: no embeds, scripts, prefetch, or state-changing forms.
+
+def test_the_inventory_page_is_read_only_html(owner_security_db):
+    # Ticket #109 box 3: no embeds, scripts, prefetch, or state-changing forms.
+    with _linked_app(owner_security_db) as (_hits, web, _port):
+        page_resp = web.get("/", headers=HEADERS)
         html = page_resp.text
         assert page_resp.headers["referrer-policy"] == "no-referrer"
         assert "default-src 'none'" in page_resp.headers["content-security-policy"]
-        assert "<iframe" not in html.lower()
-        assert "<script" not in html.lower()
-        assert "<img" not in html.lower()
-        assert "onclick=" not in html.lower()
-        assert 'method="post"' not in html.lower()
+        for needle in ("<iframe", "<script", "<img", "onclick=", 'method="post"'):
+            assert needle not in html.lower()
+        links = _device_links(web)
         external_anchors = re.findall(r'<a\s+[^>]*href="https://[^"]+"[^>]*>', html)
         assert len(external_anchors) == len(links)
         assert all('rel="noreferrer"' in tag for tag in external_anchors)
 
-        # Keep exposes no write routes that could initiate a state change.
+
+def test_the_read_surface_exposes_no_state_changing_routes(owner_security_db):
+    # Ticket #109 box 3: keep exposes no write routes that could initiate a state change.
+    with _linked_app(owner_security_db) as (hits, web, _port):
         for path in ("/", "/security", "/api/v1/devices", "/api/v1/sources", "/api/v1/security"):
             for method in ("POST", "PUT", "PATCH", "DELETE"):
                 assert web.request(method, path, headers=HEADERS).status_code == 405
         assert hits == []
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 def test_from_env_wires_configured_destinations(monkeypatch):
