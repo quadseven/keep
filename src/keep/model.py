@@ -77,6 +77,23 @@ class ApplianceReport:
 
 
 @dataclass(frozen=True)
+class ConnectorBuildReport:
+    """Installed connector build evidence from a management inventory report.
+
+    Only ``installed_build`` can ever satisfy a release floor. The controller
+    release and the latest downloadable build are carried for display and must
+    never be used in the comparison.
+    """
+
+    product: str
+    enrollment_ref: str | None = None
+    installed_build: str | None = None
+    controller_release: str | None = None
+    latest_downloadable_build: str | None = None
+    reported_at: datetime | None = None
+
+
+@dataclass(frozen=True)
 class Observation:
     """One reading of one device from one source at one time."""
 
@@ -109,6 +126,8 @@ class Observation:
     os_release: str | None = None
     protection: ProtectionReport | None = None
     support: SupportReport | None = None
+    # Installed connector build report from the management inventory.
+    connector: ConnectorBuildReport | None = None
     appliance: ApplianceReport | None = None
 
 

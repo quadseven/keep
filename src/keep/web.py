@@ -15,12 +15,13 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from keep import api, security
+from keep import api, connectors, security
 from keep.appliances import appliance_valid_until
 from keep.collectors import Collector
 from keep.collectors.action1 import Action1Collector
 from keep.collectors.appliance import ApplianceReportCollector
 from keep.collectors.beszel import BeszelCollector
+from keep.collectors.connector import ConnectorInventoryCollector
 from keep.collectors.kubernetes import KubernetesCollector
 from keep.collectors.protection import LocalProtectionCollector
 from keep.collectors.proxmox import ProxmoxCollector
@@ -85,10 +86,9 @@ def _build_view(
     records: list[SourceRecord],
     now: datetime,
     lifecycle: OsLifecycleCatalog | None,
+    catalog: connectors.ConnectorPolicyCatalog | None = None,
 ) -> View:
-    if lifecycle is None:
-        return build(records, now)
-    return build(records, now, lifecycle=lifecycle)
+    return build(records, now, lifecycle=lifecycle, catalog=catalog)
 
 
 def _view_valid_until(
@@ -105,6 +105,19 @@ def _view_valid_until(
     if assessment_valid_until is not None:
         candidates.append(assessment_valid_until)
     return min(candidates, default=None)
+
+
+def _connector_valid_until(view: View) -> datetime | None:
+    """Earliest instant at which a connector judgment can change on its own."""
+    return min(
+        (
+            device.connector.valid_until
+            for bucket in (view.attention, view.unknown, view.healthy, view.clients)
+            for device in bucket
+            if device.connector is not None and device.connector.valid_until is not None
+        ),
+        default=None,
+    )
 
 
 def _earliest_deadline(*deadlines: datetime | None) -> datetime | None:
@@ -160,26 +173,50 @@ class _InventoryCache:
             self._valid_until = valid_until
             self._assessment_valid_until = assessment_valid_until
 
-    def get_view(self, records: list[SourceRecord], generation: int, now: datetime) -> View:
+    def _freshness(
+        self,
+        records: list[SourceRecord],
+        view: View,
+        now: datetime,
+        assessment_until: datetime | None,
+    ) -> datetime | None:
+        record_until = _view_valid_until(records, now, assessment_until)
+        connector_until = _connector_valid_until(view)
+        if record_until is None:
+            return connector_until
+        if connector_until is None:
+            return record_until
+        return min(record_until, connector_until)
+
+    def get_view(
+        self,
+        records: list[SourceRecord],
+        generation: int,
+        now: datetime,
+        catalog: connectors.ConnectorPolicyCatalog | None = None,
+    ) -> View:
         with self._lock:
             if self._view is not None and self._is_view_fresh(generation, now):
                 return self._view
-            view = _build_view(records, now, self._lifecycle)
+            view = _build_view(records, now, self._lifecycle, catalog)
             assessment_until = protection_valid_until(records, now)
-            evidence_until = _earliest_deadline(
-                assessment_until, appliance_valid_until(records, now)
-            )
+            appliance_until = appliance_valid_until(records, now)
+            evidence_until = _earliest_deadline(assessment_until, appliance_until)
             self._store_view_locked(
                 generation,
                 view,
-                _view_valid_until(records, now, evidence_until),
+                self._freshness(records, view, now, evidence_until),
                 evidence_until,
                 now,
             )
             return view
 
     def get_device_index(
-        self, records: list[SourceRecord], generation: int, now: datetime
+        self,
+        records: list[SourceRecord],
+        generation: int,
+        now: datetime,
+        catalog: connectors.ConnectorPolicyCatalog | None = None,
     ) -> security.DeviceIndex:
         with self._lock:
             if self._is_assessment_fresh(generation, now):
@@ -188,12 +225,11 @@ class _InventoryCache:
                 if self._view is not None:
                     self._device_index = security.index_devices(self._view)
                     return self._device_index
-            view = _build_view(records, now, self._lifecycle)
+            view = _build_view(records, now, self._lifecycle, catalog)
             assessment_until = protection_valid_until(records, now)
-            evidence_until = _earliest_deadline(
-                assessment_until, appliance_valid_until(records, now)
-            )
-            valid_until = _view_valid_until(records, now, evidence_until)
+            appliance_until = appliance_valid_until(records, now)
+            evidence_until = _earliest_deadline(assessment_until, appliance_until)
+            valid_until = self._freshness(records, view, now, evidence_until)
             index = security.index_devices(view)
             if self._is_newer_generation(generation) or generation == self._generation:
                 self._generation = generation
@@ -219,11 +255,12 @@ def _inventory_view(
     records: list[SourceRecord],
     generation: int | None,
     now: datetime,
+    catalog: connectors.ConnectorPolicyCatalog | None = None,
     lifecycle: OsLifecycleCatalog | None = None,
 ) -> View:
     if generation is None:
-        return _build_view(records, now, lifecycle)
-    return cache.get_view(records, generation, now)
+        return _build_view(records, now, lifecycle, catalog)
+    return cache.get_view(records, generation, now, catalog)
 
 
 def _load_security(
@@ -236,7 +273,10 @@ def _load_security(
     if security_db is None:
         return security.Security(configured=False)
     records, _, generation = _snapshot_runner(runner)
-    device_index = None if generation is None else cache.get_device_index(records, generation, now)
+    catalog = _connector_catalog(security_db)
+    device_index = (
+        None if generation is None else cache.get_device_index(records, generation, now, catalog)
+    )
     try:
         return security.load(
             security_db, records, now, device_index=device_index, lifecycle=lifecycle
@@ -244,6 +284,19 @@ def _load_security(
     except sqlite3.Error:
         log.warning("Security database unavailable")
         return None
+
+
+def _connector_catalog(security_db: Path | None) -> connectors.ConnectorPolicyCatalog:
+    """The reviewed connector policies, re-read per request like the page does.
+
+    A store that cannot be read leaves connectors unknown with their reason;
+    it never takes the inventory page down.
+    """
+    try:
+        return security.connector_policies(security_db)
+    except sqlite3.Error:
+        log.warning("Connector policy store unavailable")
+        return connectors.ConnectorPolicyCatalog(())
 
 
 def _check_gate(gate: Gate, request: Request):
@@ -298,8 +351,9 @@ def create_app(
             return _refused_json(verdict.reason)
         now = datetime.now(UTC)
         records, _, generation = _snapshot_runner(runner)
+        catalog = _connector_catalog(security_db)
         return JSONResponse(
-            api.devices(_inventory_view(cache, records, generation, now, lifecycle))
+            api.devices(_inventory_view(cache, records, generation, now, catalog, lifecycle))
         )
 
     @app.get("/api/v1/sources")
@@ -345,9 +399,10 @@ def create_app(
         if verdict.identity is None:
             log.info("refused reason=%s", verdict.reason)
             return HTMLResponse(locked_page(verdict.reason, gate.missing, records, now), 403)
+        catalog = _connector_catalog(security_db)
         return HTMLResponse(
             inventory_page(
-                _inventory_view(cache, records, generation, now, lifecycle),
+                _inventory_view(cache, records, generation, now, catalog, lifecycle),
                 records,
                 failures,
                 verdict.identity,
@@ -424,6 +479,11 @@ def collectors_from_env() -> list[Collector]:
             env("KEEP_PROTECTION_REPORT_TOKEN"),
             env("KEEP_PROTECTION_CERT_PEM"),
         ),
+        ConnectorInventoryCollector(
+            env("KEEP_CONNECTOR_INVENTORY_URL"),
+            env("KEEP_CONNECTOR_INVENTORY_TOKEN"),
+            env("KEEP_CONNECTOR_INVENTORY_CERT_PEM"),
+        ),
         ApplianceReportCollector(
             env("KEEP_APPLIANCE_REPORT_URL"),
             env("KEEP_APPLIANCE_REPORT_TOKEN"),
@@ -463,6 +523,7 @@ def from_env() -> FastAPI:
                 KubernetesCollector.name,
                 BeszelCollector.name,
                 LocalProtectionCollector.name,
+                ConnectorInventoryCollector.name,
             ],
         )
     else:
