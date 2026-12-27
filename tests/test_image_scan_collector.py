@@ -15,7 +15,6 @@ import pytest
 from fixture_image_scan_report import REPORT
 from keep.model import Kind, SourceError, SourceState
 
-NOW = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
 BUILT_AT = datetime(2026, 12, 27, 2, 30, tzinfo=UTC)
 SCANNED_AT = datetime(2026, 12, 27, 8, 0, tzinfo=UTC)
 MANIFEST = "sha256:" + "1" * 64

@@ -256,7 +256,7 @@ def _evaluate_digest(
         if seen is None or _when_key(report) > _when_key(seen[0]):
             newest[first] = report, record
     parts = [_evaluate_report(digest, report, record, now) for report, record in newest.values()]
-    return parts[0] if len(parts) == 1 else _merge(parts, [])
+    return parts[0] if len(parts) == 1 else _merge(parts)
 
 
 def _workload_protection(
@@ -298,7 +298,7 @@ def _affected_rows(parts: list[_Evaluation]) -> tuple[VulnerabilityMatch, ...]:
     )
 
 
-def _merge(parts: list[_Evaluation], observations: list[Observation]) -> _Evaluation:
+def _merge(parts: list[_Evaluation]) -> _Evaluation:
     """Several images, each with its own verdict: the worst verdict speaks,
     and the findings are made once from the merged rows - so the page, the
     read API and the digest cannot count differently."""
@@ -380,7 +380,7 @@ def assess_workload_vulnerability(
     parts = [
         _evaluation_for(d, scans_by_digest, rejected_digests, digest_cache, now) for d in digests
     ]
-    scan, findings, gaps = parts[0] if len(parts) == 1 else _merge(parts, observations)
+    scan, findings, gaps = parts[0] if len(parts) == 1 else _merge(parts)
     return scan, _workload_protection(scan, observations), list(findings), list(gaps)
 
 
