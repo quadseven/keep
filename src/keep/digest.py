@@ -96,7 +96,6 @@ class Acknowledgement:
     severity: Severity
     acknowledged_on: date
     episode: int | None = None
-    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -173,16 +172,6 @@ class DigestRunResult:
 type ChannelSender = Callable[[DigestMessage], None]
 
 
-def _parse_ack_episode(raw: dict[str, Any]) -> int | None:
-    """A valid explicit episode is a positive int; anything else invalidates the entry."""
-    raw_ep = raw.get("episode")
-    if raw_ep is None:
-        return None
-    if type(raw_ep) is not int or raw_ep < 1:
-        raise ValueError("episode must be a positive integer")
-    return raw_ep
-
-
 def _parse_ack_entry(raw: Any) -> Acknowledgement | None:
     if not isinstance(raw, dict):
         return None
@@ -195,20 +184,20 @@ def _parse_ack_entry(raw: Any) -> Acknowledgement | None:
     severity = SEVERITY_BY_NAME.get(sev_name.strip().lower())
     if severity is None:
         return None
+    # A valid explicit episode is a positive int; anything else invalidates the entry.
+    raw_ep = raw.get("episode")
     try:
         parsed_date = date.fromisoformat(ack_on.strip())
-        episode = _parse_ack_episode(raw)
+        if raw_ep is not None and (type(raw_ep) is not int or raw_ep < 1):
+            raise ValueError("episode must be a positive integer")
     except ValueError:
         return None
-    raw_reason = raw.get("reason")
-    reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
     return Acknowledgement(
         subject=subject.strip(),
         finding=finding.strip().lower(),
         severity=severity,
         acknowledged_on=parsed_date,
-        episode=episode,
-        reason=reason,
+        episode=raw_ep,
     )
 
 
@@ -216,14 +205,21 @@ def load_acknowledgements(path: Path | str | None) -> list[Acknowledgement]:
     """Load dated operator acknowledgements from a private JSON file.
 
     Malformed entries are skipped and logged rather than suppressing findings.
+    A wholly unreadable or malformed file is skipped too, with a warning: the
+    run proceeds with nothing acknowledged, so acknowledged items re-appear
+    (loud) rather than the day's digest dying entirely.
     """
     if path is None:
         return []
-    file_path = Path(path)
-    raw = json.loads(file_path.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        log.warning("ignored_unreadable_acknowledgements error=%r", error)
+        return []
     entries = raw.get("acknowledgements") if isinstance(raw, dict) else raw
     if not isinstance(entries, list):
-        raise ValueError("acknowledgements file must contain a list or {'acknowledgements': [...]}")
+        log.warning("ignored_unreadable_acknowledgements error=%r", "not a list of entries")
+        return []
     parsed: list[Acknowledgement] = []
     skipped = 0
     for entry in entries:
@@ -348,19 +344,18 @@ def _item_for(
     )
 
 
-def _chat_eligible(state: FindingState, finding: Finding) -> bool:
-    """New episode or escalated severity triggers the daily summary."""
-    return state.chat_reported_episode < state.episode or (
-        int(finding.severity) > state.chat_reported_severity
-    )
-
-
-def _email_eligible(state: FindingState, finding: Finding) -> bool:
-    """Only new or worsened confirmed critical vulnerabilities qualify for email."""
+def _channel_eligible(
+    channel: str, kind: str, severity_rank: int, episode: int, state: FindingState
+) -> bool:
+    """The channel's own eligibility: chat speaks for a new episode or an
+    escalation above what it reported; email only for a critical vulnerability
+    new to its episode."""
+    if channel == "chat":
+        return state.chat_reported_episode < episode or severity_rank > state.chat_reported_severity
     return (
-        finding.kind == "vulnerability"
-        and finding.severity is Severity.CRITICAL
-        and state.email_reported_episode < state.episode
+        kind == "vulnerability"
+        and severity_rank == int(Severity.CRITICAL)
+        and state.email_reported_episode < episode
     )
 
 
@@ -385,9 +380,9 @@ def _eligible_items(
         if _is_acknowledged(state, finding.severity, acks):
             continue
         item = _item_for(key[0], device_names[key[0]], key[1], finding, state.episode)
-        if _chat_eligible(state, finding):
+        if _channel_eligible("chat", key[1], int(finding.severity), state.episode, state):
             chat_items.append(item)
-        if _email_eligible(state, finding):
+        if _channel_eligible("email", key[1], int(finding.severity), state.episode, state):
             email_items.append(item)
     return chat_items, email_items
 
@@ -475,21 +470,6 @@ def _held_covers(
     )
 
 
-def _item_channel_sayable(channel: str, item: DigestItem, state: FindingState) -> bool:
-    """The channel's own eligibility, read off the record the item kept: chat
-    speaks for a new episode or an escalation, email only for a critical
-    vulnerability new to its episode."""
-    if channel == "chat":
-        return state.chat_reported_episode < item.episode or (
-            item.severity_rank > state.chat_reported_severity
-        )
-    return (
-        item.finding_key == "vulnerability"
-        and item.severity_rank == int(Severity.CRITICAL)
-        and state.email_reported_episode < item.episode
-    )
-
-
 def _sayable_now(
     store: DigestStore,
     acknowledgements: Iterable[Acknowledgement],
@@ -515,7 +495,9 @@ def _sayable_now(
             continue
         if _is_acknowledged(state, Severity(item.severity_rank), acks):
             continue
-        if not _item_channel_sayable(channel, item, state):
+        if not _channel_eligible(
+            channel, item.finding_key, item.severity_rank, item.episode, state
+        ):
             continue
         transition = (item.subject_id, item.finding_key, item.episode, item.severity_rank)
         if _held_covers(held, channel, transition):
@@ -532,29 +514,14 @@ class WebhookSender:
     ``uncertain`` field - net knows where the request began to go out, the
     reason's text does not."""
 
-    def __init__(
-        self,
-        url: str,
-        *,
-        bearer_token: str | None = None,
-        trust_pem: str | None = None,
-    ):
+    def __init__(self, url: str):
         self._url = url
-        self._bearer_token = bearer_token
-        self._trust_pem = trust_pem
 
     def __call__(self, message: DigestMessage) -> None:
-        headers = {"Content-Type": "application/json"}
-        if self._bearer_token:
-            headers["Authorization"] = f"Bearer {self._bearer_token}"
         body = json.dumps(message.to_payload(), sort_keys=True).encode("utf-8")
         try:
             fetch_json(
-                self._url,
-                headers=headers,
-                body=body,
-                trust_pem=self._trust_pem,
-                any_success=True,
+                self._url, headers={"Content-Type": "application/json"}, body=body, any_success=True
             )
         except SourceError as error:
             raise DeliveryError(error.reason, uncertain=error.uncertain) from error
@@ -737,7 +704,9 @@ def deliver_daily_digest(
         utc_now,
         sources={key: finding.source for key, finding in observed.items()},
         ok_sources={record.name for record in record_list if record.state is SourceState.OK},
-        run_sources={record.name for record in record_list},
+        run_sources={
+            record.name for record in record_list if record.state is not SourceState.NOT_CONFIGURED
+        },
     )
     chat_items, email_items = _eligible_items(device_names, observed, states, acknowledgements)
 
@@ -765,7 +734,9 @@ def deliver_daily_digest(
     )
 
     uncertain = tuple(
-        _surfaced_uncertain(store.list_uncertain_deliveries(), states, acknowledgements)
+        _surfaced_uncertain(
+            store.list_deliveries_in_state(DeliveryState.UNCERTAIN), states, acknowledgements
+        )
     )
     failed = tuple(
         rec
@@ -781,12 +752,12 @@ def deliver_daily_digest(
     )
 
 
-def _env_sender(source: Mapping[str, str], url_key: str, token_key: str) -> WebhookSender | None:
+def _env_sender(source: Mapping[str, str], url_key: str) -> WebhookSender | None:
     """A webhook sender for one channel, or None when no endpoint is configured."""
     url = (source.get(url_key) or "").strip() or None
     if url is None:
         return None
-    return WebhookSender(url, bearer_token=source.get(token_key) or None)
+    return WebhookSender(url)
 
 
 def _env_inputs(source: Mapping[str, str]) -> tuple | None:
@@ -799,8 +770,8 @@ def _env_inputs(source: Mapping[str, str]) -> tuple | None:
     ack_path = (source.get("KEEP_ACKNOWLEDGEMENTS_FILE") or "").strip() or None
     acks = load_acknowledgements(ack_path) if ack_path else []
 
-    chat_sender = _env_sender(source, "KEEP_DIGEST_CHAT_URL", "KEEP_DIGEST_CHAT_TOKEN")
-    email_sender = _env_sender(source, "KEEP_DIGEST_EMAIL_URL", "KEEP_DIGEST_EMAIL_TOKEN")
+    chat_sender = _env_sender(source, "KEEP_DIGEST_CHAT_URL")
+    email_sender = _env_sender(source, "KEEP_DIGEST_EMAIL_URL")
     destinations = Destinations.from_env(source)
     return dsn, state_path, acks, chat_sender, email_sender, destinations
 

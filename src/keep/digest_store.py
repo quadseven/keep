@@ -232,8 +232,10 @@ def _recovered_keys(
     confirmed, the kind has no finding left, and either the source that
     reported the finding was read well this run - no other source's sighting
     proves it - or the finding names no source at all, because the assessment
-    derived it, and every source of the run was read well. A run whose source
-    set is unknown never recovers a derived finding."""
+    derived it, and every source the run asked was read well (a source that
+    is not configured was not asked and does not count; a configured source
+    that failed still does). A run whose source set is unknown never
+    recovers a derived finding."""
     run = set(run_sources)
     all_ok = bool(run) and ok_sources >= run
     return {
@@ -395,7 +397,7 @@ class DigestStore:
                 db.execute("ROLLBACK")
                 raise
 
-    def expire_stale_deliveries(self, now: datetime) -> list[DeliveryRecord]:
+    def expire_stale_deliveries(self, now: datetime) -> None:
         """Mark interrupted sending rows whose lease expired as uncertain."""
         now_str = _iso(now)
         with closing(self._connect()) as db:
@@ -408,7 +410,6 @@ class DigestStore:
                     """,
                     (now_str,),
                 ).fetchall()
-                expired: list[DeliveryRecord] = []
                 for row in rows:
                     # The send may have reached the peer: quiet what it carried.
                     _advance_reported(
@@ -428,38 +429,10 @@ class DigestStore:
                         """,
                         (now_str, row["day"], row["channel"]),
                     )
-                    updated = db.execute(
-                        "SELECT * FROM digest_delivery WHERE day = ? AND channel = ?",
-                        (row["day"], row["channel"]),
-                    ).fetchone()
-                    if updated is not None:
-                        expired.append(_row_to_delivery(updated))
                 db.execute("COMMIT")
-                return expired
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
-
-    def claim_delivery(
-        self,
-        *,
-        day: date,
-        channel: str,
-        items_json: str,
-        now: datetime,
-        lease_seconds: float = DEFAULT_LEASE_SECONDS,
-        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-    ) -> bool:
-        """Atomically claim a new or failed delivery slot; return True if claimed."""
-        outcome, _ = self.prepare_delivery(
-            day=day,
-            channel=channel,
-            items_json=items_json,
-            now=now,
-            lease_seconds=lease_seconds,
-            max_attempts=max_attempts,
-        )
-        return outcome is ClaimOutcome.SEND
 
     def _claim_existing_delivery(
         self,
@@ -802,53 +775,6 @@ class DigestStore:
                 db.execute("ROLLBACK")
                 raise
 
-    def close_delivery(
-        self,
-        *,
-        day: date,
-        channel: str,
-        now: datetime,
-        note: str,
-        attempts: int,
-    ) -> DeliveryRecord | None:
-        """Settle a delivery without a send: nothing left is true to deliver.
-
-        The row changes only while it is still this worker's: state sending
-        and the same attempt number the claim took. The close gives the
-        attempt back - nothing was sent, so nothing was spent - and returns
-        None when the lease was already lost, changing nothing."""
-        day_str = day.isoformat()
-        now_str = _iso(now)
-        with closing(self._connect()) as db:
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                applied = _close_claimed_row(
-                    db, day_str, channel, _clean_error(note), now_str, attempts
-                )
-                if applied == 0:
-                    db.execute("COMMIT")
-                    return None
-                row = db.execute(
-                    "SELECT * FROM digest_delivery WHERE day = ? AND channel = ?",
-                    (day_str, channel),
-                ).fetchone()
-                db.execute("COMMIT")
-                return _row_to_delivery(row)
-            except BaseException:
-                db.execute("ROLLBACK")
-                raise
-
-    def list_deliveries(self, day: date | None = None) -> list[DeliveryRecord]:
-        with closing(self._connect()) as db:
-            if day is None:
-                rows = db.execute("SELECT * FROM digest_delivery ORDER BY day, channel").fetchall()
-            else:
-                rows = db.execute(
-                    "SELECT * FROM digest_delivery WHERE day = ? ORDER BY channel",
-                    (day.isoformat(),),
-                ).fetchall()
-            return [_row_to_delivery(row) for row in rows]
-
     def list_deliveries_in_state(self, state: DeliveryState) -> list[DeliveryRecord]:
         with closing(self._connect()) as db:
             rows = db.execute(
@@ -857,9 +783,6 @@ class DigestStore:
             ).fetchall()
             return [_row_to_delivery(row) for row in rows]
 
-    def list_uncertain_deliveries(self) -> list[DeliveryRecord]:
-        return self.list_deliveries_in_state(DeliveryState.UNCERTAIN)
-
     def list_finding_states(self) -> list[FindingState]:
         with closing(self._connect()) as db:
             rows = db.execute(
@@ -867,7 +790,7 @@ class DigestStore:
             ).fetchall()
             return [_row_to_finding_state(row) for row in rows]
 
-    def prune_deliveries(self, today: date, *, keep_days: int = DEFAULT_RETENTION_DAYS) -> int:
+    def prune_deliveries(self, today: date, *, keep_days: int = DEFAULT_RETENTION_DAYS) -> None:
         """Prune delivery records older than keep_days, whatever their state.
 
         Uncertainty keeps surfacing only within the retention window; what it
@@ -877,7 +800,7 @@ class DigestStore:
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                cur = db.execute(
+                db.execute(
                     """
                     DELETE FROM digest_delivery
                     WHERE day < ?
@@ -885,7 +808,6 @@ class DigestStore:
                     (cutoff,),
                 )
                 db.execute("COMMIT")
-                return cur.rowcount
             except BaseException:
                 db.execute("ROLLBACK")
                 raise

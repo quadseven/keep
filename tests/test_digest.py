@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from contextlib import contextmanager
 from dataclasses import replace
@@ -103,6 +104,18 @@ def _failed(
     )
 
 
+def _unconfigured(
+    *observations: Observation, name: str = "Beszel", at: datetime = DAY2
+) -> SourceRecord:
+    return SourceRecord(
+        name=name,
+        state=SourceState.NOT_CONFIGURED,
+        reason="missing appliance token",
+        last_attempt=at,
+        observations=list(observations),
+    )
+
+
 class _RecordingSender:
     def __init__(self, outcomes: list[Exception | None] | None = None):
         self.sent: list[DigestMessage] = []
@@ -117,14 +130,11 @@ class _RecordingSender:
             raise outcome
 
 
-def test_new_and_worsened_findings_appear_once_and_age_alone_never_escalates(tmp_path: Path):
-    # Ticket #108 box 1: new and worsened findings appear once per daily summary;
-    # unchanged findings stay quiet; age (days_behind) alone never escalates them.
+def test_a_new_finding_appears_once_in_chat_and_never_in_email(tmp_path: Path):
+    # Ticket #108 box 1: a new finding is reported once, in chat only - no email.
     store = DigestStore(tmp_path / "digest.sqlite3")
     chat = _RecordingSender()
     email = _RecordingSender()
-
-    # Day 1: new MEDIUM updates finding -> reported once in chat, no email.
     day1_rec = _ok(
         _obs(updates_other=3, at=DAY1),
         at=DAY1,
@@ -138,7 +148,19 @@ def test_new_and_worsened_findings_appear_once_and_age_alone_never_escalates(tmp
     assert chat.sent[0].items[0].finding_key == "updates"
     assert chat.sent[0].items[0].severity == "medium"
 
-    # Day 2: same finding now 10 confirmed days behind -> age alone must NOT escalate or re-send.
+
+def test_age_alone_never_escalates_or_resends_a_finding(tmp_path: Path):
+    # Ticket #108 box 1: the same finding, ten confirmed days behind, stays
+    # quiet: age alone is not a change, and nothing goes to email.
+    store = DigestStore(tmp_path / "digest.sqlite3")
+    chat = _RecordingSender()
+    email = _RecordingSender()
+    day1_rec = _ok(
+        _obs(updates_other=3, at=DAY1),
+        at=DAY1,
+        episodes={("TEST-REF-1", "updates_other"): UpdateEpisode(None, 0, DAY1)},
+    )
+    deliver_daily_digest([day1_rec], DAY1, store, chat_sender=chat, email_sender=email)
     day2_rec = _ok(
         _obs(updates_other=3, at=DAY2),
         at=DAY2,
@@ -149,7 +171,19 @@ def test_new_and_worsened_findings_appear_once_and_age_alone_never_escalates(tmp
     assert len(chat.sent) == 1
     assert len(email.sent) == 0
 
-    # Day 3: worsens to HIGH (updates_critical=1) -> appears once in chat, still no email.
+
+def test_a_worsened_finding_reports_once_then_quiets_at_the_same_severity(tmp_path: Path):
+    # Ticket #108 box 1: worsening to HIGH reports once in chat (still no email);
+    # the next day at the same severity, even with a bigger count, stays quiet.
+    store = DigestStore(tmp_path / "digest.sqlite3")
+    chat = _RecordingSender()
+    email = _RecordingSender()
+    day1_rec = _ok(
+        _obs(updates_other=3, at=DAY1),
+        at=DAY1,
+        episodes={("TEST-REF-1", "updates_other"): UpdateEpisode(None, 0, DAY1)},
+    )
+    deliver_daily_digest([day1_rec], DAY1, store, chat_sender=chat, email_sender=email)
     day3_rec = _ok(_obs(updates_critical=1, updates_other=3, at=DAY3), at=DAY3)
     res3 = deliver_daily_digest([day3_rec], DAY3, store, chat_sender=chat, email_sender=email)
     assert res3.chat_status == DeliveryState.SENT
@@ -157,25 +191,15 @@ def test_new_and_worsened_findings_appear_once_and_age_alone_never_escalates(tmp
     assert len(chat.sent) == 2
     assert chat.sent[1].items[0].severity == "high"
     assert len(email.sent) == 0
-
-    # Day 4: still HIGH (count grew from 1 to 2, same severity) -> stays quiet.
     day4_rec = _ok(_obs(updates_critical=2, updates_other=3, at=DAY4), at=DAY4)
     res4 = deliver_daily_digest([day4_rec], DAY4, store, chat_sender=chat, email_sender=email)
     assert res4.chat_status is None
     assert len(chat.sent) == 2
 
 
-def test_external_acknowledgement_suppresses_until_escalation_or_new_episode(tmp_path: Path):
-    # Ticket #108 box 1: operator records acknowledgement outside the app;
-    # unchanged item stays quiet until escalation or recurrence after confirmed recovery.
-    store = DigestStore(tmp_path / "digest.sqlite3")
-    chat = _RecordingSender()
-    email = _RecordingSender()
-
-    from keep.inventory import build
-
+def _medium_update_acks(tmp_path: Path) -> list[Acknowledgement]:
+    """One medium updates acknowledgement; a malformed entry rides along and is ignored."""
     subject_id = build([_ok(_obs(updates_other=2))], DAY1).attention[0].id
-
     ack_path = tmp_path / "acks.json"
     ack_path.write_text(
         json.dumps(
@@ -188,16 +212,22 @@ def test_external_acknowledgement_suppresses_until_escalation_or_new_episode(tmp
                         "acknowledged_on": "2026-01-10",
                         "reason": "Scheduled maintenance window",
                     },
-                    # Malformed entry must be ignored safely and never suppress anything.
                     {"subject": subject_id, "finding": "offline", "severity": "bogus"},
                 ]
             }
         ),
         encoding="utf-8",
     )
-    acks = load_acknowledgements(ack_path)
+    return load_acknowledgements(ack_path)
 
-    # Day 1: MEDIUM updates finding is acknowledged -> suppressed (empty digest omitted).
+
+def test_an_acknowledged_finding_stays_quiet_until_it_escalates(tmp_path: Path):
+    # Ticket #108 box 1: the operator acknowledged the finding outside the app;
+    # an unchanged acknowledged item stays quiet until it escalates.
+    store = DigestStore(tmp_path / "digest.sqlite3")
+    chat = _RecordingSender()
+    email = _RecordingSender()
+    acks = _medium_update_acks(tmp_path)
     res1 = deliver_daily_digest(
         [_ok(_obs(updates_other=2, at=DAY1), at=DAY1)],
         DAY1,
@@ -208,8 +238,6 @@ def test_external_acknowledgement_suppresses_until_escalation_or_new_episode(tmp
     )
     assert res1.chat_status is None
     assert len(chat.sent) == 0
-
-    # Day 2: escalates to HIGH -> breaks through the MEDIUM acknowledgement.
     res2 = deliver_daily_digest(
         [_ok(_obs(updates_critical=1, updates_other=2, at=DAY2), at=DAY2)],
         DAY2,
@@ -222,7 +250,25 @@ def test_external_acknowledgement_suppresses_until_escalation_or_new_episode(tmp
     assert len(chat.sent) == 1
     assert chat.sent[0].items[0].severity == "high"
 
-    # Day 3: confirmed recovery (all updates == 0).
+
+def test_a_recurrence_after_a_confirmed_recovery_is_told_again(tmp_path: Path):
+    # Ticket #108 box 1: after a confirmed recovery ends the acknowledged
+    # episode, a recurrence is a new episode the old acknowledgement does
+    # not suppress.
+    store = DigestStore(tmp_path / "digest.sqlite3")
+    chat = _RecordingSender()
+    email = _RecordingSender()
+    acks = _medium_update_acks(tmp_path)
+    res1 = deliver_daily_digest(
+        [_ok(_obs(updates_other=2, at=DAY1), at=DAY1)],
+        DAY1,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+        acknowledgements=acks,
+    )
+    assert res1.chat_status is None
+    assert len(chat.sent) == 0
     res3 = deliver_daily_digest(
         [_ok(_obs(updates_critical=0, updates_other=0, at=DAY3), at=DAY3)],
         DAY3,
@@ -232,9 +278,7 @@ def test_external_acknowledgement_suppresses_until_escalation_or_new_episode(tmp
         acknowledgements=acks,
     )
     assert res3.chat_status is None
-    assert len(chat.sent) == 1
-
-    # Day 4: recurrence of MEDIUM updates (new episode 2) -> the old ack does NOT suppress.
+    assert len(chat.sent) == 0
     res4 = deliver_daily_digest(
         [_ok(_obs(updates_other=1, at=DAY4), at=DAY4)],
         DAY4,
@@ -244,20 +288,73 @@ def test_external_acknowledgement_suppresses_until_escalation_or_new_episode(tmp
         acknowledgements=acks,
     )
     assert res4.chat_status == DeliveryState.SENT
-    assert len(chat.sent) == 2
-    assert chat.sent[1].items[0].episode == 2
-    assert chat.sent[1].items[0].severity == "medium"
+    assert len(chat.sent) == 1
+    assert chat.sent[0].items[0].episode == 2
+    assert chat.sent[0].items[0].severity == "medium"
 
 
-def test_only_new_or_worsened_confirmed_critical_vulns_qualify_for_email(tmp_path: Path):
-    # Ticket #108 box 2: only new or worsened confirmed critical vulnerabilities qualify
-    # for email. A failed read, an unknown count and a retry never fake a recovery or
-    # a second dispatch.
+def test_a_wholly_unreadable_acknowledgements_file_yields_no_acks(tmp_path: Path, caplog):
+    # A whole-file failure - corrupt JSON, a wrong top-level shape, an unreadable
+    # path - must not raise into the run: skip the file, warn, and deliver with
+    # nothing acknowledged. Losing a day of acknowledgements makes acknowledged
+    # items re-appear, loud, while a dead run would silence the day's alerts.
+    ack_path = tmp_path / "acks.json"
+    with caplog.at_level(logging.WARNING, logger="keep.digest"):
+        ack_path.write_text("{not json", encoding="utf-8")
+        assert load_acknowledgements(ack_path) == []
+        ack_path.write_text("5", encoding="utf-8")
+        assert load_acknowledgements(ack_path) == []
+        ack_path.write_text('{"acknowledgements": 5}', encoding="utf-8")
+        assert load_acknowledgements(ack_path) == []
+        assert load_acknowledgements(tmp_path) == []  # a directory cannot be read
+    assert any("ignored_unreadable_acknowledgements" in rec.getMessage() for rec in caplog.records)
+
+
+def test_a_broken_acknowledgements_file_does_not_kill_the_run(tmp_path: Path, monkeypatch):
+    # The digest must still go out when the acknowledgements file is broken:
+    # the run proceeds with nothing acknowledged instead of dying.
+    state_db = tmp_path / "state.sqlite3"
+    ack_path = tmp_path / "acks.json"
+    ack_path.write_text("{not json", encoding="utf-8")
+    sent_urls: list[str] = []
+
+    class _FakeReadingStore:
+        def __init__(self, dsn: str):
+            self.dsn = dsn
+
+        def read(self, names):
+            return {
+                name: _ok(_obs(vulns_critical=1, at=DAY1), name=name, at=DAY1)
+                for name in DIGEST_SOURCES
+            }, []
+
+    def fake_fetch_json(url, *, headers=None, body=None, trust_pem=None, any_success=False):
+        sent_urls.append(url)
+        return {"ok": True}
+
+    monkeypatch.setattr(digest_module, "ReadingStore", _FakeReadingStore)
+    monkeypatch.setattr(digest_module, "fetch_json", fake_fetch_json)
+
+    code = digest_module.run_from_env(
+        {
+            "KEEP_INVENTORY_DSN": "postgresql://localhost/test",
+            "KEEP_DIGEST_STATE_DB": str(state_db),
+            "KEEP_ACKNOWLEDGEMENTS_FILE": str(ack_path),
+            "KEEP_DIGEST_CHAT_URL": "https://hooks.example.com/chat",
+            "KEEP_DIGEST_EMAIL_URL": "https://hooks.example.com/email",
+        },
+        now=DAY1,
+    )
+    assert code == 0
+    assert sent_urls == ["https://hooks.example.com/chat", "https://hooks.example.com/email"]
+
+
+def test_high_chat_findings_never_qualify_for_email(tmp_path: Path):
+    # Ticket #108 box 2: HIGH offline and HIGH updates go to chat only; a
+    # MEDIUM vulnerability never qualifies for the critical email.
     store = DigestStore(tmp_path / "digest.sqlite3")
     chat = _RecordingSender()
     email = _RecordingSender()
-
-    # Day 1: HIGH offline + HIGH updates + MEDIUM vulns -> chat only, ZERO email.
     rec1 = _ok(_obs(online=False, updates_critical=2, vulns_other=4, at=DAY1), at=DAY1)
     res1 = deliver_daily_digest([rec1], DAY1, store, chat_sender=chat, email_sender=email)
     assert res1.chat_status == DeliveryState.SENT
@@ -265,8 +362,16 @@ def test_only_new_or_worsened_confirmed_critical_vulns_qualify_for_email(tmp_pat
     assert len(chat.sent) == 1
     assert len(email.sent) == 0
 
-    # Day 2: FAILED read carrying the stale critical vuln -> NOT confirmed, NO email,
-    # and no recovery either: the store keeps the episode active.
+
+def test_an_unconfirmed_read_keeps_the_vuln_episode_active_and_emails_nothing(tmp_path: Path):
+    # Ticket #108 box 2: a failed read carrying the stale critical vuln is not
+    # a confirmation, and an unknown count is not a recovery: no email, and
+    # the episode stays active through both.
+    store = DigestStore(tmp_path / "digest.sqlite3")
+    chat = _RecordingSender()
+    email = _RecordingSender()
+    rec1 = _ok(_obs(online=False, updates_critical=2, vulns_other=4, at=DAY1), at=DAY1)
+    deliver_daily_digest([rec1], DAY1, store, chat_sender=chat, email_sender=email)
     rec2 = _failed(_obs(vulns_critical=2, at=DAY1), at=DAY2, last_success=DAY1)
     res2 = deliver_daily_digest([rec2], DAY2, store, chat_sender=chat, email_sender=email)
     assert res2.chat_status is None
@@ -274,8 +379,24 @@ def test_only_new_or_worsened_confirmed_critical_vulns_qualify_for_email(tmp_pat
     assert len(email.sent) == 0
     [state] = [s for s in store.list_finding_states() if s.finding_key == "vulnerability"]
     assert state.status == "active"
+    rec6 = _ok(
+        _obs(online=False, updates_critical=2, vulns_critical=None, vulns_other=None, at=DAY6),
+        at=DAY6,
+    )
+    deliver_daily_digest([rec6], DAY6, store, chat_sender=chat, email_sender=email)
+    [state] = [s for s in store.list_finding_states() if s.finding_key == "vulnerability"]
+    assert state.status == "active"
 
-    # Day 3: confirmed OK read where vulnerability worsens MEDIUM -> CRITICAL: chat + email.
+
+def test_a_confirmed_worsening_emails_once_and_no_retry_fakes_more(tmp_path: Path):
+    # Ticket #108 box 2: a confirmed MEDIUM -> CRITICAL worsening sends exactly
+    # one email; a failed read afterwards fakes no recovery, and the next OK
+    # read of the same vuln sends no duplicate.
+    store = DigestStore(tmp_path / "digest.sqlite3")
+    chat = _RecordingSender()
+    email = _RecordingSender()
+    rec1 = _ok(_obs(online=False, updates_critical=2, vulns_other=4, at=DAY1), at=DAY1)
+    deliver_daily_digest([rec1], DAY1, store, chat_sender=chat, email_sender=email)
     rec3 = _ok(
         _obs(online=False, updates_critical=2, vulns_critical=1, vulns_other=4, at=DAY3), at=DAY3
     )
@@ -286,12 +407,8 @@ def test_only_new_or_worsened_confirmed_critical_vulns_qualify_for_email(tmp_pat
     assert len(email.sent[0].items) == 1
     assert email.sent[0].items[0].finding_key == "vulnerability"
     assert email.sent[0].items[0].severity == "critical"
-
-    # Day 4: failed read again (empty last batch) -> MUST NOT trigger a false recovery.
     rec4 = _failed(at=DAY4, last_success=DAY3)
     deliver_daily_digest([rec4], DAY4, store, chat_sender=chat, email_sender=email)
-
-    # Day 5: OK read still has the critical vuln -> no new episode, NO duplicate email.
     rec5 = _ok(
         _obs(online=False, updates_critical=2, vulns_critical=1, vulns_other=4, at=DAY5), at=DAY5
     )
@@ -299,15 +416,6 @@ def test_only_new_or_worsened_confirmed_critical_vulns_qualify_for_email(tmp_pat
     assert res5.chat_status is None
     assert res5.email_status is None
     assert len(email.sent) == 1
-
-    # Day 6: unknown vuln counts (None) leave a gap -> still NOT a confirmed recovery.
-    rec6 = _ok(
-        _obs(online=False, updates_critical=2, vulns_critical=None, vulns_other=None, at=DAY6),
-        at=DAY6,
-    )
-    deliver_daily_digest([rec6], DAY6, store, chat_sender=chat, email_sender=email)
-    [state] = [s for s in store.list_finding_states() if s.finding_key == "vulnerability"]
-    assert state.status == "active"
 
 
 def test_a_failed_read_never_shows_a_recovered_device_as_healthy(tmp_path: Path):
@@ -400,25 +508,21 @@ def test_two_racing_workers_for_one_day_never_duplicate_dispatch(tmp_path: Path)
     assert errors == []
     assert len(chat.sent) == 1
     assert len(email.sent) == 1
-    deliveries = DigestStore(db_path).list_deliveries(date(2026, 1, 10))
+    deliveries = _delivery_rows(DigestStore(db_path), date(2026, 1, 10))
     assert {(d.channel, d.state, d.attempts) for d in deliveries} == {
         ("chat", DeliveryState.SENT, 1),
         ("email", DeliveryState.SENT, 1),
     }
 
 
-def test_partial_delivery_restart_retries_confirmed_failure_only_and_keeps_one_record(
-    tmp_path: Path,
-):
-    # Ticket #108 box 3: simulate partial delivery and a restart; keep one bounded delivery
-    # record per channel and day, retry only confirmed failure, never resend succeeded channel.
+def test_a_restart_retries_only_the_confirmed_failure_and_never_resends_chat(tmp_path: Path):
+    # Ticket #108 box 3: after a partial delivery and a restart, the succeeded
+    # channel is never resent and the confirmed failure is retried once.
     db_path = tmp_path / "partial.sqlite3"
     record = _ok(_obs(vulns_critical=3, at=DAY1), at=DAY1)
 
     chat1 = _RecordingSender([None])
     email1 = _RecordingSender([DeliveryError("connection failed", uncertain=False)])
-
-    # Run 1: chat succeeds, email fails with a confirmed failure.
     res1 = deliver_daily_digest(
         [record], DAY1, DigestStore(db_path), chat_sender=chat1, email_sender=email1
     )
@@ -444,8 +548,27 @@ def test_partial_delivery_restart_retries_confirmed_failure_only_and_keeps_one_r
     # Email had a confirmed failure -> retried once after restart and succeeded.
     assert len(email2.sent) == 1
 
-    # Exactly one delivery record per channel and day.
-    deliveries = {d.channel: d for d in DigestStore(db_path).list_deliveries(date(2026, 1, 10))}
+
+def test_a_retried_day_keeps_exactly_one_delivery_record_per_channel(tmp_path: Path):
+    # Ticket #108 box 3: retry or not, one bounded delivery record per channel
+    # and day - the retry advances the same record instead of adding one.
+    db_path = tmp_path / "partial.sqlite3"
+    record = _ok(_obs(vulns_critical=3, at=DAY1), at=DAY1)
+    deliver_daily_digest(
+        [record],
+        DAY1,
+        DigestStore(db_path),
+        chat_sender=_RecordingSender([None]),
+        email_sender=_RecordingSender([DeliveryError("connection failed", uncertain=False)]),
+    )
+    deliver_daily_digest(
+        [record],
+        DAY1 + timedelta(minutes=5),
+        DigestStore(db_path),
+        chat_sender=_RecordingSender([None]),
+        email_sender=_RecordingSender([None]),
+    )
+    deliveries = {d.channel: d for d in _delivery_rows(DigestStore(db_path), date(2026, 1, 10))}
     assert set(deliveries) == {"chat", "email"}
     assert deliveries["chat"].attempts == 1
     assert deliveries["chat"].state == DeliveryState.SENT
@@ -453,19 +576,19 @@ def test_partial_delivery_restart_retries_confirmed_failure_only_and_keeps_one_r
     assert deliveries["email"].state == DeliveryState.SENT
 
 
-def test_uncertain_delivery_and_crash_restart_surface_uncertainty_without_blind_resend(
-    tmp_path: Path,
-):
-    # Ticket #108 box 3: uncertain delivery is surfaced and never blindly sent twice,
-    # both for an uncertain transport timeout and for a crashed mid-send lease after restart.
+def test_an_uncertain_timeout_surfaces_uncertainty_and_never_resends(tmp_path: Path):
+    # Ticket #108 box 3: an uncertain transport timeout is surfaced, not
+    # classified as failure, and a restart never blindly resends the message
+    # the peer may already have received.
     db_path = tmp_path / "uncertain.sqlite3"
     record = _ok(_obs(vulns_critical=1, at=DAY1), at=DAY1)
-
-    # Case 1: transport raises uncertain DeliveryError (e.g. timed out after sending).
     chat1 = _RecordingSender([DeliveryError("timed out", uncertain=True)])
-    email1 = _RecordingSender([None])
     res1 = deliver_daily_digest(
-        [record], DAY1, DigestStore(db_path), chat_sender=chat1, email_sender=email1
+        [record],
+        DAY1,
+        DigestStore(db_path),
+        chat_sender=chat1,
+        email_sender=_RecordingSender([None]),
     )
     assert res1.chat_status == DeliveryState.UNCERTAIN
     assert res1.email_status == DeliveryState.SENT
@@ -475,21 +598,31 @@ def test_uncertain_delivery_and_crash_restart_surface_uncertainty_without_blind_
 
     # Restart: must NOT blindly resend chat, and must continue surfacing uncertainty.
     chat2 = _RecordingSender([None])
-    email2 = _RecordingSender([None])
     res2 = deliver_daily_digest(
         [record],
         DAY1 + timedelta(minutes=10),
         DigestStore(db_path),
         chat_sender=chat2,
-        email_sender=email2,
+        email_sender=_RecordingSender([None]),
     )
     assert len(chat2.sent) == 0
-    assert len(email2.sent) == 0
     assert res2.chat_status == DeliveryState.UNCERTAIN
     assert len(res2.uncertain) == 1
     assert res2.uncertain[0].attempts == 1
 
-    # Even on the next UTC day, the held uncertain transition is still surfaced, not resent.
+
+def test_an_uncertain_day_that_goes_by_still_surfaces_its_uncertainty(tmp_path: Path):
+    # Ticket #108 box 3: even on the next UTC day, the held uncertain
+    # transition is still surfaced, not resent, and never dropped.
+    db_path = tmp_path / "uncertain.sqlite3"
+    record = _ok(_obs(vulns_critical=1, at=DAY1), at=DAY1)
+    deliver_daily_digest(
+        [record],
+        DAY1,
+        DigestStore(db_path),
+        chat_sender=_RecordingSender([DeliveryError("timed out", uncertain=True)]),
+        email_sender=_RecordingSender([None]),
+    )
     chat_next_day = _RecordingSender([None])
     res_next_day = deliver_daily_digest(
         [record],
@@ -502,9 +635,13 @@ def test_uncertain_delivery_and_crash_restart_surface_uncertainty_without_blind_
     assert len(res_next_day.uncertain) == 1
     assert res_next_day.uncertain[0].day == date(2026, 1, 10)
 
-    # Case 2: simulated process crash while holding an active 'sending' claim,
-    # carrying the item it was sending.
+
+def test_a_crash_mid_send_becomes_uncertain_after_the_lease_expires(tmp_path: Path):
+    # Ticket #108 box 3: a simulated process crash while holding an active
+    # 'sending' claim leaves the carried item behind; after the lease expires
+    # the interrupted send becomes UNCERTAIN and is never resent.
     crash_db = tmp_path / "crash.sqlite3"
+    record = _ok(_obs(vulns_critical=1, at=DAY1), at=DAY1)
     store = DigestStore(crash_db)
     subject_id = build([record], DAY1).attention[0].id
     in_flight = DigestItem(
@@ -518,7 +655,7 @@ def test_uncertain_delivery_and_crash_restart_surface_uncertainty_without_blind_
         action="Review critical vulnerability",
         link=None,
     )
-    claimed = store.claim_delivery(
+    outcome, claimed = store.prepare_delivery(
         day=date(2026, 1, 10),
         channel="chat",
         items_json=encode_items([in_flight.to_dict()]),
@@ -526,17 +663,16 @@ def test_uncertain_delivery_and_crash_restart_surface_uncertainty_without_blind_
         lease_seconds=60,
         max_attempts=3,
     )
-    assert claimed is True
+    assert outcome.name == "SEND" and claimed is not None and claimed.attempts == 1
 
     # Restart after the lease expires: interrupted send becomes UNCERTAIN, never resent.
     chat3 = _RecordingSender([None])
-    email3 = _RecordingSender([None])
     res3 = deliver_daily_digest(
         [record],
         DAY1 + timedelta(minutes=5),
         DigestStore(crash_db),
         chat_sender=chat3,
-        email_sender=email3,
+        email_sender=_RecordingSender([None]),
     )
     assert len(chat3.sent) == 0
     assert res3.chat_status == DeliveryState.UNCERTAIN
@@ -569,14 +705,14 @@ def test_confirmed_failure_respects_retry_bound_and_prunes_old_records(tmp_path:
 
     # Stopped after 3 attempts; the 4th call did not invoke the sender.
     assert len(chat.sent) == 3
-    [delivery] = DigestStore(db_path).list_deliveries(date(2026, 1, 10))
+    [delivery] = _delivery_rows(DigestStore(db_path), date(2026, 1, 10))
     assert delivery.attempts == 3
     assert delivery.state == DeliveryState.FAILED
 
     # Pruning older than 90 days removes old finalized records while preserving recent ones.
     store = DigestStore(db_path)
     store.prune_deliveries(date(2026, 5, 1), keep_days=90)
-    assert store.list_deliveries(date(2026, 1, 10)) == []
+    assert _delivery_rows(store, date(2026, 1, 10)) == []
 
 
 def test_webhook_sender_classifies_confirmed_vs_uncertain_errors(monkeypatch):
@@ -1102,7 +1238,7 @@ def test_a_retry_sends_what_is_true_now_and_closes_when_nothing_is_left(tmp_path
         [_ok(_obs(at=later), at=later)], later, store, chat_sender=chat, email_sender=None
     )
     assert len(chat.sent) == 1
-    [record] = [d for d in store.list_deliveries(DAY1.date()) if d.channel == "chat"]
+    [record] = [d for d in _delivery_rows(store, DAY1.date()) if d.channel == "chat"]
     assert record.state is DeliveryState.CLOSED
 
 
@@ -1189,7 +1325,7 @@ def test_a_retry_killed_on_its_way_leaves_what_it_really_said_in_the_record(tmp_
         )
     assert {item.finding_key for item in sent[0].items} == {"updates", "vulnerability"}
 
-    chat_record = next(d for d in store.list_deliveries(DAY1.date()) if d.channel == "chat")
+    chat_record = next(d for d in _delivery_rows(store, DAY1.date()) if d.channel == "chat")
     carried = {raw["finding_key"] for raw in decode_items(chat_record.items_json)}
     assert carried == {"updates", "vulnerability"}
 
@@ -1361,7 +1497,7 @@ def test_an_empty_retry_closes_in_the_claim_and_never_consumes_an_attempt(tmp_pa
         email_sender=_RecordingSender(),
         lease_seconds=10.0,
     )
-    email_row = next(d for d in store.list_deliveries(DAY1.date()) if d.channel == "email")
+    email_row = next(d for d in _delivery_rows(store, DAY1.date()) if d.channel == "email")
     assert email_row.state is DeliveryState.CLOSED
     assert email_row.attempts == 1
     assert email_row.last_error is not None and "closed without a send" in email_row.last_error
@@ -1420,7 +1556,6 @@ def test_another_source_seeing_the_device_cannot_call_a_finding_over(tmp_path: P
         severity=Severity.CRITICAL,
         acknowledged_on=DAY1.date(),
         episode=1,
-        reason="patching scheduled",
     )
     day2_sighting = Observation(
         source="UniFi",
@@ -1587,6 +1722,14 @@ def _storage_item(episode: int = 1) -> DigestItem:
     )
 
 
+def _delivery_rows(store: DigestStore, day: date) -> list:
+    """Every delivery record for one day, read through the shipped state reader."""
+    rows: list = []
+    for state in DeliveryState:
+        rows.extend(record for record in store.list_deliveries_in_state(state) if record.day == day)
+    return sorted(rows, key=lambda record: record.channel)
+
+
 def test_a_derived_finding_that_one_source_failed_to_read_is_not_over(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1620,6 +1763,43 @@ def test_a_derived_finding_that_one_source_failed_to_read_is_not_over(
             email_sender=_RecordingSender(),
         )
     assert len(chat.sent) == 1
+
+
+def test_a_source_that_is_not_configured_does_not_hold_a_derived_finding_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # A source that is not configured was not asked: it reads nothing and
+    # proves nothing, so it must not count against "every source of the run
+    # was read well". A derived finding is over once the sources that were
+    # asked all read well - an optional collector that was never set up
+    # holds nothing open. A configured source that failed still does.
+    found = {
+        1: {("host", "storage"): Finding(Severity.HIGH, "storage", "pool degraded", None)},
+        2: {},
+    }
+    found[3] = found[1]
+    store = DigestStore(tmp_path / "derived-unconfigured.sqlite3")
+    chat = _RecordingSender()
+    for day in (1, 2, 3):
+        now = DAY1 + timedelta(days=day - 1)
+        monkeypatch.setattr(
+            digest_module,
+            "_confirmed_findings",
+            lambda *_a, d=day: (found[d], {"host": "Host"}, {"host"}),
+        )
+        records = [_ok(name="ApplianceReport", at=now)]
+        if day == 2:
+            records.append(_unconfigured(name="Beszel", at=now))
+        deliver_daily_digest(
+            records,
+            now,
+            store,
+            chat_sender=chat,
+            email_sender=_RecordingSender(),
+        )
+    # Day 2 calls the finding over; its return on day 3 is a new episode,
+    # told again.
+    assert len(chat.sent) == 2
 
 
 def test_a_source_that_read_well_and_dropped_the_device_calls_its_finding_over(tmp_path: Path):
@@ -1667,37 +1847,6 @@ def test_a_source_that_read_well_and_dropped_the_device_calls_its_finding_over(t
     assert len(email.sent) == 2
 
 
-def test_a_close_that_arrives_after_the_lease_was_lost_changes_nothing(tmp_path: Path):
-    # A close is an outcome like any other: it changes a row only while it
-    # is still this worker's sending row of the same attempt. A worker that
-    # stalled past its lease cannot overwrite the uncertainty the expiry
-    # wrote; the row keeps its uncertainty and its markers.
-    store = DigestStore(tmp_path / "late-close.sqlite3")
-    day = DAY1.date()
-    outcome, record = store.prepare_delivery(
-        day=day,
-        channel="email",
-        items_json=encode_items([_storage_item().to_dict()]),
-        now=DAY1,
-        lease_seconds=60.0,
-    )
-    assert outcome.name == "SEND" and record is not None and record.attempts == 1
-    expired = store.expire_stale_deliveries(DAY1 + timedelta(seconds=120))
-    assert [row.state for row in expired] == [DeliveryState.UNCERTAIN]
-    assert (
-        store.close_delivery(
-            day=day,
-            channel="email",
-            now=DAY1,
-            note="closed without a send: nothing left to deliver",
-            attempts=1,
-        )
-        is None
-    )
-    row = store.list_deliveries(day)[0]
-    assert row.state is DeliveryState.UNCERTAIN
-
-
 def test_a_close_without_a_send_gives_its_attempt_back(tmp_path: Path):
     # A claim that closes without sending spent nothing: the attempt comes
     # back, so later items the very same day can still claim the row. With
@@ -1725,6 +1874,33 @@ def test_a_close_without_a_send_gives_its_attempt_back(tmp_path: Path):
         max_attempts=1,
     )
     assert outcome.name == "SEND" and record is not None and record.attempts == 1
+
+
+def test_an_ordinary_error_is_stored_exactly_as_reported(tmp_path: Path):
+    # The error washer only flattens whitespace and trims the length; ordinary
+    # text - a bare pipe, a letter, a colon - is not markup and comes back
+    # out of the record exactly as it went in.
+    store = DigestStore(tmp_path / "clean.sqlite3")
+    day = DAY1.date()
+    outcome, _ = store.prepare_delivery(
+        day=day,
+        channel="chat",
+        items_json=encode_items([_storage_item().to_dict()]),
+        now=DAY1,
+        lease_seconds=60.0,
+    )
+    assert outcome.name == "SEND"
+    store.mark_outcome(
+        day=day,
+        channel="chat",
+        state=DeliveryState.FAILED,
+        error="send failed | code 42: a|b|c",
+        now=DAY1 + timedelta(seconds=1),
+        attempts=1,
+    )
+    [row] = _delivery_rows(store, day)
+    assert row.state is DeliveryState.FAILED
+    assert row.last_error == "send failed | code 42: a|b|c"
 
 
 def test_the_record_holds_exactly_what_the_claim_will_send(tmp_path: Path):
