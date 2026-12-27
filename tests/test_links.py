@@ -32,6 +32,7 @@ from keep.page import inventory_page
 from keep.runner import Runner
 from keep.web import create_app
 from test_appliances import _freeze_now, _storage_observation
+from test_connectors import _connector_obs, _report
 from test_web import HEADERS, NOW, SECURITY_SCHEMA, TOKEN, obs, ok_record
 
 
@@ -878,3 +879,99 @@ def test_templates_refuse_without_an_allowlist_and_fallback_links_are_filtered_b
 
     unconfigured = Destinations()
     assert unconfigured.resolve("updates", _Obs()) == (None, _Obs.link)
+
+
+def _credentialed_notice_db(tmp_path: Path) -> Path:
+    """A notice store whose reviewed advisory link carries a password."""
+    path = tmp_path / "security.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(SECURITY_SCHEMA.read_text(encoding="ascii"))
+        db.execute(
+            "INSERT INTO products (id, name, version_scheme)"
+            " VALUES (1, 'managed-connector', 'dotted')"
+        )
+        db.execute(
+            """
+            INSERT INTO product_notices
+                (product_id, publisher, reference, min_safe_version, severity, action, link,
+                 revised_on)
+            VALUES (1, 'Connector Publisher', 'PUB-2026-004', '2.4.2', 'high',
+                    'Upgrade connector to 2.4.2 or later',
+                    'https://user:secret@unlisted.example.net/notices/PUB-2026-004',
+                    '2026-05-01')
+            """
+        )
+        db.commit()
+    return path
+
+
+def test_a_connector_advisory_link_passes_the_allowlist(tmp_path, monkeypatch):
+    # Ticket #109: a connector advisory's own link passes the gate too - with the
+    # reviewed-host list set, a credentialed link on an unlisted host is dropped
+    # from the finding and the advisories list, and shows on neither page.
+    _freeze_now(monkeypatch, NOW)
+    hit = _connector_obs(
+        "conn-advisory.example", _report(installed_build="2.4.1", enrollment_ref="ENR-GATE")
+    )
+    destinations = Destinations(allowed_hosts=frozenset({"console.example.com"}))
+    web = _app_client(
+        [ok_record(hit, name="ConnectorInventory")],
+        destinations=destinations,
+        security_db=_credentialed_notice_db(tmp_path),
+    )
+
+    device = web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]
+    [finding] = [item for item in device["findings"] if item["kind"] == "connector"]
+    assert finding["severity"] == "high"
+    assert finding["link"] is None
+    assert device["connector"]["advisories"][0]["link"] is None
+    assert "user:secret" not in web.get("/", headers=HEADERS).text
+
+
+def _row_with(html: str, needle: str) -> str:
+    """The one <li> row of the page that contains needle."""
+    at = html.index(needle)
+    return html[html.rfind("<li>", 0, at) : html.index("</li>", at) + len("</li>")]
+
+
+def test_graph_links_for_two_offline_sources_keep_each_sources_own_time():
+    # Ticket #109: two offline sources of one device behind one graph template -
+    # each reviewed link keeps its own reading's exact time, never the other's.
+    seen_a = NOW - timedelta(minutes=30, seconds=20)
+    seen_b = NOW - timedelta(minutes=30, seconds=50)
+    first = Observation(
+        source="Action1",
+        ref="TEST-REF-G2",
+        observed_at=NOW,
+        kind=Kind.COMPUTER,
+        name="TEST-TWIN3",
+        serial="TEST-SERIAL-0041",
+        online=False,
+        last_seen=seen_a,
+        link=None,
+    )
+    second = Observation(
+        source="UniFi",
+        ref="TEST-REF-G1",
+        observed_at=NOW,
+        kind=Kind.COMPUTER,
+        name="TEST-TWIN3",
+        serial="TEST-SERIAL-0041",
+        online=False,
+        last_seen=seen_b,
+        link=None,
+    )
+    destinations = Destinations(
+        graph_url="https://graphs.example.com/hosts/{ref}",
+        allowed_hosts=frozenset({"console.example.com", "graphs.example.com"}),
+    )
+    records = [ok_record(first, name="Action1"), ok_record(second, name="UniFi")]
+    html = _app_client(records, destinations=destinations).get("/", headers=HEADERS).text
+
+    # The action anchor sits after the <time> in its row, so pair them per row.
+    later_row = _row_with(html, 'href="https://graphs.example.com/hosts/TEST-REF-G2"')
+    earlier_row = _row_with(html, 'href="https://graphs.example.com/hosts/TEST-REF-G1"')
+    assert _time_marker(seen_a) in later_row
+    assert _time_marker(seen_b) not in later_row
+    assert _time_marker(seen_b) in earlier_row
+    assert _time_marker(seen_a) not in earlier_row
