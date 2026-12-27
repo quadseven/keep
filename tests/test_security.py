@@ -961,12 +961,16 @@ def test_a_notice_matches_each_affected_product_exactly_once(security_db):
 def test_a_duplicate_notice_row_for_one_product_is_refused(security_db):
     _seed_products(security_db, TWO_AFFECTED_PRODUCTS)
     with closing(sqlite3.connect(security_db)) as db:
-        with pytest.raises(sqlite3.IntegrityError):
+        # A complete duplicate row (all nine columns, new id) must fail on the
+        # UNIQUE (product_id, publisher, reference) identity, not slip in.
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed"):
             db.execute(
                 """
-                INSERT INTO product_notices (product_id, publisher, reference, min_safe_version,
-                                             severity, action, revised_on)
-                VALUES (1, 'TEST-VENDOR', 'TEST-ADV-1', '9.9.9', 'low', 'Duplicate', '2026-03-04')
+                INSERT INTO product_notices (id, product_id, publisher, reference,
+                                             min_safe_version, severity, action, link,
+                                             revised_on)
+                VALUES (7, 1, 'TEST-VENDOR', 'TEST-ADV-1', '9.9.9', 'low', 'Duplicate',
+                        'https://advisories.example.com/TEST-ADV-1', '2026-03-04')
                 """
             )
     assert _notice_rows(security_db)[0]["notices"][0]["severity"] == "high"
