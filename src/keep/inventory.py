@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from enum import IntEnum
 
 from keep.collectors.parse import mac
+from keep.connectors import ConnectorAssessment, ConnectorPolicyCatalog, assess_connector
 from keep.model import Kind, Observation, SourceRecord, SourceState
 
 
@@ -73,6 +74,8 @@ class Device:
     id: str = ""
     join_keys: tuple[JoinKey, ...] = ()
     join_conflicts: tuple[JoinConflict, ...] = ()
+    # Release-policy judgment of this device's connector build reports.
+    connector: ConnectorAssessment | None = None
 
     @property
     def worst(self) -> Severity:
@@ -147,7 +150,7 @@ def _merge_machine_ids(left: _MachineIds, right: _MachineIds) -> _MachineIds:
     return left
 
 
-_KEY_KIND_ORDER = {"serial": 0, "machine_id": 1, "mac": 2}
+_KEY_KIND_ORDER = {"serial": 0, "machine_id": 1, "enrollment_ref": 2, "mac": 3}
 type _AcceptedLink = tuple[str, str, int, int]
 type _RawConflict = tuple[str, str, str, int, int]
 
@@ -345,9 +348,13 @@ def _join(observations: list[Observation]) -> _JoinResult:
     ordered = sorted(observations, key=_observation_key)
     serials = [_norm_key(o.serial) for o in ordered]
     machine_ids = [_norm_key(o.machine_id) for o in ordered]
+    enrollments = [
+        _norm_key(o.connector.enrollment_ref) if o.connector is not None else None for o in ordered
+    ]
     groups = _Groups(serials, machine_ids)
     _join_single_key(serials, groups, key_kind="serial", check_machine_id=False)
     _join_single_key(machine_ids, groups, key_kind="machine_id", check_machine_id=True)
+    _join_single_key(enrollments, groups, key_kind="enrollment_ref", check_machine_id=True)
     quarantined = _join_macs(ordered, groups)
     buckets: dict[int, list[Observation]] = {}
     for index, observation in enumerate(ordered):
@@ -463,11 +470,31 @@ def _findings(observation: Observation, record: SourceRecord, now: datetime) -> 
     return found
 
 
+def _is_connector_inventory_only(observation: Observation) -> bool:
+    """True when the observation carries only a connector build report.
+
+    Such a reading has no update, vulnerability, online, or firmware signal,
+    so the generic per-kind gap questions do not apply to it.
+    """
+    return (
+        observation.connector is not None
+        and observation.online is None
+        and observation.firmware_pending is None
+        and observation.updates_critical is None
+        and observation.updates_other is None
+        and observation.vulns_critical is None
+        and observation.vulns_other is None
+        and observation.reboot_required is None
+    )
+
+
 def _gaps(observation: Observation, record: SourceRecord) -> list[str]:
     o = observation
     gaps: list[str] = []
     if record.state is not SourceState.OK:
         gaps.append(f"{o.source} reading is stale: {record.reason or 'not read'}")
+    if _is_connector_inventory_only(o):
+        return gaps
     if o.online is None:
         gaps.append(f"{o.source} did not report online state")
     if o.kind is Kind.COMPUTER:
@@ -636,6 +663,21 @@ def _attach_conflicts(
     return tuple(sorted(all_conflicts, key=_conflict_sort_key))
 
 
+_SEVERITY_BY_NAME = {
+    "low": Severity.LOW,
+    "medium": Severity.MEDIUM,
+    "high": Severity.HIGH,
+    "critical": Severity.CRITICAL,
+}
+
+
+def _to_findings(raw: list[tuple[str, str, str, str | None]]) -> list[Finding]:
+    return [
+        Finding(_SEVERITY_BY_NAME.get(severity, Severity.MEDIUM), kind, summary, link)
+        for severity, kind, summary, link in raw
+    ]
+
+
 def _device(
     group: list[Observation],
     by_source: dict[str, SourceRecord],
@@ -643,38 +685,43 @@ def _device(
     *,
     join_keys: tuple[JoinKey, ...] = (),
     quarantined_macs: frozenset[str] = frozenset(),
+    catalog: ConnectorPolicyCatalog | None = None,
 ) -> Device:
     if len(group) == 1:
-        observation = group[0]
-        findings = _findings(observation, by_source[observation.source], now)
-        if len(findings) > 1:
-            findings.sort(key=_finding_key)
-        return Device(
-            name=observation.name.strip() or observation.name,
-            kinds={observation.kind},
-            observations=group,
-            findings=findings,
-            gaps=_gaps(observation, by_source[observation.source]),
-            id=_device_id(group, quarantined_macs),
-            join_keys=join_keys,
-        )
-    ordered = sorted(group, key=_observation_key)
-    name = ordered[0].name.strip() or ordered[0].name
-    findings = []
-    gaps: list[str] = []
-    for observation in ordered:
-        findings.extend(_findings(observation, by_source[observation.source], now))
-        gaps.extend(_gaps(observation, by_source[observation.source]))
+        ordered = group
+        name = group[0].name.strip() or group[0].name
+        kinds = {group[0].kind}
+        record = by_source[group[0].source]
+        findings = _findings(group[0], record, now)
+        gaps = _gaps(group[0], record)
+    else:
+        ordered = sorted(group, key=_observation_key)
+        name = ordered[0].name.strip() or ordered[0].name
+        kinds = {o.kind for o in ordered}
+        findings = []
+        gaps = []
+        for observation in ordered:
+            record = by_source[observation.source]
+            findings.extend(_findings(observation, record, now))
+            gaps.extend(_gaps(observation, record))
+    connector, connector_findings, connector_gaps = assess_connector(
+        ordered, by_source, now, catalog
+    )
+    findings.extend(_to_findings(connector_findings))
+    for gap in connector_gaps:
+        if gap not in gaps:
+            gaps.append(gap)
     if len(findings) > 1:
         findings.sort(key=_finding_key)
     return Device(
         name=name,
-        kinds={o.kind for o in ordered},
+        kinds=kinds,
         observations=ordered,
         findings=findings,
         gaps=gaps,
         id=_device_id(ordered, quarantined_macs),
         join_keys=join_keys,
+        connector=connector,
     )
 
 
@@ -695,7 +742,12 @@ def _bucket(device: Device, view: View) -> list[Device]:
     return view.unknown if status == "unknown" else view.healthy
 
 
-def build(records: Iterable[SourceRecord], now: datetime) -> View:
+def build(
+    records: Iterable[SourceRecord],
+    now: datetime,
+    *,
+    catalog: ConnectorPolicyCatalog | None = None,
+) -> View:
     records = list(records)
     by_source = {record.name: record for record in records}
     observations = [o for record in records for o in record.observations]
@@ -709,6 +761,7 @@ def build(records: Iterable[SourceRecord], now: datetime) -> View:
             now,
             join_keys=join_result.join_keys_by_root.get(root, ()),
             quarantined_macs=join_result.quarantined_macs,
+            catalog=catalog,
         )
         devices_by_root[root] = device
         _bucket(device, view).append(device)

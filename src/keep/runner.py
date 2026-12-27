@@ -21,7 +21,15 @@ import psycopg
 
 from keep.collectors import Collector
 from keep.episodes import advance
-from keep.model import Kind, Observation, SourceError, SourceFailure, SourceRecord, SourceState
+from keep.model import (
+    ConnectorBuildReport,
+    Kind,
+    Observation,
+    SourceError,
+    SourceFailure,
+    SourceRecord,
+    SourceState,
+)
 
 if TYPE_CHECKING:
     from keep.storage import ReadingStore
@@ -86,8 +94,36 @@ def _parse_macs(value: Any) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _serialize_observation(obs: Observation) -> dict[str, Any]:
+def _serialize_connector(report: ConnectorBuildReport | None) -> dict[str, Any] | None:
+    if report is None:
+        return None
     return {
+        "product": report.product,
+        "enrollment_ref": report.enrollment_ref,
+        "installed_build": report.installed_build,
+        "controller_release": report.controller_release,
+        "latest_downloadable_build": report.latest_downloadable_build,
+        "reported_at": _format_dt(report.reported_at),
+    }
+
+
+def _deserialize_connector(raw: Any) -> ConnectorBuildReport | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("connector must be an object or null")
+    return ConnectorBuildReport(
+        product=_req_str(raw, "product"),
+        enrollment_ref=_opt_str(raw, "enrollment_ref"),
+        installed_build=_opt_str(raw, "installed_build"),
+        controller_release=_opt_str(raw, "controller_release"),
+        latest_downloadable_build=_opt_str(raw, "latest_downloadable_build"),
+        reported_at=_parse_dt(raw.get("reported_at"), required=False),
+    )
+
+
+def _serialize_observation(obs: Observation) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "source": obs.source,
         "ref": obs.ref,
         "observed_at": obs.observed_at.isoformat(),
@@ -111,6 +147,9 @@ def _serialize_observation(obs: Observation) -> dict[str, Any]:
         "parent_name": obs.parent_name,
         "link": obs.link,
     }
+    if obs.connector is not None:
+        payload["connector"] = _serialize_connector(obs.connector)
+    return payload
 
 
 def _deserialize_observation(raw: Any, expected_source: str) -> Observation:
@@ -146,6 +185,7 @@ def _deserialize_observation(raw: Any, expected_source: str) -> Observation:
         parent_ref=_opt_str(raw, "parent_ref"),
         parent_name=_opt_str(raw, "parent_name"),
         link=_opt_str(raw, "link"),
+        connector=_deserialize_connector(raw.get("connector")),
     )
 
 
