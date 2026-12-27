@@ -16,8 +16,10 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from keep import api, security
+from keep.appliances import appliance_valid_until
 from keep.collectors import Collector
 from keep.collectors.action1 import Action1Collector
+from keep.collectors.appliance import ApplianceReportCollector
 from keep.collectors.beszel import BeszelCollector
 from keep.collectors.kubernetes import KubernetesCollector
 from keep.collectors.protection import LocalProtectionCollector
@@ -105,6 +107,12 @@ def _view_valid_until(
     return min(candidates, default=None)
 
 
+def _earliest_deadline(*deadlines: datetime | None) -> datetime | None:
+    """The soonest of several evidence deadlines; None when none applies."""
+    live = [deadline for deadline in deadlines if deadline is not None]
+    return min(live) if live else None
+
+
 class _InventoryCache:
     """Caches the built inventory View and security device index per Runner generation."""
 
@@ -158,11 +166,14 @@ class _InventoryCache:
                 return self._view
             view = _build_view(records, now, self._lifecycle)
             assessment_until = protection_valid_until(records, now)
+            evidence_until = _earliest_deadline(
+                assessment_until, appliance_valid_until(records, now)
+            )
             self._store_view_locked(
                 generation,
                 view,
-                _view_valid_until(records, now, assessment_until),
-                assessment_until,
+                _view_valid_until(records, now, evidence_until),
+                evidence_until,
                 now,
             )
             return view
@@ -179,13 +190,16 @@ class _InventoryCache:
                     return self._device_index
             view = _build_view(records, now, self._lifecycle)
             assessment_until = protection_valid_until(records, now)
-            valid_until = _view_valid_until(records, now, assessment_until)
+            evidence_until = _earliest_deadline(
+                assessment_until, appliance_valid_until(records, now)
+            )
+            valid_until = _view_valid_until(records, now, evidence_until)
             index = security.index_devices(view)
             if self._is_newer_generation(generation) or generation == self._generation:
                 self._generation = generation
                 self._view = view
                 self._valid_until = valid_until
-                self._assessment_valid_until = assessment_until
+                self._assessment_valid_until = evidence_until
                 self._device_index = index
             return index
 
@@ -409,6 +423,11 @@ def collectors_from_env() -> list[Collector]:
             env("KEEP_PROTECTION_REPORT_URL"),
             env("KEEP_PROTECTION_REPORT_TOKEN"),
             env("KEEP_PROTECTION_CERT_PEM"),
+        ),
+        ApplianceReportCollector(
+            env("KEEP_APPLIANCE_REPORT_URL"),
+            env("KEEP_APPLIANCE_REPORT_TOKEN"),
+            env("KEEP_APPLIANCE_CERT_PEM"),
         ),
     ]
 
