@@ -10,6 +10,7 @@ when the caller proved the whole device confirmed.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from collections.abc import Iterable
 from contextlib import closing
@@ -17,6 +18,8 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
+
+log = logging.getLogger("keep.digest_store")
 
 MAX_ERROR_LENGTH = 120
 DEFAULT_LEASE_SECONDS = 300.0
@@ -41,7 +44,7 @@ CREATE TABLE IF NOT EXISTS digest_finding_state (
 CREATE TABLE IF NOT EXISTS digest_delivery (
     day TEXT NOT NULL,
     channel TEXT NOT NULL CHECK (channel IN ('chat', 'email')),
-    state TEXT NOT NULL CHECK (state IN ('sending', 'sent', 'failed', 'uncertain')),
+    state TEXT NOT NULL CHECK (state IN ('sending', 'sent', 'failed', 'uncertain', 'closed')),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     items_json TEXT NOT NULL,
     last_error TEXT,
@@ -57,6 +60,7 @@ class DeliveryState(StrEnum):
     SENT = "sent"
     FAILED = "failed"
     UNCERTAIN = "uncertain"
+    CLOSED = "closed"
 
 
 class ClaimOutcome(StrEnum):
@@ -65,6 +69,7 @@ class ClaimOutcome(StrEnum):
     IN_PROGRESS = "in_progress"
     UNCERTAIN = "uncertain"
     EXHAUSTED = "exhausted"
+    SETTLED = "settled"
 
 
 @dataclass(frozen=True)
@@ -132,6 +137,85 @@ def _row_to_delivery(row: sqlite3.Row) -> DeliveryRecord:
         lease_until=_parse_dt(row["lease_until"]),
         updated_at=datetime.fromisoformat(row["updated_at"]),
     )
+
+
+def _advance_reported(
+    db: sqlite3.Connection,
+    channel: str,
+    reported: Iterable[tuple[str, str, int, int]],
+    now_str: str,
+) -> None:
+    """Advance per-channel reported markers inside the caller's transaction.
+
+    Chat stores the episode and the highest severity reported for it, so an
+    escalation above what was reported re-reports while anything at or below
+    stays quiet. Email stores the episode it last reported."""
+    for subject_id, finding_key, episode, severity in reported:
+        if channel == "chat":
+            db.execute(
+                """
+                UPDATE digest_finding_state
+                SET chat_reported_episode = CASE
+                        WHEN ? > chat_reported_episode THEN ?
+                        ELSE chat_reported_episode END,
+                    chat_reported_severity = CASE
+                        WHEN ? > chat_reported_episode THEN ?
+                        WHEN ? = chat_reported_episode
+                             AND ? > chat_reported_severity THEN ?
+                        ELSE chat_reported_severity END,
+                    updated_at = ?
+                WHERE subject_id = ? AND finding_key = ?
+                """,
+                (
+                    episode,
+                    episode,
+                    episode,
+                    severity,
+                    episode,
+                    severity,
+                    severity,
+                    now_str,
+                    subject_id,
+                    finding_key,
+                ),
+            )
+        else:
+            db.execute(
+                """
+                UPDATE digest_finding_state
+                SET email_reported_episode = CASE
+                        WHEN ? > email_reported_episode THEN ?
+                        ELSE email_reported_episode END,
+                    updated_at = ?
+                WHERE subject_id = ? AND finding_key = ?
+                """,
+                (episode, episode, now_str, subject_id, finding_key),
+            )
+
+
+def _reported_tuples(items_json: str | None) -> list[tuple[str, str, int, int]]:
+    """The (subject, finding, episode, severity) transitions a record carried."""
+    if not items_json:
+        return []
+    try:
+        raw_items = decode_items(items_json)
+    except ValueError:
+        log.warning("digest_delivery_items_unreadable")
+        return []
+    tuples: list[tuple[str, str, int, int]] = []
+    for raw in raw_items:
+        try:
+            tuples.append(
+                (
+                    str(raw["subject_id"]),
+                    str(raw["finding_key"]),
+                    int(raw["episode"]),
+                    int(raw["severity_rank"]),
+                )
+            )
+        except (KeyError, TypeError, ValueError):
+            log.warning("digest_delivery_item_unreadable")
+    return tuples
 
 
 class DigestStore:
@@ -254,6 +338,13 @@ class DigestStore:
                 ).fetchall()
                 expired: list[DeliveryRecord] = []
                 for row in rows:
+                    # The send may have reached the peer: quiet what it carried.
+                    _advance_reported(
+                        db,
+                        row["channel"],
+                        _reported_tuples(row["items_json"]),
+                        now_str,
+                    )
                     db.execute(
                         """
                         UPDATE digest_delivery
@@ -314,8 +405,16 @@ class DigestStore:
             return ClaimOutcome.ALREADY_SENT, record
         if record.state is DeliveryState.UNCERTAIN:
             return ClaimOutcome.UNCERTAIN, record
+        if record.state is DeliveryState.CLOSED:
+            return ClaimOutcome.SETTLED, record
         if record.state is DeliveryState.SENDING:
             if record.lease_until is not None and record.lease_until <= now:
+                _advance_reported(
+                    db,
+                    channel,
+                    _reported_tuples(record.items_json),
+                    now_str,
+                )
                 db.execute(
                     """
                     UPDATE digest_delivery
@@ -432,47 +531,7 @@ class DigestStore:
                     """,
                     (now_str, day_str, channel),
                 )
-                for subject_id, finding_key, episode, severity in reported:
-                    if channel == "chat":
-                        db.execute(
-                            """
-                            UPDATE digest_finding_state
-                            SET chat_reported_episode = CASE
-                                    WHEN ? > chat_reported_episode THEN ?
-                                    ELSE chat_reported_episode END,
-                                chat_reported_severity = CASE
-                                    WHEN ? > chat_reported_episode THEN ?
-                                    WHEN ? = chat_reported_episode
-                                         AND ? > chat_reported_severity THEN ?
-                                    ELSE chat_reported_severity END,
-                                updated_at = ?
-                            WHERE subject_id = ? AND finding_key = ?
-                            """,
-                            (
-                                episode,
-                                episode,
-                                episode,
-                                severity,
-                                episode,
-                                severity,
-                                severity,
-                                now_str,
-                                subject_id,
-                                finding_key,
-                            ),
-                        )
-                    else:
-                        db.execute(
-                            """
-                            UPDATE digest_finding_state
-                            SET email_reported_episode = CASE
-                                    WHEN ? > email_reported_episode THEN ?
-                                    ELSE email_reported_episode END,
-                                updated_at = ?
-                            WHERE subject_id = ? AND finding_key = ?
-                            """,
-                            (episode, episode, now_str, subject_id, finding_key),
-                        )
+                _advance_reported(db, channel, reported, now_str)
                 row = db.execute(
                     "SELECT * FROM digest_delivery WHERE day = ? AND channel = ?",
                     (day_str, channel),
@@ -491,10 +550,66 @@ class DigestStore:
         state: DeliveryState,
         error: str | None,
         now: datetime,
+        items_json: str | None = None,
     ) -> DeliveryRecord:
-        """Record a confirmed failure or uncertain outcome for a delivery."""
+        """Record a confirmed failure or uncertain outcome for a delivery.
+
+        An uncertain outcome also advances this channel's reported markers for
+        the items it carried: the peer may have taken the message, so what it
+        said stays quiet while the uncertainty itself keeps being surfaced.
+        ``items_json`` replaces the stored items when the attempt sent fresh
+        ones."""
         if state not in (DeliveryState.FAILED, DeliveryState.UNCERTAIN):
             raise ValueError(f"unsupported failure state: {state}")
+        day_str = day.isoformat()
+        now_str = _iso(now)
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                row = db.execute(
+                    "SELECT * FROM digest_delivery WHERE day = ? AND channel = ?",
+                    (day_str, channel),
+                ).fetchone()
+                if row is None:
+                    raise ValueError(f"no delivery record for {day_str} {channel}")
+                carried = items_json if items_json is not None else row["items_json"]
+                db.execute(
+                    """
+                    UPDATE digest_delivery
+                    SET state = ?, last_error = ?, items_json = ?,
+                        lease_until = NULL, updated_at = ?
+                    WHERE day = ? AND channel = ?
+                    """,
+                    (
+                        state.value,
+                        _clean_error(error),
+                        carried,
+                        now_str,
+                        day_str,
+                        channel,
+                    ),
+                )
+                if state is DeliveryState.UNCERTAIN:
+                    _advance_reported(db, channel, _reported_tuples(carried), now_str)
+                updated = db.execute(
+                    "SELECT * FROM digest_delivery WHERE day = ? AND channel = ?",
+                    (day_str, channel),
+                ).fetchone()
+                db.execute("COMMIT")
+                return _row_to_delivery(updated)
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+    def close_delivery(
+        self,
+        *,
+        day: date,
+        channel: str,
+        now: datetime,
+        note: str,
+    ) -> DeliveryRecord:
+        """Settle a delivery without a send: nothing left is true to deliver."""
         day_str = day.isoformat()
         now_str = _iso(now)
         with closing(self._connect()) as db:
@@ -503,10 +618,10 @@ class DigestStore:
                 db.execute(
                     """
                     UPDATE digest_delivery
-                    SET state = ?, last_error = ?, lease_until = NULL, updated_at = ?
+                    SET state = 'closed', last_error = ?, lease_until = NULL, updated_at = ?
                     WHERE day = ? AND channel = ?
                     """,
-                    (state.value, _clean_error(error), now_str, day_str, channel),
+                    (_clean_error(note), now_str, day_str, channel),
                 )
                 row = db.execute(
                     "SELECT * FROM digest_delivery WHERE day = ? AND channel = ?",
@@ -529,12 +644,16 @@ class DigestStore:
                 ).fetchall()
             return [_row_to_delivery(row) for row in rows]
 
-    def list_uncertain_deliveries(self) -> list[DeliveryRecord]:
+    def list_deliveries_in_state(self, state: DeliveryState) -> list[DeliveryRecord]:
         with closing(self._connect()) as db:
             rows = db.execute(
-                "SELECT * FROM digest_delivery WHERE state = 'uncertain' ORDER BY day, channel"
+                "SELECT * FROM digest_delivery WHERE state = ? ORDER BY day, channel",
+                (state.value,),
             ).fetchall()
             return [_row_to_delivery(row) for row in rows]
+
+    def list_uncertain_deliveries(self) -> list[DeliveryRecord]:
+        return self.list_deliveries_in_state(DeliveryState.UNCERTAIN)
 
     def list_finding_states(self) -> list[FindingState]:
         with closing(self._connect()) as db:
@@ -544,7 +663,11 @@ class DigestStore:
             return [_row_to_finding_state(row) for row in rows]
 
     def prune_deliveries(self, today: date, *, keep_days: int = DEFAULT_RETENTION_DAYS) -> int:
-        """Prune finalized delivery records older than keep_days; keep uncertain records."""
+        """Prune delivery records older than keep_days, whatever their state.
+
+        Uncertainty keeps surfacing only within the retention window; what it
+        said already went into the finding state's reported markers, so an
+        aged-out uncertain record can never turn into a blind resend."""
         cutoff = (today - timedelta(days=keep_days)).isoformat()
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -552,7 +675,7 @@ class DigestStore:
                 cur = db.execute(
                     """
                     DELETE FROM digest_delivery
-                    WHERE day < ? AND state IN ('sent', 'failed')
+                    WHERE day < ?
                     """,
                     (cutoff,),
                 )

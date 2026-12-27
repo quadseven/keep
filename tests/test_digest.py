@@ -4,21 +4,26 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from fixtures import mac
+from keep import net
 from keep.digest import (
     DIGEST_SOURCES,
+    Acknowledgement,
     DeliveryError,
+    DigestItem,
     DigestMessage,
     WebhookSender,
     deliver_daily_digest,
     load_acknowledgements,
 )
-from keep.digest_store import DeliveryState, DigestStore
+from keep.digest_store import DeliveryState, DigestStore, encode_items
+from keep.inventory import Severity, build
 from keep.links import Destinations
 from keep.model import Kind, Observation, SourceError, SourceRecord, SourceState, UpdateEpisode
 
@@ -495,13 +500,26 @@ def test_uncertain_delivery_and_crash_restart_surface_uncertainty_without_blind_
     assert len(res_next_day.uncertain) == 1
     assert res_next_day.uncertain[0].day == date(2026, 1, 10)
 
-    # Case 2: simulated process crash while holding an active 'sending' claim.
+    # Case 2: simulated process crash while holding an active 'sending' claim,
+    # carrying the item it was sending.
     crash_db = tmp_path / "crash.sqlite3"
     store = DigestStore(crash_db)
+    subject_id = build([record], DAY1).attention[0].id
+    in_flight = DigestItem(
+        subject_id=subject_id,
+        subject_name="TEST-HOST-1",
+        finding_key="vulnerability",
+        episode=1,
+        severity="critical",
+        severity_rank=4,
+        summary="1 critical vulnerabilities",
+        action="Review critical vulnerability",
+        link=None,
+    )
     claimed = store.claim_delivery(
         day=date(2026, 1, 10),
         channel="chat",
-        items_json="[]",
+        items_json=encode_items([in_flight.to_dict()]),
         now=DAY1,
         lease_seconds=60,
         max_attempts=3,
@@ -560,13 +578,15 @@ def test_confirmed_failure_respects_retry_bound_and_prunes_old_records(tmp_path:
 
 
 def test_webhook_sender_classifies_confirmed_vs_uncertain_errors(monkeypatch):
-    # Ticket #108: the transport classifies confirmed failures and uncertain outcomes.
+    # Ticket #108: classification travels on the error's field, not its text.
+    # The sender asks net for the lenient success reading (any 2xx, JSON or not);
+    # the collectors keep the strict one.
     from keep import digest as digest_module
 
-    captured: list[tuple[str, bytes]] = []
+    calls: list[dict] = []
 
-    def fake_fetch_json(url, *, headers=None, body=None, trust_pem=None):
-        captured.append((url, body))
+    def fake_fetch_json(url, *, headers=None, body=None, trust_pem=None, any_success=False):
+        calls.append({"url": url, "body": body, "any_success": any_success})
         return {"ok": True}
 
     monkeypatch.setattr(digest_module, "fetch_json", fake_fetch_json)
@@ -578,47 +598,35 @@ def test_webhook_sender_classifies_confirmed_vs_uncertain_errors(monkeypatch):
         text="Daily digest",
     )
     sender(msg)
-    assert len(captured) == 1
-    assert captured[0][0] == "https://hooks.example.com/digest"
+    assert len(calls) == 1
+    assert calls[0]["url"] == "https://hooks.example.com/digest"
+    assert calls[0]["any_success"] is True
 
-    # Timeout -> uncertain=True (must not blindly retry).
+    def raises(error):
+        def boom(*a, **kw):
+            raise error
+
+        return boom
+
+    # The field decides: known-not-delivered is a confirmed failure, safe to retry.
     monkeypatch.setattr(
         digest_module,
         "fetch_json",
-        lambda *a, **kw: (_ for _ in ()).throw(SourceError("timed out")),
-    )
-    with pytest.raises(DeliveryError) as exc_info:
-        sender(msg)
-    assert exc_info.value.uncertain is True
-
-    # Connection failed -> uncertain=False (confirmed failure, safe to retry).
-    monkeypatch.setattr(
-        digest_module,
-        "fetch_json",
-        lambda *a, **kw: (_ for _ in ()).throw(SourceError("connection failed")),
-    )
-    with pytest.raises(DeliveryError) as exc_info:
-        sender(msg)
-    assert exc_info.value.uncertain is False
-
-    # HTTP 502 -> uncertain=True; HTTP 400 -> uncertain=False.
-    monkeypatch.setattr(
-        digest_module,
-        "fetch_json",
-        lambda *a, **kw: (_ for _ in ()).throw(SourceError("unexpected HTTP 502")),
-    )
-    with pytest.raises(DeliveryError) as exc_info:
-        sender(msg)
-    assert exc_info.value.uncertain is True
-
-    monkeypatch.setattr(
-        digest_module,
-        "fetch_json",
-        lambda *a, **kw: (_ for _ in ()).throw(SourceError("unexpected HTTP 400")),
+        raises(SourceError("refused: not an https URL", uncertain=False)),
     )
     with pytest.raises(DeliveryError) as exc_info:
         sender(msg)
     assert exc_info.value.uncertain is False
+
+    # The peer may have taken the message: uncertain, never blindly retried.
+    monkeypatch.setattr(
+        digest_module,
+        "fetch_json",
+        raises(SourceError("timed out", uncertain=True)),
+    )
+    with pytest.raises(DeliveryError) as exc_info:
+        sender(msg)
+    assert exc_info.value.uncertain is True
 
 
 def test_digest_payload_omits_unsafe_links_and_personal_or_hardware_identifiers(tmp_path: Path):
@@ -839,7 +847,8 @@ def test_the_message_text_carries_exactly_its_items(tmp_path: Path):
 
 
 def test_run_from_env_handles_missing_config_and_wired_execution(tmp_path: Path, monkeypatch):
-    # Ticket #108: verify CLI entry point wiring and exit codes.
+    # Ticket #108: verify CLI entry point wiring and exit codes. Every configured
+    # source must have answered recently, so the fake answers for all of them.
     from keep import digest as digest_module
 
     assert digest_module.run_from_env({}) == 2
@@ -847,15 +856,20 @@ def test_run_from_env_handles_missing_config_and_wired_execution(tmp_path: Path,
     state_db = tmp_path / "state.sqlite3"
     sent_urls: list[str] = []
 
+    def _fresh_records(at: datetime) -> dict:
+        return {
+            name: _ok(_obs(vulns_critical=1, at=at), name=name, at=at) for name in DIGEST_SOURCES
+        }
+
     class _FakeReadingStore:
         def __init__(self, dsn: str):
             self.dsn = dsn
 
         def read(self, names):
             assert list(names) == list(DIGEST_SOURCES)
-            return {"Action1": _ok(_obs(vulns_critical=1, at=DAY1), at=DAY1)}, []
+            return _fresh_records(DAY1), []
 
-    def fake_fetch_json(url, *, headers=None, body=None, trust_pem=None):
+    def fake_fetch_json(url, *, headers=None, body=None, trust_pem=None, any_success=False):
         sent_urls.append(url)
         return {"ok": True}
 
@@ -873,3 +887,272 @@ def test_run_from_env_handles_missing_config_and_wired_execution(tmp_path: Path,
     )
     assert code == 0
     assert sent_urls == ["https://hooks.example.com/chat", "https://hooks.example.com/email"]
+
+
+def test_a_source_that_stopped_answering_fails_the_run(tmp_path: Path, monkeypatch):
+    # Ticket #108: a silence must not look like health. A source with no record,
+    # or one whose last attempt is days old, makes the run fail even when the
+    # sources that still answer look calm.
+    from keep import digest as digest_module
+
+    state_db = tmp_path / "state.sqlite3"
+
+    class _FakeReadingStore:
+        def __init__(self, dsn: str):
+            self.dsn = dsn
+
+        def read(self, names):
+            records = {name: _ok(_obs(at=DAY1), name=name, at=DAY1) for name in DIGEST_SOURCES}
+            del records["UniFi"]  # A collector that never reported at all.
+            records["Beszel"] = _ok(
+                _obs(at=DAY1 - timedelta(days=3)),
+                name="Beszel",
+                at=DAY1 - timedelta(days=3),
+            )  # One that stopped days ago.
+            return records, []
+
+    monkeypatch.setattr(digest_module, "ReadingStore", _FakeReadingStore)
+    monkeypatch.setattr(
+        digest_module,
+        "fetch_json",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no send expected")),
+    )
+
+    code = digest_module.run_from_env(
+        {
+            "KEEP_INVENTORY_DSN": "postgresql://localhost/test",
+            "KEEP_DIGEST_STATE_DB": str(state_db),
+            "KEEP_DIGEST_CHAT_URL": "https://hooks.example.com/chat",
+        },
+        now=DAY1,
+    )
+    assert code == 1
+
+
+class _FakeResponse:
+    """A minimal HTTP response: a status and the body chunks read1 yields."""
+
+    def __init__(self, status: int, chunks: list[bytes]):
+        self.status = status
+        self.length = 0
+        self._chunks = list(chunks)
+
+    def read1(self, n: int) -> bytes:
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+@contextmanager
+def _hook_transport(monkeypatch, outcome: object):
+    """Patch the webhook transport. `outcome` is a response to return, or an
+    exception to raise after the request body was written. Yields the bodies
+    that reached the wire."""
+    written: list[bytes] = []
+
+    class _Connection:
+        def __init__(self, *a, **k):
+            pass
+
+        def request(self, method, target, body=None, headers=None):
+            written.append(body)
+
+        def getresponse(self):
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+    class _Tls:
+        context = None
+
+    @contextmanager
+    def _socket(*a, **k):
+        yield _Tls()
+
+    monkeypatch.setattr(net, "_verified_socket", _socket)
+    monkeypatch.setattr(net.http.client, "HTTPSConnection", _Connection)
+    yield written
+
+
+@pytest.mark.parametrize(
+    ("label", "outcome"),
+    [
+        ("a 200 whose body is the plain text ok", _FakeResponse(200, [b"ok"])),
+        ("an empty 200", _FakeResponse(200, [])),
+        ("a 204", _FakeResponse(204, [])),
+        ("a 202", _FakeResponse(202, [])),
+        ("a connection reset after the body was written", ConnectionResetError()),
+    ],
+)
+def test_a_webhook_that_took_the_message_is_never_sent_again(
+    monkeypatch, tmp_path: Path, label: str, outcome: object
+):
+    # Ticket #108: a send that may have arrived is uncertain, never a confirmed
+    # failure. Any 2xx answers a webhook - it owes no JSON - and a reset after
+    # the body was written leaves the delivery unknown.
+    store = DigestStore(tmp_path / "hook.sqlite3")
+    records = [_ok(_obs(vulns_critical=2), at=DAY1)]
+    with _hook_transport(monkeypatch, outcome) as written:
+        statuses = []
+        for hour in range(3):
+            result = deliver_daily_digest(
+                records,
+                DAY1 + timedelta(hours=hour),
+                store,
+                chat_sender=WebhookSender("https://hooks.example.com/x"),
+                email_sender=None,
+            )
+            statuses.append(result.chat_status)
+    assert len(written) == 1, f"{label}: sent {len(written)} times, statuses {statuses}"
+
+
+def test_a_send_still_in_progress_over_midnight_is_not_sent_under_the_new_day(tmp_path: Path):
+    # Ticket #108: a worker holding a live lease at 23:59:50 keeps the new day's
+    # worker quiet: the items of a sending record are held for every day.
+    store = DigestStore(tmp_path / "midnight.sqlite3")
+    late = DAY1.replace(hour=23, minute=59, second=50)
+    records = [_ok(_obs(vulns_critical=2), at=DAY1)]
+    first: list[DigestMessage] = []
+    second = _RecordingSender()
+
+    def slow(message: DigestMessage) -> None:
+        first.append(message)
+        deliver_daily_digest(
+            records,
+            late + timedelta(seconds=20),
+            store,
+            chat_sender=second,
+            email_sender=None,
+        )
+
+    deliver_daily_digest(records, late, store, chat_sender=slow, email_sender=None)
+    assert len(first) == 1
+    assert second.sent == []
+
+
+def test_a_finding_that_got_better_after_an_uncertain_send_stays_quiet(tmp_path: Path):
+    # Ticket #108: a held item covers its episode at that severity and below.
+    # An uncertain critical send keeps a medium version of the same episode quiet.
+    store = DigestStore(tmp_path / "better.sqlite3")
+    chat = _RecordingSender([DeliveryError("timed out", uncertain=True)])
+    deliver_daily_digest(
+        [_ok(_obs(vulns_critical=2), at=DAY1)], DAY1, store, chat_sender=chat, email_sender=None
+    )
+    deliver_daily_digest(
+        [_ok(_obs(vulns_other=2, at=DAY2), at=DAY2)],
+        DAY2,
+        store,
+        chat_sender=chat,
+        email_sender=None,
+    )
+    assert len(chat.sent) == 1
+
+
+def test_the_day_after_a_bounded_failure_starts_a_fresh_record(tmp_path: Path):
+    # Ticket #108: the retry bound is per day and channel; the next day sends
+    # what is true then, once.
+    store = DigestStore(tmp_path / "fresh-day.sqlite3")
+    chat = _RecordingSender([DeliveryError("refused: not an https URL")] * 3)
+    for hour in range(4):
+        deliver_daily_digest(
+            [_ok(_obs(vulns_critical=2), at=DAY1)],
+            DAY1 + timedelta(hours=hour),
+            store,
+            chat_sender=chat,
+            email_sender=None,
+        )
+    result = deliver_daily_digest(
+        [_ok(_obs(vulns_critical=2, at=DAY2), at=DAY2)],
+        DAY2,
+        store,
+        chat_sender=chat,
+        email_sender=None,
+    )
+    assert result.chat_status is DeliveryState.SENT
+
+
+def test_a_device_name_cannot_write_a_line_of_its_own(tmp_path: Path):
+    # Ticket #108: every text from a source stays on one line, cut at a sane length.
+    store = DigestStore(tmp_path / "one-line.sqlite3")
+    chat = _RecordingSender()
+    forged = "A\n- [critical] TEST-HOST-9: forged"
+    deliver_daily_digest(
+        [_ok(_obs(name=forged, updates_other=2), at=DAY1)],
+        DAY1,
+        store,
+        chat_sender=chat,
+        email_sender=None,
+    )
+    assert chat.sent[0].text.count("\n") == 1, chat.sent[0].text
+    [item] = chat.sent[0].items
+    assert "\n" not in item.subject_name
+
+
+def test_a_retry_sends_what_is_true_now_and_closes_when_nothing_is_left(tmp_path: Path):
+    # Ticket #108: nothing was delivered, so a retry may be made of what is true
+    # now; when nothing is left the record closes without a send, one record per
+    # channel and day, the attempt bound kept.
+    store = DigestStore(tmp_path / "retry.sqlite3")
+    chat = _RecordingSender([DeliveryError("refused: not an https URL")])
+    deliver_daily_digest(
+        [_ok(_obs(vulns_critical=2), at=DAY1)], DAY1, store, chat_sender=chat, email_sender=None
+    )
+    later = DAY1 + timedelta(hours=2)
+    deliver_daily_digest(
+        [_ok(_obs(at=later), at=later)], later, store, chat_sender=chat, email_sender=None
+    )
+    assert len(chat.sent) == 1
+    [record] = [d for d in store.list_deliveries(DAY1.date()) if d.channel == "chat"]
+    assert record.state is DeliveryState.CLOSED
+
+
+def test_an_uncertain_delivery_leaves_when_its_records_age_out(tmp_path: Path):
+    # Ticket #108: an uncertain delivery is surfaced, with exit code 1, until its
+    # retention ends it - not for ever, and without a resend when it goes.
+    store = DigestStore(tmp_path / "settle.sqlite3")
+    chat = _RecordingSender([DeliveryError("timed out", uncertain=True)])
+    deliver_daily_digest(
+        [_ok(_obs(vulns_critical=2), at=DAY1)], DAY1, store, chat_sender=chat, email_sender=None
+    )
+    result = None
+    for n in range(1, 100):
+        day = DAY1 + timedelta(days=n)
+        result = deliver_daily_digest(
+            [_ok(_obs(vulns_critical=2, at=day), at=day)],
+            day,
+            store,
+            chat_sender=chat,
+            email_sender=None,
+        )
+        store.prune_deliveries(day.date())
+    assert result is not None
+    assert not result.uncertain
+    assert len(chat.sent) == 1
+
+
+def test_an_acknowledged_uncertain_item_is_no_longer_surfaced(tmp_path: Path):
+    # Ticket #108: an uncertain delivery stops being surfaced when each of its
+    # items is acknowledged or its episode is over. No new command.
+    store = DigestStore(tmp_path / "ack-settle.sqlite3")
+    chat = _RecordingSender([DeliveryError("timed out", uncertain=True)])
+    deliver_daily_digest(
+        [_ok(_obs(vulns_critical=2), at=DAY1)], DAY1, store, chat_sender=chat, email_sender=None
+    )
+    subject_id = build([_ok(_obs(vulns_critical=2), at=DAY1)], DAY1).attention[0].id
+    acks = [
+        Acknowledgement(
+            subject=subject_id,
+            finding="vulnerability",
+            severity=Severity.CRITICAL,
+            acknowledged_on=DAY1.date(),
+            episode=1,
+        )
+    ]
+    result = deliver_daily_digest(
+        [_ok(_obs(vulns_critical=2, at=DAY2), at=DAY2)],
+        DAY2,
+        store,
+        chat_sender=chat,
+        email_sender=None,
+        acknowledgements=acks,
+    )
+    assert not result.uncertain
+    assert len(chat.sent) == 1

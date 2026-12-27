@@ -574,3 +574,73 @@ def test_fetch_json_times_out_cleanly_when_expire_shutdown_raises_oserror(monkey
 
     assert caught.value.reason == "timed out"
     assert thread_errors == []
+
+
+@pytest.mark.parametrize(
+    "status,taken",
+    [
+        (301, False),
+        (400, False),
+        (403, False),
+        (408, True),
+        (500, True),
+        (503, True),
+    ],
+)
+def test_an_answer_says_whether_the_peer_may_have_taken_the_message(status, taken):
+    # A refused or redirected answer is known not to have been taken, except a
+    # 408 (the peer may still act on what arrived) and the 5xx family.
+    server = Server(http(status, b"no"))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=server.pem)
+    finally:
+        server.close()
+    assert caught.value.uncertain is taken
+
+
+def test_a_failed_handshake_is_known_not_taken():
+    server = Server(http(200, b"{}"))
+    other = Server(http(200, b"{}"), cert="other")
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=other.pem)
+    finally:
+        other.close()
+        server.thread.join(2)
+        server.listener.close()
+    assert caught.value.reason == "TLS error"
+    assert caught.value.uncertain is False
+
+
+def test_a_sender_gets_any_2xx_with_whatever_body_arrives():
+    # A webhook owes no JSON: the lenient reading accepts every 2xx and
+    # hands back what came, parsed when it parses.
+    empty = Server(http(204, b""))
+    try:
+        assert fetch_json(empty.url, trust_pem=empty.pem, any_success=True) is None
+    finally:
+        empty.close()
+    plain = Server(http(202, b"ok"))
+    try:
+        assert fetch_json(plain.url, trust_pem=plain.pem, any_success=True) == "ok"
+    finally:
+        plain.close()
+    payload = Server(http(200, b'{"sent":true}'))
+    try:
+        assert fetch_json(payload.url, trust_pem=payload.pem, any_success=True) == {"sent": True}
+    finally:
+        payload.close()
+
+
+def test_a_strict_reader_still_rejects_a_non_json_2xx_as_uncertain():
+    # Readers keep the strict 200-and-JSON reading; the field still says the
+    # peer took the message.
+    server = Server(http(200, b"ok"))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=server.pem)
+    finally:
+        server.close()
+    assert caught.value.reason == "malformed JSON"
+    assert caught.value.uncertain is True

@@ -16,7 +16,7 @@ import os
 import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -72,6 +72,10 @@ _ACTIONS = {
     ("reboot", Severity.LOW): "Schedule reboot",
 }
 _ACTION_FALLBACK = "Review finding"
+MAX_TEXT_LENGTH = 100
+MAX_SUMMARY_LENGTH = 200
+# One daily cycle of slack: a source whose last attempt is older has stopped.
+SOURCE_FRESHNESS = timedelta(hours=25)
 
 
 class DeliveryError(Exception):
@@ -321,17 +325,24 @@ def _confirmed_findings(
     return observed, device_names, confirmed_subjects
 
 
+def _one_line(text: str, limit: int) -> str:
+    """Collapse every whitespace run - a line break in a source name must not
+    write a line of its own into the message - and cut at a sane length."""
+    collapsed = " ".join(text.split())
+    return collapsed[:limit].rstrip()
+
+
 def _item_for(
     subject_id: str, subject_name: str, kind: str, finding: Finding, episode: int
 ) -> DigestItem:
     return DigestItem(
         subject_id=subject_id,
-        subject_name=subject_name,
+        subject_name=_one_line(subject_name, MAX_TEXT_LENGTH),
         finding_key=kind,
         episode=episode,
         severity=SEVERITY_NAMES[finding.severity],
         severity_rank=int(finding.severity),
-        summary=finding.summary,
+        summary=_one_line(finding.summary, MAX_SUMMARY_LENGTH),
         action=_ACTIONS.get((kind, finding.severity), _ACTION_FALLBACK),
         link=finding.link,
     )
@@ -358,11 +369,9 @@ def _eligible_items(
     observed: dict[tuple[str, str], Finding],
     states: dict[tuple[str, str], FindingState],
     acknowledgements: Iterable[Acknowledgement],
-    uncertain_held: Mapping[str, set[tuple[str, str, int, int]]] | None = None,
+    held: Mapping[str, set[tuple[str, str, int, int]]] | None = None,
 ) -> tuple[list[DigestItem], list[DigestItem]]:
     acks = list(acknowledgements)
-    held_chat = (uncertain_held or {}).get("chat", set())
-    held_email = (uncertain_held or {}).get("email", set())
     chat_items: list[DigestItem] = []
     email_items: list[DigestItem] = []
 
@@ -376,9 +385,9 @@ def _eligible_items(
             continue
         item = _item_for(key[0], device_names[key[0]], key[1], finding, state.episode)
         transition = (item.subject_id, item.finding_key, item.episode, item.severity_rank)
-        if _chat_eligible(state, finding) and transition not in held_chat:
+        if _chat_eligible(state, finding) and not _held_covers(held, "chat", transition):
             chat_items.append(item)
-        if _email_eligible(state, finding) and transition not in held_email:
+        if _email_eligible(state, finding) and not _held_covers(held, "email", transition):
             email_items.append(item)
     return chat_items, email_items
 
@@ -401,11 +410,15 @@ def _format_message(day: date, channel: str, items: tuple[DigestItem, ...]) -> D
     return DigestMessage(day=day, channel=channel, items=items, text="\n".join(lines))
 
 
-def _uncertain_held_keys(
-    uncertain_records: Iterable[DeliveryRecord],
-) -> dict[str, set[tuple[str, str, int, int]]]:
+def _held_transitions(store: DigestStore) -> dict[str, set[tuple[str, str, int, int]]]:
+    """What may already be out: items of sending records (a live lease) and of
+    uncertain records, for every day. The finding state's reported markers
+    carry the same suppression for uncertain sends; the sending hold covers
+    the moment before an outcome is known."""
     held: dict[str, set[tuple[str, str, int, int]]] = {"chat": set(), "email": set()}
-    for record in uncertain_records:
+    records = store.list_deliveries_in_state(DeliveryState.SENDING)
+    records += store.list_deliveries_in_state(DeliveryState.UNCERTAIN)
+    for record in records:
         bucket = held.setdefault(record.channel, set())
         for raw in decode_items(record.items_json):
             item = DigestItem.from_dict(raw)
@@ -413,16 +426,54 @@ def _uncertain_held_keys(
     return held
 
 
-def _is_uncertain_source_error(reason: str) -> bool:
-    if reason in {"timed out", "bad HTTP response", "response truncated"}:
-        return True
-    if reason.startswith("unexpected HTTP 5"):
-        return True
-    return False
+def _surfaced_uncertain(
+    records: Iterable[DeliveryRecord],
+    states: Mapping[tuple[str, str], FindingState],
+    acknowledgements: Iterable[Acknowledgement],
+) -> Iterable[DeliveryRecord]:
+    """An uncertain delivery keeps being surfaced until every item it carried
+    is acknowledged or its episode is over - then it settles by itself, with
+    no new command. An item whose finding state is gone counts as over."""
+    acks = list(acknowledgements)
+    for record in records:
+        live = False
+        for raw in decode_items(record.items_json):
+            item = DigestItem.from_dict(raw)
+            state = states.get((item.subject_id, item.finding_key))
+            if state is None or state.episode != item.episode or state.status != "active":
+                continue
+            if _is_acknowledged(state, Severity(item.severity_rank), acks):
+                continue
+            live = True
+            break
+        if live:
+            yield record
+
+
+def _held_covers(
+    held: Mapping[str, set[tuple[str, str, int, int]]],
+    channel: str,
+    transition: tuple[str, str, int, int],
+) -> bool:
+    """A held item covers its episode at that severity and below: better is
+    not worse, only an escalation above the held severity may speak again."""
+    subject_id, finding_key, episode, rank = transition
+    return any(
+        held_subject == subject_id
+        and held_kind == finding_key
+        and held_episode == episode
+        and held_rank >= rank
+        for held_subject, held_kind, held_episode, held_rank in held.get(channel, ())
+    )
 
 
 class WebhookSender:
-    """HTTPS JSON webhook sender backed by keep.net.fetch_json."""
+    """HTTPS JSON webhook sender backed by keep.net.fetch_json.
+
+    The lenient success reading is asked for explicitly: any 2xx answers a
+    webhook, with whatever body it brings. Classification rides on the error's
+    ``uncertain`` field - net knows where the request began to go out, the
+    reason's text does not."""
 
     def __init__(
         self,
@@ -441,11 +492,15 @@ class WebhookSender:
             headers["Authorization"] = f"Bearer {self._bearer_token}"
         body = json.dumps(message.to_payload(), sort_keys=True).encode("utf-8")
         try:
-            fetch_json(self._url, headers=headers, body=body, trust_pem=self._trust_pem)
+            fetch_json(
+                self._url,
+                headers=headers,
+                body=body,
+                trust_pem=self._trust_pem,
+                any_success=True,
+            )
         except SourceError as error:
-            raise DeliveryError(
-                error.reason, uncertain=_is_uncertain_source_error(error.reason)
-            ) from error
+            raise DeliveryError(error.reason, uncertain=error.uncertain) from error
 
 
 _CLAIM_STATES = {
@@ -453,6 +508,7 @@ _CLAIM_STATES = {
     ClaimOutcome.UNCERTAIN: DeliveryState.UNCERTAIN,
     ClaimOutcome.IN_PROGRESS: DeliveryState.SENDING,
     ClaimOutcome.EXHAUSTED: DeliveryState.FAILED,
+    ClaimOutcome.SETTLED: DeliveryState.CLOSED,
 }
 
 
@@ -464,6 +520,7 @@ def _send_prepared(
     sender: ChannelSender | None,
     store: DigestStore,
     now: datetime,
+    refresh_items_json: str | None = None,
 ) -> tuple[DeliveryState, DeliveryRecord]:
     """Send one claimed message and record the honest outcome of the attempt."""
     if sender is None:
@@ -473,6 +530,7 @@ def _send_prepared(
             state=DeliveryState.FAILED,
             error="channel sender not configured",
             now=now,
+            items_json=refresh_items_json,
         )
         return DeliveryState.FAILED, updated
 
@@ -489,7 +547,12 @@ def _send_prepared(
             error.reason,
         )
         updated = store.mark_outcome(
-            day=day, channel=channel, state=target, error=error.reason, now=now
+            day=day,
+            channel=channel,
+            state=target,
+            error=error.reason,
+            now=now,
+            items_json=refresh_items_json,
         )
         return target, updated
     except Exception as error:  # noqa: BLE001 - unexpected error after send attempt is uncertain
@@ -506,6 +569,7 @@ def _send_prepared(
             state=DeliveryState.UNCERTAIN,
             error=f"sender error: {type(error).__name__}",
             now=now,
+            items_json=refresh_items_json,
         )
         return DeliveryState.UNCERTAIN, updated
 
@@ -544,8 +608,27 @@ def _deliver_channel(
             return None, None
         return _CLAIM_STATES[outcome], record
 
-    # ClaimOutcome.SEND: deserialize exact claimed items so retries stay identical.
     saved_items = tuple(DigestItem.from_dict(raw) for raw in decode_items(record.items_json))
+    if record.attempts > 1:
+        # A retry: nothing was delivered, so send what is true now, not what
+        # the failed attempt saved. When nothing is left, settle without a send.
+        if not candidate_items:
+            closed = store.close_delivery(
+                day=day,
+                channel=channel,
+                now=now,
+                note="closed without a send: nothing left to deliver",
+            )
+            return DeliveryState.CLOSED, closed
+        return _send_prepared(
+            day=day,
+            channel=channel,
+            saved_items=tuple(candidate_items),
+            sender=sender,
+            store=store,
+            now=now,
+            refresh_items_json=encode_items([item.to_dict() for item in candidate_items]),
+        )
     return _send_prepared(
         day=day,
         channel=channel,
@@ -574,13 +657,13 @@ def deliver_daily_digest(
     record_list = list(records)
 
     store.expire_stale_deliveries(utc_now)
-    held_uncertain = _uncertain_held_keys(store.list_uncertain_deliveries())
+    held = _held_transitions(store)
     observed, device_names, confirmed_subjects = _confirmed_findings(
         record_list, utc_now, destinations
     )
     states = store.sync_episodes(day, observed.keys(), confirmed_subjects, utc_now)
     chat_items, email_items = _eligible_items(
-        device_names, observed, states, acknowledgements, held_uncertain
+        device_names, observed, states, acknowledgements, held
     )
 
     chat_status, chat_record = _deliver_channel(
@@ -604,7 +687,9 @@ def deliver_daily_digest(
         max_attempts=max_attempts,
     )
 
-    uncertain = tuple(store.list_uncertain_deliveries())
+    uncertain = tuple(
+        _surfaced_uncertain(store.list_uncertain_deliveries(), states, acknowledgements)
+    )
     failed = tuple(
         rec
         for rec in (chat_record, email_record)
@@ -665,9 +750,23 @@ def run_from_env(env: Mapping[str, str] | None = None, *, now: datetime | None =
         destinations=destinations,
     )
     store.prune_deliveries(utc_now.date())
-    if result.uncertain or result.failed:
+    # A silence must not look like health: a source with no record, or one
+    # whose last attempt is older than a daily cycle, fails the run even when
+    # the sources that still answer look calm.
+    silent = [
+        name for name in DIGEST_SOURCES if _source_is_silent(records_by_name.get(name), utc_now)
+    ]
+    if silent:
+        log.error("digest_sources_silent sources=%s", ",".join(silent))
+    if result.uncertain or result.failed or silent:
         return 1
     return 0
+
+
+def _source_is_silent(record: SourceRecord | None, utc_now: datetime) -> bool:
+    if record is None or record.last_attempt is None:
+        return True
+    return utc_now - record.last_attempt > SOURCE_FRESHNESS
 
 
 def main() -> int:

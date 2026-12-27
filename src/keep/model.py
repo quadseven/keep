@@ -8,11 +8,19 @@ from enum import Enum
 
 
 class SourceError(Exception):
-    """A source could not be read. The reason is safe to display and log."""
+    """A source could not be read. The reason is safe to display and log.
 
-    def __init__(self, reason: str):
+    ``uncertain`` says whether the request may have reached the peer before the
+    failure: false only when the peer is known not to have taken it (refused
+    before the send, no connection, a failed TLS handshake, a 3xx or 4xx answer
+    other than 408). Readers classify by reason text; delivery paths may use
+    the field to decide whether a retry can resend.
+    """
+
+    def __init__(self, reason: str, *, uncertain: bool = False):
         super().__init__(reason)
         self.reason = reason
+        self.uncertain = uncertain
 
 
 class SourceState(Enum):
