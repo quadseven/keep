@@ -148,6 +148,8 @@ Keep collects inventory, versions, update counts, health and vulnerability data 
 
 A FastAPI app under `src/keep/` with one worst-first page, a Security page and a read-only JSON API behind Tailscale identity. It has seven collectors in `src/keep/collectors/`: Action1, UniFi, Proxmox VE, Tailscale, Kubernetes, Beszel and optional local protection reports. Device readings live in memory by default or in the shared inventory database via `KEEP_INVENTORY_DSN`; the Security page reads a SQLite file made from `security.sql`, opened read-only. Shared readers use a separate scheduled publisher. Use dated endpoint and OS lifecycle evidence for desktop protection and support. Issue #1 is the open map toward the full spec; issues #2 to #9 hold the closed decisions. Read them before proposing a design.
 
+Read `src/keep/AGENTS.md` before you change the program: how collectors fail, what a merge does, and the traps.
+
 ## Commands
 
 - Install: `uv sync`
@@ -161,7 +163,6 @@ A FastAPI app under `src/keep/` with one worst-first page, a Security page and a
 ## Traps
 
 - `.grug.yaml` is read from the base commit, so an edit applies only after merge.
-- Every external call goes through `keep.net.fetch_json`, which holds the timeouts, the TLS rules and the fixed failure reasons. A collector never opens its own connection.
 - `requirements.txt` is what a deployment installs, by hash. Change it with `pyproject.toml`, in the same PR.
 - No leak scan runs on PRs: `check.yml` runs the lint and the tests only. Before pushing, run `.github/scripts/check_private_leaks.py` from `quadseven/infra-public` with `--text-file <file>` on each changed file and on the PR body, and with `--deny-list-ssm <parameter>`, where the parameter names the private deny-list. Without that flag the scan checks shapes only and still reports clean.
 - Not every agent App may push `.github/workflows` changes; read the push error before you hand the change off.
@@ -174,20 +175,12 @@ A FastAPI app under `src/keep/` with one worst-first page, a Security page and a
 - No collected output. Inventory dumps, SBOMs, scan results and logs from a real network never get committed, even as fixtures.
 - Every deployment-specific value is config with a placeholder in an example file.
 
-## Collectors fail closed
-
-- A collector that cannot reach its source, cannot authenticate, times out, or gets a malformed or partial response records the source as failed or unknown. It never reports the device as healthy, up to date or free of vulnerabilities.
-- Missing data is never zero. "0 pending updates" and "0 known vulnerabilities" are claims that need a successful read behind them.
-- Every network call has a connect timeout and a total timeout.
-- An error is recorded with the source and the reason, and a later success does not erase it from history.
-
 ## Tests and examples
 
 - IPv4 addresses come from the documentation ranges 192.0.2.0/24, 198.51.100.0/24 and 203.0.113.0/24. IPv6 addresses come from 2001:db8::/32.
 - Hostnames use `example.com`, `example.net`, `.example`, `.test` or `.invalid`.
 - MAC addresses use the documentation range 00:00:5E:00:53:xx.
 - Serial numbers, machine IDs and account IDs are obviously fake, such as `TEST-SERIAL-0001`.
-- Each collector has a test that feeds it a failure (timeout, auth error, bad payload) and asserts the failure is reported.
 
 ## Writing
 
@@ -223,8 +216,4 @@ AI brains work this repo beside the operator. No brain outranks another. **Loom 
 
 ## Pitfalls
 
-- A report can expire between polls. Invalidate the inventory view and the owner index together when their protection evidence expires.
-
-- The in-memory runner tests include opaque readings. A direct field lookup can stop the polling loop. Treat absent update fields as unknown.
-
-One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
+One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it. A trap of the program goes into `src/keep/AGENTS.md`; this list holds what is true for the whole repo.
