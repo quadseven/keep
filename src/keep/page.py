@@ -350,8 +350,11 @@ def _conflict_row(conflict: JoinConflict) -> str:
 
 
 def _workload_rows(device: Device) -> list[str]:
-    """Image digests and parent references, one row per reading that has one."""
+    """The image scan's state, image digests and parent references, one row
+    per reading that has one."""
     rows: list[str] = []
+    if device.vulnerability_scan is not None:
+        rows.append(f'<li class="meta">Image scan: {escape(device.vulnerability_scan.status)}</li>')
     for observation in device.observations:
         if observation.image_digest:
             rows.append(f"<li>Image digest: {escape(observation.image_digest)}</li>")

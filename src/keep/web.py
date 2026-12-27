@@ -22,6 +22,7 @@ from keep.collectors.action1 import Action1Collector
 from keep.collectors.appliance import ApplianceReportCollector
 from keep.collectors.beszel import BeszelCollector
 from keep.collectors.connector import ConnectorInventoryCollector
+from keep.collectors.image_scan import ImageScanCollector
 from keep.collectors.kubernetes import KubernetesCollector
 from keep.collectors.protection import LocalProtectionCollector
 from keep.collectors.proxmox import ProxmoxCollector
@@ -35,6 +36,7 @@ from keep.page import inventory_page, locked_page, security_page
 from keep.protection import OsLifecycleCatalog, protection_valid_until
 from keep.runner import Runner
 from keep.storage import ReadingStore
+from keep.vuln_matching import vulnerability_valid_until
 
 log = logging.getLogger("keep.web")
 DEFAULT_INTERVAL_SECONDS = 900.0
@@ -214,7 +216,10 @@ class _InventoryCache:
             view = _build_view(records, now, self._lifecycle, catalog, self._destinations)
             assessment_until = protection_valid_until(records, now)
             appliance_until = appliance_valid_until(records, now)
-            evidence_until = _earliest_deadline(assessment_until, appliance_until)
+            vuln_until = vulnerability_valid_until(records, now)
+            evidence_until = _earliest_deadline(
+                _earliest_deadline(assessment_until, appliance_until), vuln_until
+            )
             self._store_view_locked(
                 generation,
                 view,
@@ -241,7 +246,10 @@ class _InventoryCache:
             view = _build_view(records, now, self._lifecycle, catalog, self._destinations)
             assessment_until = protection_valid_until(records, now)
             appliance_until = appliance_valid_until(records, now)
-            evidence_until = _earliest_deadline(assessment_until, appliance_until)
+            vuln_until = vulnerability_valid_until(records, now)
+            evidence_until = _earliest_deadline(
+                _earliest_deadline(assessment_until, appliance_until), vuln_until
+            )
             valid_until = self._freshness(records, view, now, evidence_until)
             index = security.index_devices(view)
             if self._is_newer_generation(generation) or generation == self._generation:
@@ -501,6 +509,11 @@ def collectors_from_env() -> list[Collector]:
             env("KEEP_BESZEL_TOKEN"),
             env("KEEP_BESZEL_CERT_PEM"),
         ),
+        ImageScanCollector(
+            env("KEEP_IMAGE_SCAN_REPORT_URL"),
+            env("KEEP_IMAGE_SCAN_REPORT_TOKEN"),
+            env("KEEP_IMAGE_SCAN_CERT_PEM"),
+        ),
         LocalProtectionCollector(
             env("KEEP_PROTECTION_REPORT_URL"),
             env("KEEP_PROTECTION_REPORT_TOKEN"),
@@ -549,6 +562,7 @@ def from_env() -> FastAPI:
                 TailscaleCollector.name,
                 KubernetesCollector.name,
                 BeszelCollector.name,
+                ImageScanCollector.name,
                 LocalProtectionCollector.name,
                 ConnectorInventoryCollector.name,
                 ApplianceReportCollector.name,
