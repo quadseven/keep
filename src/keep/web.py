@@ -22,8 +22,8 @@ from keep.collectors.action1 import Action1Collector
 from keep.collectors.appliance import ApplianceReportCollector
 from keep.collectors.beszel import BeszelCollector
 from keep.collectors.connector import ConnectorInventoryCollector
-from keep.collectors.kubernetes import KubernetesCollector
 from keep.collectors.image_scan import ImageScanCollector
+from keep.collectors.kubernetes import KubernetesCollector
 from keep.collectors.protection import LocalProtectionCollector
 from keep.collectors.proxmox import ProxmoxCollector
 from keep.collectors.tailscale import TailscaleCollector
