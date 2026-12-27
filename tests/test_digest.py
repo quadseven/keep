@@ -1455,6 +1455,8 @@ def test_no_address_at_home_leaves_with_a_message(tmp_path: Path, monkeypatch, f
         ("ip-192-0-2-1", "ip"),
         ("gateway [2001:db8::42]:443", "gateway"),
         ("gateway_2001:db8::42", "gateway"),
+        ("ap 00-00-50-00-5e-01", "ap"),
+        (f"gateway {mac(2)}:0:42", "gateway"),
         (f"switch_{mac(2)}", "switch"),
         (f"ap {mac(2).replace(':', '')}", "ap"),
         (f"ap{mac(2).replace(':', '').upper()}", "ap"),

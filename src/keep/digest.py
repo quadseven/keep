@@ -407,24 +407,31 @@ _HARDWARE_ADDRESS = re.compile(
 )
 # Written like a network address, with its port or prefix length.
 _NETWORK_ADDRESS = re.compile(
-    r"(?:(?<!\d)(?<!\d[.-])(?P<v4>\d{1,3}(?P<dot>[.-])\d{1,3}(?:(?P=dot)\d{1,3}){2})(?!\d|[.-]\d)"
+    r"(?:(?<!\d)(?<!\d\.)(?P<v4>\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)"
     r"|\[?(?<![0-9a-z:])(?P<v6>[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7})(?![0-9a-z:]|\.\d)\]?)"
     r"(?::\d{1,5}(?!\d)|/\d{1,3}(?!\d))?",
     re.IGNORECASE,
 )
+# As in a host name made of the address.
+_DASHED_ADDRESS = re.compile(r"(?<!\d)(?<!\d-)(?P<v4>\d{1,3}(?:-\d{1,3}){3})(?!\d|-\d)")
 _TAILNET = re.compile(r"\.[\w-]+\.ts\.net\b\.?", re.IGNORECASE)
 
 
-def _drop_network_address(found: re.Match[str]) -> str:
+def _drop_if_address(found: re.Match[str]) -> str:
+    named = found.groupdict()
     try:
-        ipaddress.ip_address(found["v6"] or found["v4"].replace("-", "."))
+        ipaddress.ip_address(named.get("v6") or named["v4"].replace("-", "."))
     except ValueError:
         return found[0]
     return ""
 
 
 def _drop_addresses(text: str) -> str:
-    return _NETWORK_ADDRESS.sub(_drop_network_address, _HARDWARE_ADDRESS.sub("", text))
+    # In this order: an IPv6 address can hold what looks like a hardware
+    # address, and that one what looks like a dashed IPv4 address.
+    text = _NETWORK_ADDRESS.sub(_drop_if_address, text)
+    text = _HARDWARE_ADDRESS.sub("", text)
+    return _DASHED_ADDRESS.sub(_drop_if_address, text)
 
 
 def _names_address(link: str) -> bool:
