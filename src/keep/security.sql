@@ -2,7 +2,7 @@ PRAGMA foreign_keys = ON;
 
 BEGIN;
 
-CREATE TABLE people (
+CREATE TABLE IF NOT EXISTS people (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL CHECK (length(trim(name)) > 0),
     breach_count INTEGER CHECK (breach_count >= 0),
@@ -18,7 +18,7 @@ CREATE TABLE people (
            (latest_breach_name IS NULL AND latest_breach_on IS NULL AND passwords_involved IS NOT 1))
 ) STRICT;
 
-CREATE TABLE controls (
+CREATE TABLE IF NOT EXISTS controls (
     person_id INTEGER NOT NULL REFERENCES people(id),
     control TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('in place', 'missing', 'unknown')),
@@ -27,7 +27,7 @@ CREATE TABLE controls (
     PRIMARY KEY (person_id, control)
 ) STRICT;
 
-CREATE TABLE device_owners (
+CREATE TABLE IF NOT EXISTS device_owners (
     person_id INTEGER NOT NULL REFERENCES people(id),
     source TEXT NOT NULL,
     source_ref TEXT NOT NULL,
@@ -35,20 +35,20 @@ CREATE TABLE device_owners (
     PRIMARY KEY (person_id, source, source_ref)
 ) STRICT;
 
-CREATE TABLE services (
+CREATE TABLE IF NOT EXISTS services (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE CHECK (length(trim(name)) > 0)
 ) STRICT;
 
-CREATE TABLE service_accounts (
+CREATE TABLE IF NOT EXISTS service_accounts (
     person_id INTEGER NOT NULL REFERENCES people(id),
     service_id INTEGER NOT NULL REFERENCES services(id),
     PRIMARY KEY (person_id, service_id)
 ) STRICT;
 
-CREATE INDEX idx_service_accounts_service_id ON service_accounts(service_id);
+CREATE INDEX IF NOT EXISTS idx_service_accounts_service_id ON service_accounts(service_id);
 
-CREATE TABLE crypto_accounts (
+CREATE TABLE IF NOT EXISTS crypto_accounts (
     person_id INTEGER NOT NULL,
     service_id INTEGER NOT NULL,
     mfa_status TEXT NOT NULL DEFAULT 'unknown'
@@ -64,7 +64,7 @@ CREATE TABLE crypto_accounts (
     FOREIGN KEY (person_id, service_id) REFERENCES service_accounts(person_id, service_id)
 ) STRICT;
 
-CREATE TABLE incidents (
+CREATE TABLE IF NOT EXISTS incidents (
     id INTEGER PRIMARY KEY,
     kind TEXT NOT NULL CHECK (kind IN ('breach', 'vendor')),
     service_id INTEGER REFERENCES services(id),
@@ -84,7 +84,7 @@ CREATE TABLE incidents (
 -- used to compare releases; a notice names the minimum safe version, so every
 -- release older than it is affected. A release that only has a newer version
 -- available has no floor until a reviewed notice declares one.
-CREATE TABLE products (
+CREATE TABLE IF NOT EXISTS products (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE CHECK (length(trim(name)) > 0),
     version_scheme TEXT NOT NULL CHECK (version_scheme IN ('dotted')),
@@ -101,7 +101,7 @@ CREATE TABLE products (
 -- scheme comparison of min_safe_version happens in the app: a floor the
 -- declared scheme cannot parse stays stored but yields an unknown verdict, so
 -- invalid input cannot clear a prior finding.
-CREATE TABLE product_notices (
+CREATE TABLE IF NOT EXISTS product_notices (
     id INTEGER PRIMARY KEY,
     product_id INTEGER NOT NULL REFERENCES products(id),
     publisher TEXT NOT NULL CHECK (length(trim(publisher)) > 0),
@@ -114,6 +114,6 @@ CREATE TABLE product_notices (
     UNIQUE (product_id, publisher, reference)
 ) STRICT;
 
-CREATE INDEX idx_product_notices_product_id ON product_notices(product_id);
+CREATE INDEX IF NOT EXISTS idx_product_notices_product_id ON product_notices(product_id);
 
 COMMIT;

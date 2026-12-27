@@ -755,9 +755,18 @@ def _security_summary(data: Security, open_incidents: int) -> str:
     ]
     missing_controls = sum(1 for control in all_controls if control.status == "missing")
     unknown_controls = sum(1 for control in all_controls if control.status == "unknown")
-    affected_products = sum(1 for match in data.notices if match.status == "affected")
+    if data.notices_table:
+        affected_products = sum(1 for match in data.notices if match.status == "affected")
+        affected = (
+            "Affected products",
+            affected_products,
+            "bad" if affected_products else "ok",
+        )
+    else:
+        # No notices tables: the count is unknown, never a claimed zero.
+        affected = ("Affected products", "Unknown", "wait")
     items = (
-        ("Affected products", affected_products, "bad" if affected_products else "ok"),
+        affected,
         ("Open incidents", open_incidents, "bad" if open_incidents else "ok"),
         ("Missing controls", missing_controls, "bad" if missing_controls else "ok"),
         ("Unknown controls", unknown_controls, "wait" if unknown_controls else "ok"),
@@ -788,8 +797,13 @@ def security_page(data: Security | None, now: datetime) -> str:
     closed_incidents = [incident for incident in data.incidents if incident.state != "open"]
     summary = _security_summary(data, len(open_incidents))
     people = "".join(_posture(person, now) for person in data.people)
-    notice_cards = "".join(_notice_card(match) for match in data.notices)
-    notices = notice_cards or '<p class="sub" role="status">No product notices recorded.</p>'
+    if data.notices_table:
+        notice_cards = "".join(_notice_card(match) for match in data.notices)
+        notices = notice_cards or '<p class="sub" role="status">No product notices recorded.</p>'
+    else:
+        notices = (
+            '<p class="sub" role="status">The security file has no product notices table yet.</p>'
+        )
     if not data.incidents:
         feed = '<p class="sub" role="status">No matched incidents recorded.</p>'
     else:

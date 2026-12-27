@@ -47,7 +47,7 @@ def test_security_is_linked_and_read_only():
         "people": [],
         "incidents": [],
         "notices": [],
-        "notices_table": False,
+        "notices_table": True,
     }
     for path in ("/security", "/api/v1/security"):
         assert web.post(path, headers=HEADERS).status_code == 405
@@ -1233,9 +1233,7 @@ def test_a_file_without_the_notices_tables_still_shows_people_and_incidents(old_
 
 
 def test_the_api_marks_a_missing_notices_table(old_schema_db):
-    payload = client([], security_db=old_schema_db).get(
-        "/api/v1/security", headers=HEADERS
-    ).json()
+    payload = client([], security_db=old_schema_db).get("/api/v1/security", headers=HEADERS).json()
     assert payload["configured"] is True
     assert payload["notices_table"] is False
     assert payload["notices"] == []

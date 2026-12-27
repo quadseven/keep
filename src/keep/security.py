@@ -133,6 +133,10 @@ class Security:
     people: list[Person] = field(default_factory=list)
     incidents: list[Incident] = field(default_factory=list)
     notices: list[NoticeMatch] = field(default_factory=list)
+    # False when a configured file predates the notices tables: nothing about
+    # notices is known, so no notice verdict may be shown for such a file.
+    # Meaningful only while configured; the no-file case never reads one.
+    notices_table: bool = True
 
 
 type DeviceKey = tuple[str, str]
@@ -360,6 +364,16 @@ def _notice_match(product: sqlite3.Row, notices: list[sqlite3.Row]) -> NoticeMat
     )
 
 
+def _has_notices_tables(db: sqlite3.Connection) -> bool:
+    """True only when both notices tables exist, so a half-applied upgrade
+    reads the same as a file made before the notices work: no verdicts."""
+    rows = db.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'"
+        " AND name IN ('products', 'product_notices')"
+    )
+    return {row["name"] for row in rows} == {"products", "product_notices"}
+
+
 def _notice_matches(db: sqlite3.Connection) -> list[NoticeMatch]:
     by_product: dict[int, list[sqlite3.Row]] = defaultdict(list)
     for row in db.execute("""
@@ -438,5 +452,14 @@ def load(
             """)
         ]
         incidents = _incidents(db)
-        notices = _notice_matches(db)
-    return Security(configured=True, people=people, incidents=incidents, notices=notices)
+        # A file made before the notices work has no notices tables; it keeps
+        # its people and incidents, and reports no notice verdict at all.
+        notices_table = _has_notices_tables(db)
+        notices = _notice_matches(db) if notices_table else []
+    return Security(
+        configured=True,
+        people=people,
+        incidents=incidents,
+        notices=notices,
+        notices_table=notices_table,
+    )

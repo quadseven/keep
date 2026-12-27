@@ -249,4 +249,5 @@ def security(data: Security) -> dict[str, Any]:
         "people": [_person(p) for p in data.people],
         "incidents": [_incident(i) for i in data.incidents],
         "notices": [_notice_match(m) for m in data.notices],
+        "notices_table": data.notices_table,
     }
