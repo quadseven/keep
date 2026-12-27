@@ -177,12 +177,16 @@ def _report(entry: Any, now: datetime) -> ImageScanReport:
         return ImageScanReport(digest=None, status="unknown", reason="scan has no image digest")
     db_time, db_issue = _entry_db_time(entry)
     if db_issue is not None:
-        return ImageScanReport(digest=digest, status="unknown", reason=db_issue)
+        return ImageScanReport(digest=digest, status="unknown", reason=db_issue, digests=digests)
     if db_time is None:
-        return ImageScanReport(digest=digest, status="unknown", reason="scan has no database time")
+        return ImageScanReport(
+            digest=digest, status="unknown", reason="scan has no database time", digests=digests
+        )
     matches = _entry_matches(entry)
     if matches is None:
-        return ImageScanReport(digest=digest, status="unknown", reason="scan does not read")
+        return ImageScanReport(
+            digest=digest, status="unknown", reason="scan does not read", digests=digests
+        )
     descriptor = entry.get("descriptor")
     scanner = descriptor.get("name") if isinstance(descriptor, dict) else None
     return ImageScanReport(

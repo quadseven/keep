@@ -141,6 +141,24 @@ def test_a_database_marked_invalid_is_unknown() -> None:
     assert report.reason == "vulnerability database is marked invalid"
 
 
+def test_an_unknown_scan_still_stands_for_every_digest_it_carries() -> None:
+    # Doubt is recorded where the image can find it: a scan that cannot be
+    # read is unknown under EVERY digest it carries, one shared report, so
+    # the workload naming the repository digest reads the reason too.
+    entry = _entry()
+    entry["descriptor"]["db"]["status"]["valid"] = False
+    observations = _collect([entry])
+    assert sorted(obs.image_digest for obs in observations) == sorted(
+        [MANIFEST, IMAGE_ID, REPO_DIGEST]
+    )
+    assert all(
+        obs.image_scan is observations[0].image_scan
+        and obs.image_scan.status == "unknown"
+        and obs.image_scan.digest == MANIFEST
+        for obs in observations
+    )
+
+
 def test_a_database_reporting_an_error_is_unknown() -> None:
     # Same for a database status that carries an error.
     entry = _entry()
