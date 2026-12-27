@@ -26,7 +26,15 @@ def _has_unsafe_chars(text: str) -> bool:
 
 
 def _valid_host(host: str | None) -> bool:
-    if not host or host.startswith(".") or host.endswith(".") or ".." in host or "*" in host:
+    """ASCII hosts only: a non-ASCII label can be a lookalike of a reviewed one."""
+    if (
+        not host
+        or not host.isascii()
+        or host.startswith(".")
+        or host.endswith(".")
+        or ".." in host
+        or "*" in host
+    ):
         return False
     return not _has_unsafe_chars(host)
 

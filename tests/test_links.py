@@ -150,7 +150,6 @@ def test_reviewed_destinations_open_from_the_correct_finding_in_the_read_api(
     web, _ = _agree_client(owner_security_db)
 
     api_devices = web.get("/api/v1/devices", headers=HEADERS).json()["devices"]
-    api_devices = web.get("/api/v1/devices", headers=HEADERS).json()["devices"]
     by_name = {device["name"]: device for device in api_devices}
     ws_findings = {item["kind"]: item for item in by_name["TEST-WORKSTATION"]["findings"]}
     assert ws_findings["offline"]["action"] == "Open graph"
@@ -818,6 +817,15 @@ def test_the_reviewed_host_must_match_exactly():
         "https://graphs.example.com:demo/p",
     ):
         assert safe_url(raw, allowed_hosts=allowed) is None, raw
+
+
+def test_a_lookalike_host_yields_no_link_even_without_an_allowlist():
+    # Review: the fallback path (no allowlist configured) must refuse a
+    # lookalike host too - non-ASCII in the authority yields no link at all,
+    # so the filtered fallback link can never carry a homograph host.
+    assert safe_url("https://grаphs.example.com/p") is None
+    assert safe_url("https://grаphs.example.com/p", allowed_hosts=frozenset()) is None
+    assert safe_url("https://graphs.example.com/p") is not None
 
 
 def test_template_values_cannot_escape_their_part():
