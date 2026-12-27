@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from keep.model import (
     Observation,
     ProtectionReport,
     SourceError,
+    SourceState,
     SupportReport,
 )
 from keep.protection import LifecycleEntry, OsLifecycleCatalog, protection_valid_until
@@ -1051,3 +1053,86 @@ def _assert_managed_report(obs):
     assert obs.protection.realtime_enabled is True
     assert obs.protection.definitions_current is True
     assert obs.protection.assessed_at == NOW - timedelta(hours=2)
+
+
+def _retired_desktop():
+    return _desktop(
+        "TEST-RETIRED",
+        serial="TEST-SERIAL-EOL-9",
+        protection=ProtectionReport(
+            source_kind="managed",
+            provider="TEST-ENGINE",
+            assessed_at=NOW,
+            realtime_enabled=False,
+            definitions_current=True,
+        ),
+        support=SupportReport(
+            edition="TEST-OS",
+            release="3",
+            end_of_support_on="2025-01-01",
+            published_on="2024-01-01",
+            source="TEST-PUBLISHER",
+        ),
+    )
+
+
+def test_failed_read_retains_both_findings_as_stale(tmp_path, monkeypatch):
+    _freeze_now(monkeypatch, NOW)
+    host = _retired_desktop()
+    prior = ok_record(host)
+    failed = replace(prior, state=SourceState.FAILED, reason="timed out")
+    [device] = build([failed], NOW).attention
+    assert device.support.status == "stale"
+    assert device.support.stale
+    assert {f.kind: f.stale for f in device.findings} == {"protection": True, "os_support": True}
+    db = _security_db(tmp_path, [(host.source, host.ref, host.name)])
+    web = client([failed], security_db=db)
+    for path in ("/api/v1/devices", "/api/v1/security"):
+        payload = web.get(path, headers=HEADERS).json()
+        owner = payload["people"][0] if "people" in payload else payload
+        [row] = owner["devices"]
+        assert {f["kind"]: f["stale"] for f in row["findings"]} == {
+            "protection": True,
+            "os_support": True,
+        }
+    for path in ("/", "/security"):
+        html = web.get(path, headers=HEADERS).text
+        for finding in device.findings:
+            assert finding.summary + " (stale)" in html
+
+
+def _support_pair(other):
+    original = _retired_desktop()
+    newer = replace(other, observed_at=NOW + timedelta(minutes=5), source="LocalProtection")
+    [device] = build(
+        [ok_record(original), ok_record(newer, name=newer.source)], newer.observed_at
+    ).attention
+    assert len(device.observations) == 2
+    return device
+
+
+def test_release_only_reading_cannot_hide_dated_support():
+    device = _support_pair(replace(_retired_desktop(), support=None, os_release="3"))
+    assert device.support.status == "unsupported"
+    assert device.support.end_of_support_on == "2025-01-01"
+    assert any(f.kind == "os_support" for f in device.findings)
+
+
+@pytest.mark.parametrize(
+    "change", [{"edition": "TEST-OTHER"}, {"release": "4"}, {"end_of_support_on": "2028-01-01"}]
+)
+def test_disagreeing_complete_support_reports_explain_uncertainty(change):
+    original = _retired_desktop()
+    device = _support_pair(replace(original, support=replace(original.support, **change)))
+    assert device.support.status == "unknown"
+    assert "conflict" in device.support.reason.lower()
+    assert any("conflict" in gap.lower() for gap in device.gaps)
+    assert all(f.kind != "os_support" for f in device.findings)
+
+
+def test_newest_agreeing_complete_report_supplies_the_citation():
+    original = _retired_desktop()
+    support = replace(original.support, source="TEST-LATEST", published_on="2024-02-01")
+    device = _support_pair(replace(original, support=support))
+    assert device.support.status == "unsupported"
+    assert device.support.source == "TEST-LATEST"

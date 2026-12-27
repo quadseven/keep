@@ -90,6 +90,8 @@ def _finding(f: Finding) -> dict[str, Any]:
     }
     if f.kind in {"updates", "firmware"}:
         result.update(days_behind=f.days_behind, stale=f.stale)
+    elif f.kind in {"os_support", "protection"}:
+        result["stale"] = f.stale
     return result
 
 

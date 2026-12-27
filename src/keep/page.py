@@ -233,8 +233,9 @@ def _finding_row(
     )
     if finding.days_behind is not None:
         unit = "day" if finding.days_behind == 1 else "days"
-        stale = " (stale)" if finding.stale else ""
-        summary += f" - {finding.days_behind} {unit} behind{stale}"
+        summary += f" - {finding.days_behind} {unit} behind"
+    if finding.stale:
+        summary += " (stale)"
     summary = _finding_link(finding, summary, device_name)
     return f'<li><span class="pill {label}">{label}</span> {summary}</li>'
 

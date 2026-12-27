@@ -437,7 +437,7 @@ def _support_for(obs: Observation, catalog: OsLifecycleCatalog | None) -> Suppor
     return replace(report, edition=edition, release=release)
 
 
-def _support_status(report: SupportReport, record: SourceRecord, today: date) -> str:
+def _support_status(report: SupportReport, today: date) -> str:
     if not all(
         (
             report.edition,
@@ -450,9 +450,26 @@ def _support_status(report: SupportReport, record: SourceRecord, today: date) ->
         return "unknown"
     if date.fromisoformat(report.published_on) > today:
         return "unknown"
-    if record.state is not SourceState.OK:
-        return "stale"
     return "unsupported" if date.fromisoformat(report.end_of_support_on) < today else "supported"
+
+
+def _choose_support(
+    systems: list[Observation], lifecycle: OsLifecycleCatalog | None, today: date
+) -> tuple[Observation, SupportReport] | None:
+    """Use the newest complete evidence if the dated reports agree on identity and deadline."""
+    reports = [(obs, _support_for(obs, lifecycle)) for obs in systems]
+    verified = [pair for pair in reports if _support_status(pair[1], today) != "unknown"]
+    identities = {
+        (
+            report.edition.strip().casefold(),
+            report.release.strip().casefold(),
+            report.end_of_support_on,
+        )
+        for _, report in verified
+    }
+    if len(identities) > 1:
+        return None
+    return max(verified or reports, key=lambda pair: pair[0].observed_at)
 
 
 def assess_support(
@@ -472,32 +489,37 @@ def assess_support(
     ]
     if not systems:
         return SupportAssessment(status="unknown", reason="no lifecycle evidence"), [], []
-    obs = max(systems, key=lambda o: o.observed_at)
-    report = _support_for(obs, lifecycle)
+    today = now.astimezone(UTC).date()
+    chosen = _choose_support(systems, lifecycle, today)
+    if chosen is None:
+        reason = "conflicting dated OS support reports"
+        return SupportAssessment(status="unknown", reason=reason), [], [reason]
+    obs, report = chosen
     record = by_source[obs.source]
-    status = _support_status(report, record, now.astimezone(UTC).date())
+    status = _support_status(report, today)
+    stale = status != "unknown" and record.state is not SourceState.OK
     gaps = []
     findings = []
     reason = None
     if status == "unknown":
         reason = "missing or unverified lifecycle dates"
         gaps.append(f"{obs.source} OS support is unknown: {reason}")
-    elif status == "stale":
+    elif stale:
         reason = f"{obs.source} reading is stale: {record.reason or 'not read'}"
-    elif status == "unsupported":
+    if status == "unsupported":
         summary = (
             f"Operating system end of support ({report.end_of_support_on}): "
             f"{report.edition} {report.release}"
         )
         findings.append(("high", "os_support", summary, report.link))
     assessment = SupportAssessment(
-        status,
+        "stale" if stale else status,
         report.edition,
         report.release,
         report.end_of_support_on,
         report.published_on,
         report.source,
-        status == "stale",
+        stale,
         reason,
         report.link,
     )

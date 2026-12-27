@@ -668,9 +668,9 @@ def _attach_conflicts(
     return tuple(sorted(all_conflicts, key=_conflict_sort_key))
 
 
-def _to_findings(raw: list[tuple[str, str, str, str | None]]) -> list[Finding]:
+def _to_findings(raw: list[tuple[str, str, str, str | None]], *, stale: bool) -> list[Finding]:
     return [
-        Finding(_SEVERITY_BY_NAME[severity], kind, summary, link)
+        Finding(_SEVERITY_BY_NAME[severity], kind, summary, link, stale=stale)
         for severity, kind, summary, link in raw
     ]
 
@@ -697,8 +697,8 @@ def _device(
     support, support_alerts, support_gaps = assess_support(
         ordered, kinds, by_source, now, lifecycle
     )
-    findings.extend(_to_findings(alerts))
-    findings.extend(_to_findings(support_alerts))
+    findings.extend(_to_findings(alerts, stale=protection.stale))
+    findings.extend(_to_findings(support_alerts, stale=support is not None and support.stale))
     gaps.extend(missing)
     gaps.extend(support_gaps)
     if len(findings) > 1:
