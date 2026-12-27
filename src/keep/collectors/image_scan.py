@@ -24,16 +24,9 @@ def _no_read(entry: Any) -> bool:
     return not isinstance(entry, dict) or not isinstance(entry.get("matches"), list)
 
 
-def _digest_word(value: Any) -> str | None:
-    if not isinstance(value, str) or not value.startswith("sha256:"):
-        return None
-    return value
-
-
 def _push_digest(digests: list[str], candidate: Any) -> None:
-    word = _digest_word(candidate)
-    if word is not None and word not in digests:
-        digests.append(word)
+    if isinstance(candidate, str) and candidate.startswith("sha256:") and candidate not in digests:
+        digests.append(candidate)
 
 
 def _entry_digests(entry: dict[str, Any]) -> tuple[str, ...]:
@@ -90,7 +83,6 @@ def _read_time(stamp: Any) -> datetime | None:
 
 
 def _word(value: Any) -> str | None:
-    # A word is non-blank text; blanks alone are no word at all.
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
@@ -149,11 +141,6 @@ def _entry_matches(entry: dict[str, Any]) -> tuple[VulnerabilityMatch, ...] | No
     return None if any(row is None for row in rows) else tuple(rows)
 
 
-def _entry_scanner(entry: dict[str, Any]) -> str | None:
-    descriptor = entry.get("descriptor")
-    return _word(descriptor.get("name")) if isinstance(descriptor, dict) else None
-
-
 def _report(entry: Any) -> ImageScanReport:
     """One entry as the report the matcher reads; a report that does not
     read, has no digest, no readable time or no database time stays
@@ -164,7 +151,11 @@ def _report(entry: Any) -> ImageScanReport:
     digests = _entry_digests(readable)
     digest = digests[0] if digests else None
     descriptor = readable.get("descriptor")
-    scanned_at = _read_time(descriptor.get("timestamp") if isinstance(descriptor, dict) else None)
+
+    def of(key: str) -> Any:
+        return descriptor.get(key) if isinstance(descriptor, dict) else None
+
+    scanned_at = _read_time(of("timestamp"))
     carried = {"digest": digest, "scanned_at": scanned_at, "digests": digests}
 
     def unknown(reason: str) -> ImageScanReport:
@@ -189,7 +180,7 @@ def _report(entry: Any) -> ImageScanReport:
         status="ok",
         scanned_at=scanned_at,
         feed_updated_at=db_time,
-        scanner=_entry_scanner(entry),
+        scanner=_word(of("name")),
         matches=matches,
         digests=digests,
     )

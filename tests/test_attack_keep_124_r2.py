@@ -211,11 +211,13 @@ def _checked_verdict(
     kube_record: SourceRecord,
 ) -> tuple:
     # What one order must give: a critical that is the newest of its manifest
-    # is never hidden, the oldest affected feed day shows on every finding.
+    # is never hidden, the oldest affected feed day shows on every finding,
+    # and the older affected scan counts for nothing.
     scan, protection, findings, gaps = _judged(order, names, groups, kube_record)
     assert scan.status == "affected", f"order {order}: status {scan.status!r}"
     assert scan.matches[0].severity == "critical", f"order {order}"
     assert any("CVE-2026-9999" in text for _s, _k, text, _l in findings), f"order {order}"
+    assert not any("CVE-2026-0002" in text for _s, _k, text, _l in findings), f"order {order}"
     assert "feed 2026-12-26" in findings[-1][2], f"order {order}"
     return (
         scan.status,
@@ -228,11 +230,12 @@ def _checked_verdict(
 
 
 def test_every_feed_order_of_one_handful_reads_the_same() -> None:
-    """One property for the whole picking: seven scans of two manifests -
-    clean, low, critical twice, an invalid database, no time, a future
-    stamp and an old clean one - judged in every permutation give the same
-    status, reason, findings, gaps and protection, and the critical scans,
-    the newest of their manifest, are never hidden."""
+    """One property for the whole picking: eight scans of two manifests -
+    clean, an invalid database, no time, critical twice, low, a future
+    stamp and an older affected one - judged in every permutation give the
+    same status, reason, findings, gaps and protection, the critical scans,
+    the newest of their manifest, are never hidden, and the older affected
+    scan of a manifest counts for nothing."""
     specs = [
         ("clean", dict(manifest=MANIFEST_A, config=CONFIG_A, clean=True)),
         ("baddb", dict(manifest=MANIFEST_A, config=CONFIG_A, valid=False, clean=True)),
@@ -270,6 +273,16 @@ def test_every_feed_order_of_one_handful_reads_the_same() -> None:
             "future",
             dict(manifest=MANIFEST_B, config=CONFIG_B, scanned="2026-12-27T16:00:00Z", clean=True),
         ),
+        (
+            "old",
+            dict(
+                manifest=MANIFEST_B,
+                config=CONFIG_B,
+                scanned="2026-12-27T06:00:00Z",
+                advisory="CVE-2026-0002",
+                severity="Medium",
+            ),
+        ),
     ]
     names = [name for name, _spec in specs]
     kube_record, scan_obs = _scan_observations([_entry(**spec) for _name, spec in specs])
@@ -277,6 +290,93 @@ def test_every_feed_order_of_one_handful_reads_the_same() -> None:
     first = None
     for order in permutations(names):
         signature = _checked_verdict(order, names, groups, kube_record)
+        if first is None:
+            first = signature
+        else:
+            assert signature == first, f"order {order} changed the verdict"
+
+
+def _checked_two(
+    order: tuple[str, ...],
+    names: list[str],
+    groups: list[list[Observation]],
+    kube_record: SourceRecord,
+) -> tuple:
+    # What one order must give here: the real affected scan speaks over a
+    # clean bill whose database time is in the future, the equal-rank
+    # severity word kept is the first in sorted order, the oldest affected
+    # feed day shows, and the future-dated scan's doubt stands beside as a gap.
+    scan, protection, findings, gaps = _judged(order, names, groups, kube_record)
+    assert scan.status == "affected", f"order {order}: status {scan.status!r}"
+    assert any("CVE-2026-9999" in text for _s, _k, text, _l in findings), f"order {order}"
+    assert not any("(severity" in text for _s, _k, text, _l in findings), f"order {order}"
+    assert "feed 2026-12-26" in findings[-1][2], f"order {order}"
+    assert any("vulnerability feed timestamp is in the future" in gap for gap in gaps), (
+        f"order {order}"
+    )
+    return (
+        scan.status,
+        scan.reason,
+        tuple(findings),
+        tuple(gaps),
+        protection.status,
+        protection.reason,
+    )
+
+
+def test_a_future_database_time_and_equal_rank_words_read_the_same() -> None:
+    """Two more shapes in the same property: a clean scan whose database
+    time is in the future cannot be placed newest over a real affected scan
+    of its manifest, and at equal rank the severity word kept is the first
+    in sorted order - High beside urgent - whatever the order."""
+    specs = [
+        (
+            "affected",
+            dict(
+                manifest=MANIFEST_A,
+                config=CONFIG_A,
+                advisory="CVE-2026-9999",
+                severity="Critical",
+            ),
+        ),
+        (
+            "futuredb",
+            dict(
+                manifest=MANIFEST_A,
+                config=CONFIG_A,
+                scanned="2026-12-27T12:00:00Z",
+                built="2026-12-28T12:00:00Z",
+                clean=True,
+            ),
+        ),
+        (
+            "high",
+            dict(
+                manifest=MANIFEST_B,
+                config=CONFIG_B,
+                advisory="CVE-2026-0001",
+                severity="High",
+                built="2026-12-26T23:30:00Z",
+                link=None,
+            ),
+        ),
+        (
+            "urgent",
+            dict(
+                manifest=MANIFEST_B,
+                config=CONFIG_B,
+                advisory="CVE-2026-0001",
+                severity="urgent",
+                built="2026-12-26T23:30:00Z",
+            ),
+        ),
+    ]
+    names = [name for name, _spec in specs]
+    kube_record, scan_obs = _scan_observations([_entry(**spec) for _name, spec in specs])
+    groups = [scan_obs[i : i + 3] for i in range(0, len(scan_obs), 3)]
+    first = None
+    for order in permutations(names):
+        signature = _checked_two(order, names, groups, kube_record)
         if first is None:
             first = signature
         else:

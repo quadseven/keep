@@ -94,7 +94,12 @@ def _worst_rows(matches: tuple[VulnerabilityMatch, ...]) -> tuple[VulnerabilityM
     for match in matches:
         key = _match_key(match)
         seen = best.get(key)
-        if seen is None or _rank(match.severity) > _rank(seen.severity):
+        rank = _rank(match.severity)
+        if (
+            seen is None
+            or rank > _rank(seen.severity)
+            or (rank == _rank(seen.severity) and match.severity < seen.severity)
+        ):
             best[key] = match
         carry(key, match)
     rows = []
@@ -151,8 +156,7 @@ def _format_finding(match: VulnerabilityMatch, when: datetime | None) -> str:
 
 
 def _timestamp_issue(report: ImageScanReport, now: datetime) -> tuple[str, bool, str] | None:
-    """The freshness verdict from the report's own times: each must be
-    present, zone-aware, not from the future, and young enough."""
+    """Verdict from the report's own times: present, zoned, not future, young enough."""
     for label, moment, max_age in (
         ("image scan", report.scanned_at, DEFAULT_SCAN_MAX_AGE),
         ("vulnerability feed", report.feed_updated_at, DEFAULT_FEED_MAX_AGE),
@@ -228,9 +232,14 @@ def _evaluate_report(
 
 
 def _placed(report: ImageScanReport, now: datetime) -> bool:
-    # Its own time places a scan: present, zoned, not future. The feed does not.
-    moment = report.scanned_at
-    return moment is not None and moment.tzinfo is not None and moment <= now
+    # Both own times usable: present, zoned, not future; a missing feed is judged, not placed out.
+    moment, feed = report.scanned_at, report.feed_updated_at
+    return (
+        moment is not None
+        and moment.tzinfo is not None
+        and moment <= now
+        and (feed is None or (feed.tzinfo is not None and feed <= now))
+    )
 
 
 def _newest_of(group: _Entries) -> _Entries:
