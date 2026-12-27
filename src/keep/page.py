@@ -18,6 +18,8 @@ from keep.security import (
     DeviceReading,
     DeviceSecurity,
     Incident,
+    NoticeEvidence,
+    NoticeMatch,
     Person,
     Security,
 )
@@ -741,6 +743,74 @@ def _folded_incidents(title: str, incidents: list[Incident]) -> str:
     )
 
 
+_NOTICE_SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+_COMPARISON_TEXT = {
+    "older": "is older than",
+    "equal": "meets",
+    "newer": "is newer than",
+}
+
+
+def _binding_severity(match: NoticeMatch) -> str:
+    matched = [item for item in match.evidence if item.comparison == "older"]
+    return min(
+        matched,
+        key=lambda item: _NOTICE_SEVERITY_RANK.get(item.severity, len(_NOTICE_SEVERITY_RANK)),
+    ).severity
+
+
+def _notice_anchor(evidence: NoticeEvidence) -> str:
+    label = f"{escape(evidence.publisher)} {escape(evidence.reference)}"
+    if evidence.link and evidence.link.startswith("https://"):
+        return f'<a href="{escape(evidence.link)}" rel="noreferrer">{label}</a>'
+    return label
+
+
+def _notice_evidence_row(evidence: NoticeEvidence, installed: str | None) -> str:
+    head = f"{_notice_anchor(evidence)} (revised {_time_date(evidence.revised_on)})"
+    if evidence.comparison and installed is not None:
+        body = (
+            f": installed {escape(installed)} {_COMPARISON_TEXT[evidence.comparison]} "
+            f"minimum safe version {escape(evidence.min_safe_version)}, "
+            f"severity {escape(evidence.severity)}. Action: {escape(evidence.action)}"
+        )
+    else:
+        body = f": severity {escape(evidence.severity)}. Action: {escape(evidence.action)}"
+    return f"<li>{head}{body}</li>"
+
+
+def _notice_card(match: NoticeMatch) -> str:
+    meta = [f"Scheme {escape(match.scheme)}"]
+    if match.installed is not None:
+        installed = f"Installed {escape(match.installed)}"
+        if match.version_checked_on:
+            installed += f" (checked {_time_date(match.version_checked_on)})"
+        meta.append(installed)
+    if match.available is not None:
+        meta.append(f"Available {escape(match.available)}")
+    if match.status == "affected":
+        severity = _binding_severity(match)
+        badge = f'<span class="pill {escape(severity)}">{escape(severity)}</span>'
+        rows = [
+            f"<li>Minimum safe version: {escape(match.floor)} "
+            f"(installed {escape(match.installed or '')} is older)</li>"
+        ]
+    elif match.status == "safe":
+        badge = '<span class="state ok">Safe</span>'
+        rows = [f"<li>Meets minimum safe version: {escape(match.floor)} (highest applicable)</li>"]
+    else:
+        badge = '<span class="state wait">Unknown</span>'
+        rows = []
+    rows.extend(_notice_evidence_row(item, match.installed) for item in match.evidence)
+    rows.extend(f'<li class="meta">Unknown: {escape(gap)}</li>' for gap in match.unknown)
+    return (
+        '<article class="dev"><div class="top">'
+        f'{badge} <h3 class="name">{escape(match.product)}</h3></div>'
+        f'<div class="meta">{_join_meta(meta)}</div>'
+        f'<ul role="list">{"".join(rows)}</ul></article>'
+    )
+
+
 def _security_summary(data: Security, open_incidents: int) -> str:
     all_controls = [
         control
@@ -752,7 +822,18 @@ def _security_summary(data: Security, open_incidents: int) -> str:
     ]
     missing_controls = sum(1 for control in all_controls if control.status == "missing")
     unknown_controls = sum(1 for control in all_controls if control.status == "unknown")
+    if data.notices_table:
+        affected_products = sum(1 for match in data.notices if match.status == "affected")
+        affected = (
+            "Affected products",
+            affected_products,
+            "bad" if affected_products else "ok",
+        )
+    else:
+        # No notices tables: the count is unknown, never a claimed zero.
+        affected = ("Affected products", "Unknown", "wait")
     items = (
+        affected,
         ("Open incidents", open_incidents, "bad" if open_incidents else "ok"),
         ("Missing controls", missing_controls, "bad" if missing_controls else "ok"),
         ("Unknown controls", unknown_controls, "wait" if unknown_controls else "ok"),
@@ -783,6 +864,13 @@ def security_page(data: Security | None, now: datetime) -> str:
     closed_incidents = [incident for incident in data.incidents if incident.state != "open"]
     summary = _security_summary(data, len(open_incidents))
     people = "".join(_posture(person, now) for person in data.people)
+    if data.notices_table:
+        notice_cards = "".join(_notice_card(match) for match in data.notices)
+        notices = notice_cards or '<p class="sub" role="status">No product notices recorded.</p>'
+    else:
+        notices = (
+            '<p class="sub" role="status">The security file has no product notices table yet.</p>'
+        )
     if not data.incidents:
         feed = '<p class="sub" role="status">No matched incidents recorded.</p>'
     else:
@@ -795,6 +883,8 @@ def security_page(data: Security | None, now: datetime) -> str:
         heading
         + summary
         + (people or '<p class="sub" role="status">No people recorded.</p>')
+        + "<h2>Product notices</h2>"
+        + notices
         + "<h2>Incident feed</h2>"
         + feed,
         title="Security - Keep",

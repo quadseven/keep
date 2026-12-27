@@ -10,6 +10,7 @@ from datetime import datetime
 from itertools import chain
 from pathlib import Path
 
+from keep import versions
 from keep.collectors.parse import mac
 from keep.inventory import Device, Finding, View, build, device_status
 from keep.model import Kind, Observation, SourceRecord, SourceState
@@ -99,10 +100,45 @@ class Incident:
 
 
 @dataclass(frozen=True)
+class NoticeEvidence:
+    id: int
+    publisher: str
+    reference: str
+    min_safe_version: str
+    severity: str
+    action: str
+    link: str | None
+    revised_on: str
+    # "older", "equal" or "newer" once the installed release compared with the
+    # notice's minimum safe version. None when the comparison is impossible.
+    comparison: str | None
+
+
+@dataclass(frozen=True)
+class NoticeMatch:
+    product: str
+    scheme: str
+    installed: str | None
+    available: str | None
+    version_checked_on: str | None
+    status: str
+    # Highest applicable minimum safe version: the binding floor when affected,
+    # the highest reviewed floor when safe, None when unknown.
+    floor: str | None
+    evidence: list[NoticeEvidence] = field(default_factory=list)
+    unknown: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class Security:
     configured: bool
     people: list[Person] = field(default_factory=list)
     incidents: list[Incident] = field(default_factory=list)
+    notices: list[NoticeMatch] = field(default_factory=list)
+    # False when a configured file predates the notices tables: nothing about
+    # notices is known, so no notice verdict may be shown for such a file.
+    # Meaningful only while configured; the no-file case never reads one.
+    notices_table: bool = True
 
 
 type DeviceKey = tuple[str, str]
@@ -271,6 +307,117 @@ def _incidents(db: sqlite3.Connection) -> list[Incident]:
     return list(incidents.values())
 
 
+_NOTICES_UNMATCHED = "No reviewed notices for this product."
+_STATUS_RANK = {"affected": 0, "unknown": 1, "safe": 2}
+_SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def _highest_floor(scheme: str, floors: list[str]) -> str:
+    highest = floors[0]
+    for floor in floors[1:]:
+        if versions.compare(scheme, floor, highest) == versions.NEWER:
+            highest = floor
+    return highest
+
+
+def _notice_match(product: sqlite3.Row, notices: list[sqlite3.Row]) -> NoticeMatch:
+    scheme = product["version_scheme"]
+    installed = product["installed_version"]
+    evidence: list[NoticeEvidence] = []
+    unknown: list[str] = []
+    for notice in notices:
+        identity = f"{notice['publisher']} {notice['reference']}"
+        if installed is None:
+            comparison = None
+            unknown.append(f"{identity}: no installed release recorded")
+        else:
+            order = versions.compare(scheme, installed, notice["min_safe_version"])
+            comparison = versions.COMPARISON_LABELS.get(order)
+            if comparison is None:
+                unknown.append(
+                    f"{identity}: installed release {installed} does not compare with minimum"
+                    f" safe version {notice['min_safe_version']} under the {scheme} scheme"
+                )
+        evidence.append(
+            NoticeEvidence(
+                notice["id"],
+                notice["publisher"],
+                notice["reference"],
+                notice["min_safe_version"],
+                notice["severity"],
+                notice["action"],
+                notice["link"],
+                notice["revised_on"],
+                comparison,
+            )
+        )
+    matched = [item for item in evidence if item.comparison == "older"]
+    if matched:
+        status = "affected"
+        floor = _highest_floor(scheme, [item.min_safe_version for item in matched])
+    elif unknown or not evidence:
+        status = "unknown"
+        floor = None
+        if not evidence:
+            unknown.append(_NOTICES_UNMATCHED)
+    else:
+        status = "safe"
+        floor = _highest_floor(scheme, [item.min_safe_version for item in evidence])
+    return NoticeMatch(
+        product=product["name"],
+        scheme=scheme,
+        installed=installed,
+        available=product["available_version"],
+        version_checked_on=product["version_checked_on"],
+        status=status,
+        floor=floor,
+        evidence=evidence,
+        unknown=unknown,
+    )
+
+
+def _has_notices_tables(db: sqlite3.Connection) -> bool:
+    """True only when both notices tables exist, so a half-applied upgrade
+    reads the same as a file made before the notices work: no verdicts."""
+    rows = db.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'"
+        " AND name IN ('products', 'product_notices')"
+    )
+    return {row["name"] for row in rows} == {"products", "product_notices"}
+
+
+def _notice_matches(db: sqlite3.Connection) -> list[NoticeMatch]:
+    by_product: dict[int, list[sqlite3.Row]] = defaultdict(list)
+    for row in db.execute("""
+        SELECT id, product_id, publisher, reference, min_safe_version, severity, action,
+               link, revised_on
+        FROM product_notices ORDER BY id
+    """):
+        by_product[row["product_id"]].append(row)
+
+    def order(match: NoticeMatch) -> tuple[int, int, str]:
+        binding = min(
+            (
+                _SEVERITY_RANK.get(item.severity, len(_SEVERITY_RANK))
+                for item in match.evidence
+                if item.comparison == "older"
+            ),
+            default=len(_SEVERITY_RANK),
+        )
+        return _STATUS_RANK[match.status], binding, match.product
+
+    matches = [
+        _notice_match(product, by_product.get(product["id"], []))
+        for product in db.execute("""
+            SELECT id, name, version_scheme, installed_version, available_version,
+                   version_checked_on
+            FROM products ORDER BY name
+        """)
+    ]
+    matches.sort(key=order)
+    return matches
+
+
 def load(
     path: Path | None,
     records: list[SourceRecord],
@@ -322,4 +469,14 @@ def load(
             """)
         ]
         incidents = _incidents(db)
-    return Security(configured=True, people=people, incidents=incidents)
+        # A file made before the notices work has no notices tables; it keeps
+        # its people and incidents, and reports no notice verdict at all.
+        notices_table = _has_notices_tables(db)
+        notices = _notice_matches(db) if notices_table else []
+    return Security(
+        configured=True,
+        people=people,
+        incidents=incidents,
+        notices=notices,
+        notices_table=notices_table,
+    )
