@@ -11,7 +11,8 @@ from itertools import chain
 from pathlib import Path
 
 from keep import versions
-from keep.collectors.parse import mac
+from keep.collectors.parse import mac, text
+from keep.connectors import ConnectorNotice, ConnectorPolicy, ConnectorPolicyCatalog
 from keep.inventory import Device, Finding, View, build, device_status
 from keep.model import Kind, Observation, SourceRecord, SourceState
 from keep.protection import OsLifecycleCatalog, ProtectionAssessment, SupportAssessment
@@ -416,6 +417,52 @@ def _notice_matches(db: sqlite3.Connection) -> list[NoticeMatch]:
     ]
     matches.sort(key=order)
     return matches
+
+
+def connector_policies(path: Path | None) -> ConnectorPolicyCatalog:
+    """Connector release policies from the reviewed notices store.
+
+    Every reviewed product with at least one notice becomes a policy keyed by
+    its name; a managed connector looks its product up there. A file that
+    predates the notices tables, or no file at all, yields an empty catalog:
+    connectors then read unknown with their reason, never compatible.
+    """
+    if path is None:
+        return ConnectorPolicyCatalog(())
+    try:
+        conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)
+    except sqlite3.OperationalError:
+        # No store on disk yet (first run before the init): no policies yet.
+        return ConnectorPolicyCatalog(())
+    with closing(conn) as db:
+        db.row_factory = sqlite3.Row
+        if not _has_notices_tables(db):
+            return ConnectorPolicyCatalog(())
+        by_product: dict[int, list[ConnectorNotice]] = defaultdict(list)
+        for row in db.execute("""
+            SELECT product_id, publisher, reference, min_safe_version, severity, action, link
+            FROM product_notices ORDER BY id
+        """):
+            by_product[row["product_id"]].append(
+                ConnectorNotice(
+                    publisher=row["publisher"] or "",
+                    reference=row["reference"] or "",
+                    min_safe_version=row["min_safe_version"] or "",
+                    severity=row["severity"] or "",
+                    action=row["action"] or "",
+                    link=text(row["link"]),
+                )
+            )
+        policies = [
+            ConnectorPolicy(
+                product=product["name"],
+                scheme=product["version_scheme"],
+                notices=tuple(by_product.get(product["id"], ())),
+            )
+            for product in db.execute("SELECT id, name, version_scheme FROM products ORDER BY name")
+            if by_product.get(product["id"])
+        ]
+        return ConnectorPolicyCatalog(policies)
 
 
 def load(

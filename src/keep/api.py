@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from keep.collectors import parse
+from keep.connectors import ConnectorAssessment, MatchedConnectorNotice
 from keep.inventory import Device, Finding, View
 from keep.model import Observation, SourceRecord
 from keep.protection import ProtectionAssessment, SupportAssessment
@@ -97,6 +98,35 @@ def _finding(f: Finding) -> dict[str, Any]:
     return result
 
 
+def _connector_notice(notice: MatchedConnectorNotice) -> dict[str, Any]:
+    return {
+        "publisher": notice.publisher,
+        "reference": notice.reference,
+        "min_safe_version": notice.min_safe_version,
+        "severity": notice.severity,
+        "action": notice.action,
+        "link": notice.link,
+    }
+
+
+def _connector(assessment: ConnectorAssessment | None) -> dict[str, Any] | None:
+    if assessment is None:
+        return None
+    return {
+        "status": assessment.status,
+        "product": assessment.product,
+        "enrollment_ref": assessment.enrollment_ref,
+        "installed_build": assessment.installed_build,
+        "controller_release": assessment.controller_release,
+        "latest_downloadable_build": assessment.latest_downloadable_build,
+        "minimum_safe_build": assessment.minimum_safe_build,
+        "report_source": assessment.report_source,
+        "reported_at": _when(assessment.reported_at),
+        "reason": assessment.reason,
+        "advisories": [_connector_notice(item) for item in assessment.advisories],
+    }
+
+
 def _protection_assessment(assessment: ProtectionAssessment | None) -> dict[str, Any] | None:
     if assessment is None:
         return None
@@ -139,6 +169,7 @@ def _device(device: Device, status: str) -> dict[str, Any]:
         "identifiers": _identifiers(device),
         "protection": _protection_assessment(device.protection),
         "support": _support_assessment(device.support),
+        "connector": _connector(device.connector),
         "findings": [_finding(f) for f in device.findings],
         "unknown": list(device.gaps),
         "readings": [_reading(o) for o in device.observations],

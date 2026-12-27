@@ -23,6 +23,7 @@ import psycopg
 from keep.collectors import Collector
 from keep.episodes import advance
 from keep.model import (
+    ConnectorBuildReport,
     Kind,
     Observation,
     ProtectionReport,
@@ -95,6 +96,34 @@ def _parse_macs(value: Any) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ValueError("macs must be a list of strings")
     return tuple(value)
+
+
+def _serialize_connector(report: ConnectorBuildReport | None) -> dict[str, Any] | None:
+    if report is None:
+        return None
+    return {
+        "product": report.product,
+        "enrollment_ref": report.enrollment_ref,
+        "installed_build": report.installed_build,
+        "controller_release": report.controller_release,
+        "latest_downloadable_build": report.latest_downloadable_build,
+        "reported_at": _format_dt(report.reported_at),
+    }
+
+
+def _deserialize_connector(raw: Any) -> ConnectorBuildReport | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("connector must be an object or null")
+    return ConnectorBuildReport(
+        product=_req_str(raw, "product"),
+        enrollment_ref=_opt_str(raw, "enrollment_ref"),
+        installed_build=_opt_str(raw, "installed_build"),
+        controller_release=_opt_str(raw, "controller_release"),
+        latest_downloadable_build=_opt_str(raw, "latest_downloadable_build"),
+        reported_at=_parse_dt(raw.get("reported_at"), required=False),
+    )
 
 
 def _deserialize_protection(raw: Any) -> ProtectionReport | None:
@@ -176,6 +205,8 @@ def _serialize_observation(obs: Observation) -> dict[str, Any]:
         }
     if obs.support is not None:
         payload["support"] = asdict(obs.support)
+    if obs.connector is not None:
+        payload["connector"] = _serialize_connector(obs.connector)
     return payload
 
 
@@ -217,6 +248,7 @@ def _deserialize_observation(raw: Any, expected_source: str) -> Observation:
         os_release=_opt_str(raw, "os_release"),
         protection=_deserialize_protection(raw.get("protection")),
         support=_deserialize_support(raw.get("support")),
+        connector=_deserialize_connector(raw.get("connector")),
     )
 
 

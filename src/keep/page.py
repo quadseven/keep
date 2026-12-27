@@ -308,6 +308,30 @@ def _assessment_rows(device: Device, now: datetime) -> list[str]:
     return rows
 
 
+def _connector_rows(device: Device, now: datetime) -> list[str]:
+    """The connector judgment line, after the findings and before the gaps."""
+    assessment = device.connector
+    if assessment is None:
+        return []
+    parts = [f"status {escape(assessment.status)}"]
+    if assessment.installed_build:
+        parts.append(f"installed build {escape(assessment.installed_build)}")
+    if assessment.minimum_safe_build:
+        parts.append(f"floor {escape(assessment.minimum_safe_build)}")
+    if assessment.controller_release:
+        parts.append(f"controller release {escape(assessment.controller_release)}")
+    if assessment.latest_downloadable_build:
+        parts.append(f"latest downloadable {escape(assessment.latest_downloadable_build)}")
+    report_bits = []
+    if assessment.report_source:
+        report_bits.append(escape(assessment.report_source))
+    if assessment.reported_at is not None:
+        report_bits.append(_time_age(assessment.reported_at, now))
+    if report_bits:
+        parts.append(f"report {' / '.join(report_bits)}")
+    return [f'<li class="meta">Connector: {", ".join(parts)}</li>']
+
+
 def _workload_rows(device: Device) -> list[str]:
     """Image digests and parent references, one row per reading that has one."""
     rows: list[str] = []
@@ -332,6 +356,7 @@ def _device(device: Device, now: datetime) -> str:
     offline_seen = _offline_last_seen_map(device, now)
     rows = [_finding_row(finding, device.name, offline_seen) for finding in device.findings]
     rows.extend(_assessment_rows(device, now))
+    rows.extend(_connector_rows(device, now))
     rows.extend(_gap_row(gap) for gap in device.gaps)
     rows.extend(_workload_rows(device))
     body = f'<ul role="list">{"".join(rows)}</ul>' if rows else ""
