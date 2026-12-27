@@ -433,6 +433,9 @@ def _pending_update(
 
 def _findings(observation: Observation, record: SourceRecord, now: datetime) -> list[Finding]:
     o = observation
+    # Provenance travels on the finding itself: when this reading's source did
+    # not read OK, every finding built from it is stale, whatever its kind.
+    stale = record.state is not SourceState.OK
     found: list[Finding] = []
     if o.vulns_critical:
         found.append(
@@ -441,12 +444,17 @@ def _findings(observation: Observation, record: SourceRecord, now: datetime) -> 
                 "vulnerability",
                 f"{o.vulns_critical} critical vulnerabilities",
                 o.link,
+                stale=stale,
             )
         )
     if o.vulns_other:
         found.append(
             Finding(
-                Severity.MEDIUM, "vulnerability", f"{o.vulns_other} other vulnerabilities", o.link
+                Severity.MEDIUM,
+                "vulnerability",
+                f"{o.vulns_other} other vulnerabilities",
+                o.link,
+                stale=stale,
             )
         )
     if o.online is False:
@@ -457,6 +465,7 @@ def _findings(observation: Observation, record: SourceRecord, now: datetime) -> 
                 "offline",
                 f"{unavailable_label(o.kind)}{when}",
                 o.link,
+                stale=stale,
                 last_seen=o.last_seen,
             )
         )
@@ -488,7 +497,7 @@ def _findings(observation: Observation, record: SourceRecord, now: datetime) -> 
             )
         )
     if o.reboot_required:
-        found.append(Finding(Severity.LOW, "reboot", "Reboot required", o.link))
+        found.append(Finding(Severity.LOW, "reboot", "Reboot required", o.link, stale=stale))
     return found
 
 
