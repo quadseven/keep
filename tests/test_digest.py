@@ -5,7 +5,6 @@ from __future__ import annotations
 import inspect
 import json
 import logging
-import re
 import ssl
 import threading
 from contextlib import contextmanager
@@ -1422,10 +1421,14 @@ def _item(name: str = "TEST-HOST-1", number: int = 1, link: str | None = None):
 
 
 def _discord(*items) -> tuple[str, int]:
-    message = digest_module._format_message(date(2026, 1, 10), "chat", items)
-    payload, told = digest_module.discord_payload(message)
-    assert len(payload["content"].encode("utf-16-le")) // 2 <= 2000
-    return payload["content"], told
+    """The text of what fits, and how many items that is."""
+    day = date(2026, 1, 10)
+    told = digest_module.discord_fit(digest_module._format_message(day, "chat", items))
+    message = digest_module._format_message(day, "chat", items[:told])
+    message = replace(message, waiting=len(items) - told)
+    content = digest_module.discord_payload(message)["content"]
+    assert len(content.encode("utf-16-le")) // 2 <= 2000
+    return content, told
 
 
 @pytest.mark.parametrize("name", ["TEST-HOST", "\U0001f5a5" * 40], ids=["plain", "wide letters"])
@@ -1435,7 +1438,7 @@ def test_a_long_digest_is_cut_at_whole_lines_and_says_what_is_missing(name):
     assert header == "Keep daily digest (2026-01-10)"
     assert len(kept) == told > 5
     assert [f"{name} {n:03}" in line for n, line in enumerate(kept)] == [True] * told
-    assert last == f"and {300 - told} more: on the Keep page now, here with the next digest"
+    assert last == f"and {300 - told} more on the Keep page, told here once there is room"
 
 
 def test_a_link_that_would_fill_the_text_goes_and_the_finding_stays():
@@ -1445,47 +1448,78 @@ def test_a_link_that_would_fill_the_text_goes_and_the_finding_stays():
 
 
 @pytest.mark.parametrize(
-    "name",
+    ("name", "shown"),
     [
-        "[workstation](https://phish.example.com)",
-        "nas ```",
-        "a ||b|| **c** __d__ ~~e~~ <@1> <https://phish.example.com>",
-        "back\\",
+        ("[pc](https://phish.example.com)", r"\[pc\](https\://phish.example.com)"),
+        ("nas ```", r"nas \`\`\`"),
+        ("||b|| **c** __d__ ~~e~~ <@1>", r"\|\|b\|\| \*\*c\*\* \_\_d\_\_ \~\~e\~\~ \<@1\>"),
+        ("back\\", r"back\\"),
     ],
 )
-def test_no_name_makes_a_link_or_changes_the_lines_after_it(name):
+def test_no_name_makes_a_link_or_changes_the_lines_after_it(name, shown):
     content, _ = _discord(_item(name), _item("TEST-HOST-2", 2, "https://console.example.com/2"))
-    first, second = content.split("\n")[1:]
-    shown = first.removeprefix("- [critical] ")
-    assert not re.search(r"(?<!\\)(?:\\\\)*[`*_~|\[\]<>]", shown)
-    assert not re.search(r"(?<!\\)://", shown)
-    assert re.sub(r"\\(.)", r"\1", shown).startswith(name + ": ")
-    assert second.endswith(" https://console.example.com/2")
+    assert content.split("\n")[1:] == [
+        f"- [critical] {shown}: 1 critical vulnerabilities"
+        " (action: Review critical vulnerability, episode 1)",
+        "- [critical] TEST-HOST-2: 1 critical vulnerabilities"
+        " (action: Review critical vulnerability, episode 1) https://console.example.com/2",
+    ]
 
 
-def test_what_was_cut_out_is_told_the_next_day(tmp_path: Path, monkeypatch):
+def test_the_longest_names_still_leave_room_for_one_finding():
+    item = replace(_item("*" * 100, link="https://console.example.com/1"), summary="*" * 200)
+    assert _discord(item, replace(item, subject_id="TEST-2"))[1] >= 1
+
+
+@pytest.mark.parametrize("first_send", ["arrives", "is uncertain", "dies"])
+def test_what_had_no_room_is_told_later_however_the_first_send_ends(
+    tmp_path: Path, monkeypatch, first_send
+):
     texts: list[str] = []
 
     def fake_fetch_json(url, *, headers=None, body=None, trust_pem=None, any_success=False):
         texts.append(json.loads(body)["content"])
+        if len(texts) == 1 and first_send == "is uncertain":
+            raise SourceError("timed out", uncertain=True)
+        if len(texts) == 1 and first_send == "dies":
+            raise KeyboardInterrupt
 
     monkeypatch.setattr(digest_module, "fetch_json", fake_fetch_json)
     store = DigestStore(tmp_path / "state.sqlite3")
-    sender = WebhookSender("https://hooks.example.com/chat", payload=digest_module.discord_payload)
+    sender = WebhookSender(
+        "https://hooks.example.com/chat",
+        payload=digest_module.discord_payload,
+        fit=digest_module.discord_fit,
+    )
     hosts = [f"TEST-HOST-{n:02}" for n in range(25)]
-    for day in (DAY1, DAY2, DAY2 + timedelta(days=1), DAY2 + timedelta(days=2)):
+
+    def run(day, sick):
         readings = [
-            _obs(ref=host, name=host, serial=host, vulns_critical=1, at=day) for host in hosts
+            _obs(ref=host, name=host, serial=host, vulns_critical=int(host in sick), at=day)
+            for host in hosts
         ]
-        deliver_daily_digest(
+        return deliver_daily_digest(
             [_ok(*readings, at=day)],
             day,
             store,
             chat_sender=sender,
             email_sender=digest_module.channel_off,
         )
-    assert len(texts) > 1
+
+    if first_send == "dies":
+        with pytest.raises(KeyboardInterrupt):
+            run(DAY1, hosts)
+    else:
+        run(DAY1, hosts)
+    told_first = [host for host in hosts if host in texts[0]]
+    assert 0 < len(told_first) < 25
+    for later in range(1, 4):
+        result = run(DAY1 + timedelta(days=later), hosts)
     assert [sum(host in text for text in texts) for host in hosts] == [1] * 25
+    # The uncertain send speaks for what it carried, and for nothing else.
+    assert len(result.uncertain) == (first_send != "arrives")
+    waited = [host for host in hosts if host not in told_first]
+    assert run(DAY1 + timedelta(days=4), waited).uncertain == ()
 
 
 def test_a_channel_switched_off_fails_nothing_and_speaks_once_it_is_on(tmp_path, monkeypatch):
