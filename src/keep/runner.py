@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 import psycopg
 
 from keep.collectors import Collector
+from keep.episodes import advance
 from keep.model import Kind, Observation, SourceError, SourceFailure, SourceRecord, SourceState
 
 if TYPE_CHECKING:
@@ -347,6 +348,11 @@ class Runner:
             if attempt.state is not SourceState.OK:
                 attempt.last_success = previous.last_success
                 attempt.observations = previous.observations
+                attempt.episodes = previous.episodes
+            else:
+                attempt.episodes = advance(
+                    previous.episodes, previous.last_attempt, now, attempt.observations
+                )
             if attempt.state is SourceState.FAILED and attempt.reason:
                 self.failures.append(SourceFailure(attempt.name, now, attempt.reason))
             self.records[attempt.name] = attempt
@@ -397,8 +403,17 @@ class Runner:
                 future.result()
 
     def _loop(self) -> None:
+        cleaned = None
         while not self.stop.is_set():
             self.collect_once()
+            now = datetime.now(UTC)
+            if self.store is not None and cleaned != now.date():
+                try:
+                    self.store.prune(now)
+                except psycopg.Error as error:
+                    log.warning("inventory_cleanup_failed error=%s", type(error).__name__)
+                else:
+                    cleaned = now.date()
             self.stop.wait(self.interval)
 
     def start(self) -> None:

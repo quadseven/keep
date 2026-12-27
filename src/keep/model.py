@@ -59,6 +59,15 @@ class Observation:
     link: str | None = None
 
 
+@dataclass(frozen=True)
+class UpdateEpisode:
+    """Elapsed confirmed time through the last positive poll, including partial days."""
+
+    target: str | None
+    seconds: float
+    confirmed_at: datetime
+
+
 @dataclass
 class SourceRecord:
     """What Keep knows about a source right now."""
@@ -69,6 +78,7 @@ class SourceRecord:
     last_attempt: datetime | None = None
     last_success: datetime | None = None
     observations: list[Observation] = field(default_factory=list)
+    episodes: dict[tuple[str, str], UpdateEpisode] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
