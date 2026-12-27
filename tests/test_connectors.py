@@ -425,17 +425,24 @@ def test_unnumbered_reference_matches_with_severity_action_and_reviewed_link(
 ):
     _, devices = _advisory_devices(tmp_path, monkeypatch)
 
-    assert devices["conn-meets.example"]["status"] == "healthy"
-    hit_device = devices["conn-advisory.example"]
-    assert hit_device["status"] == "attention"
-    assert hit_device["connector"]["status"] == "outdated"
-    advisories = hit_device["connector"]["advisories"]
+    advisories = devices["conn-advisory.example"]["connector"]["advisories"]
     assert [a["reference"] for a in advisories] == ["PUB-2026-004"]
     assert advisories[0]["publisher"] == "Connector Publisher"
     assert advisories[0]["min_safe_version"] == "2.4.2"
     assert advisories[0]["severity"] == "high"
     assert advisories[0]["action"] == "Upgrade connector to 2.4.2 or later"
     assert advisories[0]["link"] == REVIEWED_NOTICE_LINK
+
+
+def test_an_outdated_build_flags_the_device_and_raises_one_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, devices = _advisory_devices(tmp_path, monkeypatch)
+
+    assert devices["conn-meets.example"]["status"] == "healthy"
+    hit_device = devices["conn-advisory.example"]
+    assert hit_device["status"] == "attention"
+    assert hit_device["connector"]["status"] == "outdated"
 
     assert len(hit_device["findings"]) == 1
     finding = hit_device["findings"][0]
