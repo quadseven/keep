@@ -57,7 +57,7 @@ Keep uses the latest managed `antivirus` assessment where available. For other c
 
 Both report types use `provider`, a timezone-aware `assessed_at`, `definitions_current` and `realtime_enabled`. Active monitoring and current definitions count through 24 hours. Linux also accepts `scan_mode` set to `scheduled` with a successful `last_scan_at` within 24 hours when real-time state is absent. Installation alone leaves protection unknown. Workloads have no endpoint antivirus requirement.
 
-For OS support, supply `os_edition` and `os_release`. Set `KEEP_OS_LIFECYCLE_PATH` on the reader to a JSON file with an `entries` array keyed by exact `edition` and `release`. Each entry includes `source`, `published_on`, `end_of_support_on` and an optional HTTPS `link`. A report can also supply these fields in `os_support`. Use ISO calendar dates. Missing dates leave support unknown. An expired release produces its own finding even with active protection.
+For OS support, supply `os_edition` and `os_release`. Set `KEEP_OS_LIFECYCLE_PATH` on the reader to a JSON file with an `entries` array keyed by exact `edition` and `release`. Each entry includes `source`, `published_on`, `end_of_support_on` and an optional HTTPS `link`. A report can also supply these fields in `os_support`. Use ISO calendar dates. Missing dates leave support unknown. Set `KEEP_OS_LIFECYCLE_PATH` and `KEEP_SECURITY_DB` on the daily digest job too, or its message leaves out what the pages judge by them. An expired release produces its own finding even with active protection.
 
 ### Image vulnerability scans
 

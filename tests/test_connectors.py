@@ -605,3 +605,56 @@ def test_a_store_that_was_never_written_yields_no_policies(tmp_path: Path):
     catalog = security.connector_policies(tmp_path / "absent.sqlite3")
 
     assert catalog.lookup("managed-connector") is None
+
+
+def _notice(reference: str, floor: str) -> ConnectorNotice:
+    return ConnectorNotice(
+        publisher="Connector Publisher",
+        reference=reference,
+        min_safe_version=floor,
+        severity="high",
+        action="Upgrade connector",
+        link=None,
+    )
+
+
+def _notices(*notices: ConnectorNotice) -> ConnectorPolicyCatalog:
+    return ConnectorPolicyCatalog(
+        [ConnectorPolicy(product="managed-connector", scheme="dotted", notices=notices)]
+    )
+
+
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_a_notice_that_cannot_be_compared_never_hides_a_match(bad_first: bool):
+    pair = [_notice("BAD-FLOOR", "not-a-release"), _notice("GOOD", "2.6.0")]
+    catalog = _notices(*(pair if bad_first else reversed(pair)))
+    obs = _connector_obs("conn-two.example", _report(installed_build="2.5.0"))
+    view = build([ok_record(obs, name="ConnectorInventory")], NOW, catalog=catalog)
+    (device,) = view.attention
+    assert device.connector.status == "outdated"
+    assert [a.reference for a in device.connector.advisories] == ["GOOD"]
+    assert [f.severity.name for f in device.findings] == ["HIGH"]
+
+
+def test_a_notice_that_cannot_be_compared_never_clears_a_build():
+    catalog = _notices(_notice("GOOD", "2.4.0"), _notice("BAD-FLOOR", "not-a-release"))
+    obs = _connector_obs("conn-two.example", _report(installed_build="2.5.0"))
+    view = build([ok_record(obs, name="ConnectorInventory")], NOW, catalog=catalog)
+    assert not view.healthy
+    assert view.unknown[0].connector.status == "unknown"
+
+
+def test_a_new_notice_changes_the_next_answer_of_the_same_reading():
+    obs = _connector_obs("conn-kept.example", _report(installed_build="2.5.0"))
+    rows = [ok_record(obs, name="ConnectorInventory")]
+    cache = web_module._InventoryCache()
+    before = cache.get_view(rows, 7, NOW, _notices(_notice("OLD", "2.4.0")))
+    assert before.healthy[0].connector.status == "compatible"
+    index = cache.get_device_index(rows, 7, NOW, _notices(_notice("OLD", "2.4.0")))
+    # The same notices read again are no change.
+    assert cache.get_view(rows, 7, NOW, _notices(_notice("OLD", "2.4.0"))) is before
+
+    renewed = _notices(_notice("OLD", "2.4.0"), _notice("NEW", "2.6.0"))
+    after = cache.get_view(rows, 7, NOW, renewed)
+    assert after.attention[0].connector.status == "outdated"
+    assert cache.get_device_index(rows, 7, NOW, renewed) is not index

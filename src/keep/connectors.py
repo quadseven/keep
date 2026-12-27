@@ -53,6 +53,15 @@ class ConnectorPolicyCatalog:
         for policy in policies:
             self._policies[policy.product.strip().casefold()] = policy
 
+    def __eq__(self, other: object) -> bool:
+        """Equal when they hold the same policies: a kept view is only as good
+        as the notices it was judged by."""
+        if not isinstance(other, ConnectorPolicyCatalog):
+            return NotImplemented
+        return self._policies == other._policies
+
+    __hash__ = None
+
     def lookup(self, product: str | None) -> ConnectorPolicy | None:
         clean = text(product)
         if clean is None:
@@ -135,9 +144,11 @@ def _judgment(
 ) -> tuple[str | None, str, tuple[MatchedConnectorNotice, ...]]:
     """Compare the installed build with every reviewed notice.
 
-    Returns (floor, status, matched notices). floor is None when the build
-    cannot be compared, so no verdict exists.
+    Returns (floor, status, matched notices). floor is None when no verdict
+    exists: no notice matched and at least one could not be compared. A notice
+    that cannot be compared never clears a build and never hides a match.
     """
+    incomparable: str | None = None
     matched: list[MatchedConnectorNotice] = []
     floors: list[str] = []
     if not policy.notices:
@@ -145,13 +156,12 @@ def _judgment(
     for notice in policy.notices:
         order = compare(policy.scheme, installed, notice.min_safe_version)
         if order is None:
-            identity = f"{notice.publisher} {notice.reference}"
-            return (
-                None,
+            incomparable = incomparable or (
                 f"installed build {installed} does not compare with minimum safe version "
-                f"{notice.min_safe_version} of {identity} under the {policy.scheme} scheme",
-                (),
+                f"{notice.min_safe_version} of {notice.publisher} {notice.reference} "
+                f"under the {policy.scheme} scheme"
             )
+            continue
         floors.append(notice.min_safe_version)
         if order < 0:
             matched.append(
@@ -164,6 +174,8 @@ def _judgment(
                     link=_https_link(notice.link),
                 )
             )
+    if not matched and incomparable is not None:
+        return None, incomparable, ()
     if not matched:
         return _highest_floor(policy.scheme, floors), "compatible", ()
     return (

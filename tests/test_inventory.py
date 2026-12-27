@@ -1624,3 +1624,43 @@ def test_a_workload_with_full_evidence_is_not_unknown():
     view = build([workload_record(covered)], NOW)
     assert view.healthy != []
     assert view.unknown == []
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_a_machine_id_two_devices_share_joins_no_third_one(order):
+    entries = [
+        record("Action1", computer("a", serial="TEST-SERIAL-0201", machine_id="TEST-MID-0200")),
+        record(
+            "Proxmox",
+            computer("b", source="Proxmox", serial="TEST-SERIAL-0202", machine_id="TEST-MID-0200"),
+        ),
+        record("Tailscale", computer("c", source="Tailscale", machine_id="TEST-MID-0200")),
+    ]
+    view = build([entries[i] for i in order], NOW)
+    assert sorted(d.name for d in view.healthy) == ["a", "b", "c"]
+    assert len({d.id for d in view.healthy}) == 3
+    assert [sorted(c.device_names) for c in view.conflicts] == [["a", "b"]]
+
+
+def test_two_devices_without_a_serial_on_a_shared_machine_id_keep_their_own_ids():
+    rows = [
+        computer("a", serial="TEST-SERIAL-0211", machine_id="TEST-MID-0210"),
+        computer("b", serial="TEST-SERIAL-0212", machine_id="TEST-MID-0210"),
+        computer("c", machine_id="TEST-MID-0210"),
+        computer("d", machine_id="TEST-MID-0210"),
+    ]
+    view = build([record("Action1", *rows)], NOW)
+    assert len({d.id for d in view.healthy}) == 4
+
+
+def test_a_network_card_still_joins_what_a_shared_machine_id_cannot():
+    card = mac(0x61)
+    rows = [
+        computer("a", serial="TEST-SERIAL-0221", machine_id="TEST-MID-0220", macs=(card,)),
+        computer("b", serial="TEST-SERIAL-0222", machine_id="TEST-MID-0220"),
+    ]
+    third = computer("a-again", source="Proxmox", machine_id="TEST-MID-0220", macs=(card,))
+    view = build([record("Action1", *rows), record("Proxmox", third)], NOW)
+    assert sorted(len(d.observations) for d in view.healthy) == [1, 2]
+    joined = next(d for d in view.healthy if len(d.observations) == 2)
+    assert {o.name for o in joined.observations} == {"a", "a-again"}

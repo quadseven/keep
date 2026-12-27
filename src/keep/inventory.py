@@ -218,6 +218,14 @@ class _Groups:
             index = self.parent[index]
         return index
 
+    def forget_machine_ids(self, shared: frozenset[str]) -> None:
+        """An id that different devices share says nothing in a later join."""
+        if not shared:
+            return
+        for index, value in enumerate(self.machine_ids):
+            kept = set(_machine_id_values(value)) - shared
+            self.machine_ids[index] = kept or None
+
     def union(
         self,
         left: int,
@@ -247,22 +255,40 @@ def _join_single_key(
     *,
     key_kind: str,
     check_machine_id: bool,
-) -> None:
-    first_seen: dict[str, int] = {}
+) -> frozenset[str]:
+    """Join on one key and return the values that different devices share."""
+    members: dict[str, list[int]] = {}
     for index, key in enumerate(keys):
-        if key is None:
+        if key is not None:
+            members.setdefault(key, []).append(index)
+    shared: set[str] = set()
+    for key, indexes in members.items():
+        if len(indexes) < 2:
             continue
-        prev = first_seen.get(key)
-        if prev is None:
-            first_seen[key] = index
-        else:
+        roots = sorted({groups.find(index) for index in indexes})
+        pairs = [
+            (left, right, reason)
+            for position, left in enumerate(roots)
+            for right in roots[position + 1 :]
+            if (reason := _conflict_reason(groups, left, right, check_machine_id=check_machine_id))
+        ]
+        if pairs:
+            # Two devices carry this key, so it cannot say which of them a
+            # third one is. Nothing is joined on it.
+            shared.add(key)
+            groups.conflicts.extend(
+                (key_kind, key, reason, left, right) for left, right, reason in pairs
+            )
+            continue
+        for index in indexes[1:]:
             groups.union(
-                prev,
+                indexes[0],
                 index,
                 key_kind=key_kind,
                 key_value=key,
                 check_machine_id=check_machine_id,
             )
+    return frozenset(shared)
 
 
 def _mac_conflicts(roots: set[int], groups: _Groups) -> bool:
@@ -345,6 +371,7 @@ class _JoinResult:
     buckets: dict[int, list[Observation]]
     join_keys_by_root: dict[int, tuple[JoinKey, ...]]
     quarantined_macs: frozenset[str]
+    shared_machine_ids: frozenset[str]
 
 
 def _collect_join_keys(
@@ -379,7 +406,8 @@ def _join(observations: list[Observation]) -> _JoinResult:
     ]
     groups = _Groups(serials, machine_ids)
     _join_single_key(serials, groups, key_kind="serial", check_machine_id=False)
-    _join_single_key(machine_ids, groups, key_kind="machine_id", check_machine_id=True)
+    shared_ids = _join_single_key(machine_ids, groups, key_kind="machine_id", check_machine_id=True)
+    groups.forget_machine_ids(shared_ids)
     _join_single_key(enrollments, groups, key_kind="enrollment_ref", check_machine_id=True)
     quarantined = _join_macs(ordered, groups)
     buckets: dict[int, list[Observation]] = {}
@@ -396,6 +424,7 @@ def _join(observations: list[Observation]) -> _JoinResult:
         buckets=buckets,
         join_keys_by_root=_collect_join_keys(ordered, groups),
         quarantined_macs=quarantined,
+        shared_machine_ids=shared_ids,
     )
 
 
@@ -712,12 +741,18 @@ def _sorted_joinable_macs(
 
 
 def _device_canonical_key(
-    observations: list[Observation], quarantined_macs: frozenset[str] = frozenset()
+    observations: list[Observation],
+    quarantined_macs: frozenset[str] = frozenset(),
+    shared_machine_ids: frozenset[str] = frozenset(),
 ) -> str:
     serials = _sorted_norm_values(observations, "serial")
     if serials:
         return "serial:" + "\0".join(serials)
-    machine_ids = _sorted_norm_values(observations, "machine_id")
+    machine_ids = [
+        value
+        for value in _sorted_norm_values(observations, "machine_id")
+        if value not in shared_machine_ids
+    ]
     if machine_ids:
         return "machine_id:" + "\0".join(machine_ids)
     macs = _sorted_joinable_macs(observations, quarantined_macs)
@@ -728,9 +763,11 @@ def _device_canonical_key(
 
 
 def _device_id(
-    observations: list[Observation], quarantined_macs: frozenset[str] = frozenset()
+    observations: list[Observation],
+    quarantined_macs: frozenset[str] = frozenset(),
+    shared_machine_ids: frozenset[str] = frozenset(),
 ) -> str:
-    canonical = _device_canonical_key(observations, quarantined_macs)
+    canonical = _device_canonical_key(observations, quarantined_macs, shared_machine_ids)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
     return f"dev-{digest}"
 
@@ -841,6 +878,7 @@ def _device(
     *,
     join_keys: tuple[JoinKey, ...] = (),
     quarantined_macs: frozenset[str] = frozenset(),
+    shared_machine_ids: frozenset[str] = frozenset(),
     lifecycle: OsLifecycleCatalog | None = None,
     catalog: ConnectorPolicyCatalog | None = None,
     destinations: Destinations | None = None,
@@ -910,7 +948,7 @@ def _device(
         observations=ordered,
         findings=findings,
         gaps=gaps,
-        id=_device_id(ordered, quarantined_macs),
+        id=_device_id(ordered, quarantined_macs, shared_machine_ids),
         join_keys=join_keys,
         protection=protection,
         support=support,
@@ -965,6 +1003,7 @@ def build(
             now,
             join_keys=join_result.join_keys_by_root.get(root, ()),
             quarantined_macs=join_result.quarantined_macs,
+            shared_machine_ids=join_result.shared_machine_ids,
             lifecycle=lifecycle,
             catalog=catalog,
             destinations=destinations,
