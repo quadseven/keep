@@ -273,8 +273,10 @@ def fetch_json(
 
     Only a 200 counts, unless ``any_success`` accepts every 2xx with whatever
     body arrives (a webhook owes no JSON) - readers stay strict, senders ask
-    for the lenient reading. With trust_pem, that certificate is the only one
-    accepted; without it, the system trust store and hostname checks apply.
+    for the lenient reading, and a lenient send is delivered once a 2xx is
+    seen, even if the time limit fires on the rest of the answer. With
+    trust_pem, that certificate is the only one accepted; without it, the
+    system trust store and hostname checks apply.
     Errors carry ``uncertain``: true once the request began to go out, false
     only when the peer is known not to have taken it.
     """
@@ -305,6 +307,8 @@ def fetch_json(
         raise SourceError(
             "timed out" if expired.is_set() else _reason(error), uncertain=write_state[0]
         ) from error
-    if expired.is_set():
+    # The late limit is the reader's alone: a lenient exchange only returns
+    # after a 2xx was seen, and a seen 2xx already is the delivery.
+    if expired.is_set() and not any_success:
         raise SourceError("timed out", uncertain=write_state[0])
     return _document(data, any_success)
