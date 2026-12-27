@@ -8,8 +8,18 @@ from collections.abc import Iterable
 from datetime import UTC, date, datetime
 from html import escape
 
-from keep.inventory import Device, Finding, Severity, View, relative_age
+from keep.appliances import ApplianceAssessment
+from keep.inventory import (
+    Device,
+    Finding,
+    JoinConflict,
+    Severity,
+    View,
+    relative_age,
+)
+from keep.links import Destinations, reviewed_link, safe_url
 from keep.model import Kind, SourceFailure, SourceRecord, SourceState
+from keep.protection import ProtectionAssessment, SupportAssessment
 from keep.security import (
     Breach,
     Control,
@@ -17,6 +27,8 @@ from keep.security import (
     DeviceReading,
     DeviceSecurity,
     Incident,
+    NoticeEvidence,
+    NoticeMatch,
     Person,
     Security,
 )
@@ -37,7 +49,7 @@ CONTROL_STATUS_STYLES = {
 }
 
 NOT_COLLECTED = (
-    "Not collected yet: antivirus, Proxmox, Kubernetes, SSH hosts, image SBOM matching. "
+    "Not collected yet: SSH hosts, image SBOM matching. "
     "A device here has been checked only for what its listed sources report."
 )
 MEMORY_NOTE = "Device readings live in memory, so a restart clears them."
@@ -160,6 +172,8 @@ def _source(record: SourceRecord, now: datetime) -> str:
     ]
     if record.reason:
         parts.append(f'<div class="meta">{escape(record.reason)}</div>')
+    if record.last_attempt and record.last_attempt != record.last_success:
+        parts.append(f'<div class="meta">Last attempt {_time_age(record.last_attempt, now)}</div>')
     if record.last_success:
         parts.append(
             f'<div class="meta">{devices} records, read {_time_age(record.last_success, now)}</div>'
@@ -178,53 +192,42 @@ def _sources(records: list[SourceRecord], now: datetime) -> str:
     )
 
 
-def _offline_last_seen_map(
-    device: Device, now: datetime
-) -> dict[tuple[str, str | None], list[datetime]]:
-    seen: dict[tuple[str, str | None], list[datetime]] = {}
-    for observation in device.observations:
-        if observation.online is False and observation.last_seen is not None:
-            key = (
-                f"Offline, last seen {relative_age(observation.last_seen, now)}",
-                observation.link,
-            )
-            seen.setdefault(key, []).append(observation.last_seen)
-    return seen
-
-
-def _finding_summary(
-    finding: Finding, offline_seen: dict[tuple[str, str | None], list[datetime]]
-) -> str:
-    prefix = "Offline, last seen "
-    if finding.kind == "offline" and finding.summary.startswith(prefix):
-        matches = offline_seen.get((finding.summary, finding.link))
-        if matches:
-            moment = matches.pop(0)
-            return f"{prefix}{_time_moment(moment, finding.summary[len(prefix) :])}"
+def _finding_summary(finding: Finding) -> str:
+    """The summary, with the reading's own exact moment when it carries one."""
+    marker = ", last seen "
+    if finding.kind == "offline" and marker in finding.summary and finding.last_seen is not None:
+        prefix, _, age = finding.summary.partition(marker)
+        return f"{prefix}{marker}{_time_moment(finding.last_seen, age)}"
     return escape(finding.summary)
 
 
 def _finding_link(finding: Finding, summary_html: str, device_name: str) -> str:
-    if not (finding.link and finding.link.startswith("https://")):
+    url = safe_url(finding.link)
+    if url is None:
         return summary_html
     clean_name = device_name.strip()
+    if finding.action:
+        aria_attr = (
+            f' aria-label="{escape(f"{finding.action} for {clean_name}")}"' if clean_name else ""
+        )
+        action_link = (
+            f'<a href="{escape(url)}" rel="noreferrer"{aria_attr}>{escape(finding.action)}</a>'
+        )
+        return f"<span>{summary_html} - {action_link}</span>"
     aria_attr = (
         f' aria-label="{escape(f"{finding.summary} for {clean_name}")}"' if clean_name else ""
     )
-    return f'<a href="{escape(finding.link)}" rel="noreferrer"{aria_attr}>{summary_html}</a>'
+    return f'<a href="{escape(url)}" rel="noreferrer"{aria_attr}>{summary_html}</a>'
 
 
-def _finding_row(
-    finding: Finding,
-    device_name: str,
-    offline_seen: dict[tuple[str, str | None], list[datetime]] | None = None,
-) -> str:
+def _finding_row(finding: Finding, device_name: str) -> str:
     label = SEVERITY_LABELS[finding.severity]
-    summary = (
-        _finding_summary(finding, offline_seen)
-        if offline_seen is not None
-        else escape(finding.summary)
-    )
+    summary = _finding_summary(finding)
+    if finding.days_behind is not None:
+        unit = "day" if finding.days_behind == 1 else "days"
+        summary += f" - {finding.days_behind} {unit} behind"
+    if finding.stale:
+        summary += " (stale)"
     summary = _finding_link(finding, summary, device_name)
     return f'<li><span class="pill {label}">{label}</span> {summary}</li>'
 
@@ -233,14 +236,148 @@ def _gap_row(gap: str) -> str:
     return f'<li class="meta">Unknown: {escape(gap)}</li>'
 
 
+def _protection_detail(
+    assessment: ProtectionAssessment | None, av_status: str | None, now: datetime
+) -> str:
+    status = av_status
+    if status is None and assessment is not None and assessment.status != "unknown":
+        status = assessment.status
+    if status is None:
+        return "Unknown"
+    details: list[str] = []
+    if assessment is not None:
+        if assessment.provider:
+            details.append(escape(assessment.provider))
+        if assessment.assessed_at is not None:
+            details.append(f"assessed {_time_age(assessment.assessed_at, now)}")
+        if assessment.stale and assessment.reason:
+            details.append(escape(assessment.reason))
+    label = escape(status)
+    return f"{label} ({', '.join(details)})" if details else label
+
+
+def _support_detail(assessment: SupportAssessment | None, os_support: str | None) -> str:
+    status = os_support
+    if status is None and assessment is not None and assessment.status != "unknown":
+        status = assessment.status
+    if status is None:
+        return "Unknown"
+    details: list[str] = []
+    if assessment is not None:
+        edition_release = " ".join(
+            part for part in (assessment.edition, assessment.release) if part
+        )
+        if edition_release:
+            details.append(escape(edition_release))
+        if assessment.end_of_support_on:
+            prefix = "ended " if assessment.status == "unsupported" else "until "
+            details.append(f"{prefix}{_time_date(assessment.end_of_support_on)}")
+        if assessment.stale and assessment.reason:
+            details.append(escape(assessment.reason))
+    label = escape(status)
+    return f"{label} ({', '.join(details)})" if details else label
+
+
+def _assessment_rows(device: Device, now: datetime) -> list[str]:
+    rows: list[str] = []
+    if device.protection is not None and (
+        device.protection.status not in {"unknown", "not required"}
+        or device.protection.provider is not None
+        or device.protection.assessed_at is not None
+        or device.protection.os_family is not None
+    ):
+        rows.append(
+            f'<li class="meta">Protection: {_protection_detail(device.protection, None, now)}</li>'
+        )
+    if device.support is not None and (
+        device.support.status != "unknown"
+        or device.support.edition is not None
+        or device.support.release is not None
+    ):
+        rows.append(f'<li class="meta">OS support: {_support_detail(device.support, None)}</li>')
+    return rows
+
+
+def _connector_rows(device: Device, now: datetime) -> list[str]:
+    """The connector judgment line, after the findings and before the gaps."""
+    assessment = device.connector
+    if assessment is None:
+        return []
+    parts = [f"status {escape(assessment.status)}"]
+    if assessment.installed_build:
+        parts.append(f"installed build {escape(assessment.installed_build)}")
+    if assessment.minimum_safe_build:
+        parts.append(f"floor {escape(assessment.minimum_safe_build)}")
+    if assessment.controller_release:
+        parts.append(f"controller release {escape(assessment.controller_release)}")
+    if assessment.latest_downloadable_build:
+        parts.append(f"latest downloadable {escape(assessment.latest_downloadable_build)}")
+    report_bits = []
+    if assessment.report_source:
+        report_bits.append(escape(assessment.report_source))
+    if assessment.reported_at is not None:
+        report_bits.append(_time_age(assessment.reported_at, now))
+    if report_bits:
+        parts.append(f"report {' / '.join(report_bits)}")
+    return [f'<li class="meta">Connector: {", ".join(parts)}</li>']
+
+
+def _appliance_row(assessment: ApplianceAssessment, now: datetime) -> str:
+    parts = [escape(assessment.role)]
+    if assessment.firmware_current:
+        fw = escape(assessment.firmware_current)
+        if assessment.firmware_target and assessment.firmware_target != assessment.firmware_current:
+            fw += f" -> {escape(assessment.firmware_target)}"
+        parts.append(f"firmware {fw}")
+    elif assessment.firmware_target:
+        parts.append(f"firmware target {escape(assessment.firmware_target)}")
+    if assessment.pools:
+        pool_summary = ", ".join(f"{escape(p.name)}: {escape(p.state)}" for p in assessment.pools)
+        parts.append(f"pools {pool_summary}")
+    if assessment.reported_at is not None:
+        parts.append(f"reported {_time_age(assessment.reported_at, now)}")
+    if assessment.stale and assessment.reason:
+        parts.append(escape(assessment.reason))
+    return f'<li class="meta">Appliance: {", ".join(parts)}</li>'
+
+
+def _conflict_row(conflict: JoinConflict) -> str:
+    names = " / ".join(escape(name) for name in conflict.device_names)
+    return (
+        f'<li class="meta">Join conflict on {escape(conflict.key_kind)} '
+        f"({escape(conflict.reason)} mismatch across {names})</li>"
+    )
+
+
+def _workload_rows(device: Device) -> list[str]:
+    """Image digests and parent references, one row per reading that has one."""
+    rows: list[str] = []
+    for observation in device.observations:
+        if observation.image_digest:
+            rows.append(f"<li>Image digest: {escape(observation.image_digest)}</li>")
+        if observation.parent_name or observation.parent_ref:
+            parts = []
+            if observation.parent_name:
+                parts.append(escape(observation.parent_name))
+            if observation.parent_ref:
+                parts.append(f'<span class="meta">({escape(observation.parent_ref)})</span>')
+            rows.append(f"<li>Parent: {' '.join(parts)}</li>")
+    return rows
+
+
 def _device(device: Device, now: datetime) -> str:
     kinds = ", ".join(sorted(kind.value for kind in device.kinds if kind is not Kind.CLIENT))
     meta = _join_meta(
         escape(part) for part in (kinds, device.detail, ", ".join(device.sources)) if part
     )
-    offline_seen = _offline_last_seen_map(device, now)
-    rows = [_finding_row(finding, device.name, offline_seen) for finding in device.findings]
+    rows = [_finding_row(finding, device.name) for finding in device.findings]
+    rows.extend(_assessment_rows(device, now))
+    rows.extend(_connector_rows(device, now))
+    if device.appliance is not None:
+        rows.append(_appliance_row(device.appliance, now))
+    rows.extend(_conflict_row(conflict) for conflict in device.join_conflicts)
     rows.extend(_gap_row(gap) for gap in device.gaps)
+    rows.extend(_workload_rows(device))
     body = f'<ul role="list">{"".join(rows)}</ul>' if rows else ""
     return (
         f'<article class="dev"><div class="top"><h3 class="name">{escape(device.name)}</h3>'
@@ -558,14 +695,16 @@ def _device_security(device: DeviceSecurity, now: datetime) -> str:
     findings = "".join(_finding_row(finding, device.name) for finding in device.findings)
     readings = "".join(_device_reading(reading, now) for reading in device.readings)
     gaps = "".join(_gap_row(gap) for gap in device.unknown)
+    antivirus = _protection_detail(device.protection, device.av_status, now)
+    os_support = _support_detail(device.support, device.os_support)
     return (
         f'<li><div class="top"><h4 class="name">{escape(device.name)}</h4>'
         f'<span class="meta">{escape(device.status)}</span></div><ul role="list">'
         f"{findings}"
         f"{readings or '<li>No device reading available.</li>'}"
         f"{gaps}"
-        f"<li>Antivirus: {_known(device.av_status)}</li>"
-        f"<li>OS support: {_known(device.os_support)}</li></ul></li>"
+        f"<li>Antivirus: {antivirus}</li>"
+        f"<li>OS support: {os_support}</li></ul></li>"
     )
 
 
@@ -648,6 +787,81 @@ def _folded_incidents(title: str, incidents: list[Incident]) -> str:
     )
 
 
+_NOTICE_SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+_COMPARISON_TEXT = {
+    "older": "is older than",
+    "equal": "meets",
+    "newer": "is newer than",
+}
+
+
+def _binding_severity(match: NoticeMatch) -> str:
+    matched = [item for item in match.evidence if item.comparison == "older"]
+    return min(
+        matched,
+        key=lambda item: _NOTICE_SEVERITY_RANK.get(item.severity, len(_NOTICE_SEVERITY_RANK)),
+    ).severity
+
+
+def _notice_anchor(evidence: NoticeEvidence, destinations: Destinations | None) -> str:
+    label = f"{escape(evidence.publisher)} {escape(evidence.reference)}"
+    url = reviewed_link(evidence.link, destinations)
+    if url is not None:
+        return f'<a href="{escape(url)}" rel="noreferrer">{label}</a>'
+    return label
+
+
+def _notice_evidence_row(
+    evidence: NoticeEvidence,
+    installed: str | None,
+    destinations: Destinations | None,
+) -> str:
+    head = f"{_notice_anchor(evidence, destinations)} (revised {_time_date(evidence.revised_on)})"
+    if evidence.comparison and installed is not None:
+        body = (
+            f": installed {escape(installed)} {_COMPARISON_TEXT[evidence.comparison]} "
+            f"minimum safe version {escape(evidence.min_safe_version)}, "
+            f"severity {escape(evidence.severity)}. Action: {escape(evidence.action)}"
+        )
+    else:
+        body = f": severity {escape(evidence.severity)}. Action: {escape(evidence.action)}"
+    return f"<li>{head}{body}</li>"
+
+
+def _notice_card(match: NoticeMatch, destinations: Destinations | None) -> str:
+    meta = [f"Scheme {escape(match.scheme)}"]
+    if match.installed is not None:
+        installed = f"Installed {escape(match.installed)}"
+        if match.version_checked_on:
+            installed += f" (checked {_time_date(match.version_checked_on)})"
+        meta.append(installed)
+    if match.available is not None:
+        meta.append(f"Available {escape(match.available)}")
+    if match.status == "affected":
+        severity = _binding_severity(match)
+        badge = f'<span class="pill {escape(severity)}">{escape(severity)}</span>'
+        rows = [
+            f"<li>Minimum safe version: {escape(match.floor)} "
+            f"(installed {escape(match.installed or '')} is older)</li>"
+        ]
+    elif match.status == "safe":
+        badge = '<span class="state ok">Safe</span>'
+        rows = [f"<li>Meets minimum safe version: {escape(match.floor)} (highest applicable)</li>"]
+    else:
+        badge = '<span class="state wait">Unknown</span>'
+        rows = []
+    rows.extend(
+        _notice_evidence_row(item, match.installed, destinations) for item in match.evidence
+    )
+    rows.extend(f'<li class="meta">Unknown: {escape(gap)}</li>' for gap in match.unknown)
+    return (
+        '<article class="dev"><div class="top">'
+        f'{badge} <h3 class="name">{escape(match.product)}</h3></div>'
+        f'<div class="meta">{_join_meta(meta)}</div>'
+        f'<ul role="list">{"".join(rows)}</ul></article>'
+    )
+
+
 def _security_summary(data: Security, open_incidents: int) -> str:
     all_controls = [
         control
@@ -659,7 +873,18 @@ def _security_summary(data: Security, open_incidents: int) -> str:
     ]
     missing_controls = sum(1 for control in all_controls if control.status == "missing")
     unknown_controls = sum(1 for control in all_controls if control.status == "unknown")
+    if data.notices_table:
+        affected_products = sum(1 for match in data.notices if match.status == "affected")
+        affected = (
+            "Affected products",
+            affected_products,
+            "bad" if affected_products else "ok",
+        )
+    else:
+        # No notices tables: the count is unknown, never a claimed zero.
+        affected = ("Affected products", "Unknown", "wait")
     items = (
+        affected,
         ("Open incidents", open_incidents, "bad" if open_incidents else "ok"),
         ("Missing controls", missing_controls, "bad" if missing_controls else "ok"),
         ("Unknown controls", unknown_controls, "wait" if unknown_controls else "ok"),
@@ -671,7 +896,11 @@ def _security_summary(data: Security, open_incidents: int) -> str:
     return f'<section class="src" aria-label="Security triage summary">{cards}</section>'
 
 
-def security_page(data: Security | None, now: datetime) -> str:
+def security_page(
+    data: Security | None,
+    now: datetime,
+    destinations: Destinations | None = None,
+) -> str:
     nav = _header("/security")
     heading = "<h1>Security</h1>"
     if data is None:
@@ -690,6 +919,13 @@ def security_page(data: Security | None, now: datetime) -> str:
     closed_incidents = [incident for incident in data.incidents if incident.state != "open"]
     summary = _security_summary(data, len(open_incidents))
     people = "".join(_posture(person, now) for person in data.people)
+    if data.notices_table:
+        notice_cards = "".join(_notice_card(match, destinations) for match in data.notices)
+        notices = notice_cards or '<p class="sub" role="status">No product notices recorded.</p>'
+    else:
+        notices = (
+            '<p class="sub" role="status">The security file has no product notices table yet.</p>'
+        )
     if not data.incidents:
         feed = '<p class="sub" role="status">No matched incidents recorded.</p>'
     else:
@@ -702,6 +938,8 @@ def security_page(data: Security | None, now: datetime) -> str:
         heading
         + summary
         + (people or '<p class="sub" role="status">No people recorded.</p>')
+        + "<h2>Product notices</h2>"
+        + notices
         + "<h2>Incident feed</h2>"
         + feed,
         title="Security - Keep",

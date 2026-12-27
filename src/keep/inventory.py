@@ -9,12 +9,22 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import IntEnum
 
+from keep.appliances import ApplianceAssessment, assess_appliance
 from keep.collectors.parse import mac
+from keep.connectors import ConnectorAssessment, ConnectorPolicyCatalog, assess_connector
+from keep.links import Destinations, safe_url
 from keep.model import Kind, Observation, SourceRecord, SourceState
+from keep.protection import (
+    OsLifecycleCatalog,
+    ProtectionAssessment,
+    SupportAssessment,
+    assess_protection,
+    assess_support,
+)
 
 
 class Severity(IntEnum):
@@ -30,6 +40,15 @@ class Finding:
     kind: str
     summary: str
     link: str | None = None
+    days_behind: int | None = None
+    stale: bool = False
+    action: str | None = None
+    # The reading's own exact moment for offline findings, so the page never
+    # has to re-pair a rendered row with its observation.
+    last_seen: datetime | None = None
+    # The source whose reading produced the finding, so recovery can be
+    # proved by that source alone; derived findings carry none.
+    source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +90,11 @@ class Device:
     id: str = ""
     join_keys: tuple[JoinKey, ...] = ()
     join_conflicts: tuple[JoinConflict, ...] = ()
+    protection: ProtectionAssessment | None = None
+    support: SupportAssessment | None = None
+    # Release-policy judgment of this device's connector build reports.
+    connector: ConnectorAssessment | None = None
+    appliance: ApplianceAssessment | None = None
 
     @property
     def worst(self) -> Severity:
@@ -145,7 +169,7 @@ def _merge_machine_ids(left: _MachineIds, right: _MachineIds) -> _MachineIds:
     return left
 
 
-_KEY_KIND_ORDER = {"serial": 0, "machine_id": 1, "mac": 2}
+_KEY_KIND_ORDER = {"serial": 0, "machine_id": 1, "enrollment_ref": 2, "mac": 3}
 type _AcceptedLink = tuple[str, str, int, int]
 type _RawConflict = tuple[str, str, str, int, int]
 
@@ -343,9 +367,13 @@ def _join(observations: list[Observation]) -> _JoinResult:
     ordered = sorted(observations, key=_observation_key)
     serials = [_norm_key(o.serial) for o in ordered]
     machine_ids = [_norm_key(o.machine_id) for o in ordered]
+    enrollments = [
+        _norm_key(o.connector.enrollment_ref) if o.connector is not None else None for o in ordered
+    ]
     groups = _Groups(serials, machine_ids)
     _join_single_key(serials, groups, key_kind="serial", check_machine_id=False)
     _join_single_key(machine_ids, groups, key_kind="machine_id", check_machine_id=True)
+    _join_single_key(enrollments, groups, key_kind="enrollment_ref", check_machine_id=True)
     quarantined = _join_macs(ordered, groups)
     buckets: dict[int, list[Observation]] = {}
     for index, observation in enumerate(ordered):
@@ -392,8 +420,33 @@ def relative_age_valid_until(moment: datetime, now: datetime) -> datetime:
     return moment + timedelta(seconds=next_seconds)
 
 
-def _findings(observation: Observation, now: datetime) -> list[Finding]:
+def unavailable_label(kind: Kind) -> str:
+    """A workload that fails its readiness is unready, not offline."""
+    return "Unready" if kind is Kind.WORKLOAD else "Offline"
+
+
+def _pending_update(
+    record: SourceRecord, item: Observation, metric: str, severity: Severity, summary: str
+) -> Finding:
+    episode = record.episodes.get((item.ref, metric))
+    days = int(episode.seconds // 86400) if episode else None
+    kind = "firmware" if metric == "firmware_pending" else "updates"
+    return Finding(
+        severity,
+        kind,
+        summary,
+        item.link,
+        days,
+        record.state is not SourceState.OK,
+        source=item.source,
+    )
+
+
+def _findings(observation: Observation, record: SourceRecord, now: datetime) -> list[Finding]:
     o = observation
+    # Provenance travels on the finding itself: when this reading's source did
+    # not read OK, every finding built from it is stale, whatever its kind.
+    stale = record.state is not SourceState.OK
     found: list[Finding] = []
     if o.vulns_critical:
         found.append(
@@ -402,35 +455,97 @@ def _findings(observation: Observation, now: datetime) -> list[Finding]:
                 "vulnerability",
                 f"{o.vulns_critical} critical vulnerabilities",
                 o.link,
+                stale=stale,
+                source=o.source,
             )
         )
     if o.vulns_other:
         found.append(
             Finding(
-                Severity.MEDIUM, "vulnerability", f"{o.vulns_other} other vulnerabilities", o.link
+                Severity.MEDIUM,
+                "vulnerability",
+                f"{o.vulns_other} other vulnerabilities",
+                o.link,
+                stale=stale,
+                source=o.source,
             )
         )
     if o.online is False:
         when = f", last seen {relative_age(o.last_seen, now)}" if o.last_seen else ""
-        found.append(Finding(Severity.HIGH, "offline", f"Offline{when}", o.link))
-    if o.updates_critical:
         found.append(
             Finding(
-                Severity.HIGH, "updates", f"{o.updates_critical} critical updates missing", o.link
+                Severity.HIGH,
+                "offline",
+                f"{unavailable_label(o.kind)}{when}",
+                o.link,
+                stale=stale,
+                last_seen=o.last_seen,
+                source=o.source,
+            )
+        )
+    if o.updates_critical:
+        found.append(
+            _pending_update(
+                record,
+                o,
+                "updates_critical",
+                Severity.HIGH,
+                f"{o.updates_critical} critical updates missing",
             )
         )
     if o.updates_other:
         found.append(
-            Finding(Severity.MEDIUM, "updates", f"{o.updates_other} other updates missing", o.link)
+            _pending_update(
+                record,
+                o,
+                "updates_other",
+                Severity.MEDIUM,
+                f"{o.updates_other} other updates missing",
+            )
         )
-    if o.firmware_pending:
+    if o.firmware_pending and (o.appliance is None or o.appliance.role != "router"):
         target = f": {o.firmware_target}" if o.firmware_target else ""
         found.append(
-            Finding(Severity.MEDIUM, "firmware", f"Firmware update available{target}", o.link)
+            _pending_update(
+                record, o, "firmware_pending", Severity.MEDIUM, f"Firmware update available{target}"
+            )
         )
     if o.reboot_required:
-        found.append(Finding(Severity.LOW, "reboot", "Reboot required", o.link))
+        found.append(
+            Finding(Severity.LOW, "reboot", "Reboot required", o.link, stale=stale, source=o.source)
+        )
     return found
+
+
+def _is_connector_inventory_only(observation: Observation) -> bool:
+    """True when the observation carries only a connector build report.
+
+    Such a reading has no update, vulnerability, online, or firmware signal,
+    so the generic per-kind gap questions do not apply to it.
+    """
+    return (
+        observation.connector is not None
+        and observation.online is None
+        and observation.firmware_pending is None
+        and observation.updates_critical is None
+        and observation.updates_other is None
+        and observation.vulns_critical is None
+        and observation.vulns_other is None
+        and observation.reboot_required is None
+    )
+
+
+def _is_local_protection_only(observation: Observation) -> bool:
+    return (
+        observation.protection is not None
+        and observation.protection.source_kind == "local"
+        and observation.online is None
+        and observation.updates_critical is None
+        and observation.updates_other is None
+        and observation.vulns_critical is None
+        and observation.vulns_other is None
+        and observation.reboot_required is None
+    )
 
 
 def _gaps(observation: Observation, record: SourceRecord) -> list[str]:
@@ -438,6 +553,10 @@ def _gaps(observation: Observation, record: SourceRecord) -> list[str]:
     gaps: list[str] = []
     if record.state is not SourceState.OK:
         gaps.append(f"{o.source} reading is stale: {record.reason or 'not read'}")
+    if _is_connector_inventory_only(o) or _is_local_protection_only(o):
+        return gaps
+    if o.appliance is not None:
+        return gaps
     if o.online is None:
         gaps.append(f"{o.source} did not report online state")
     if o.kind is Kind.COMPUTER:
@@ -452,13 +571,29 @@ def _gaps(observation: Observation, record: SourceRecord) -> list[str]:
                 gaps.append(f"{o.source} did not report {label}")
     if o.kind is Kind.NETWORK_DEVICE and o.firmware_pending is None:
         gaps.append(f"{o.source} did not report firmware state")
+    if o.kind is Kind.WORKLOAD:
+        # A ready workload with no scan evidence is not a clean workload.
+        if o.vulns_critical is None:
+            gaps.append(f"{o.source} did not report critical vulnerabilities")
+        if o.vulns_other is None:
+            gaps.append(f"{o.source} did not report other vulnerabilities")
+        if o.image_digest is None:
+            gaps.append(f"{o.source} did not report the image digest")
     return gaps
 
 
 _KIND_PRIORITY = {
     Kind.COMPUTER: 0,
     Kind.NETWORK_DEVICE: 1,
-    Kind.CLIENT: 2,
+    Kind.WORKLOAD: 2,
+    Kind.CLIENT: 3,
+}
+
+_SEVERITY_BY_NAME = {
+    "low": Severity.LOW,
+    "medium": Severity.MEDIUM,
+    "high": Severity.HIGH,
+    "critical": Severity.CRITICAL,
 }
 
 
@@ -501,8 +636,14 @@ def _observation_key(
     )
 
 
-def _finding_key(finding: Finding) -> tuple[int, str, str, str]:
-    return (-int(finding.severity), finding.kind, finding.summary, finding.link or "")
+def _finding_key(finding: Finding) -> tuple[int, str, str, str, str]:
+    return (
+        -int(finding.severity),
+        finding.kind,
+        finding.summary,
+        finding.link or "",
+        finding.action or "",
+    )
 
 
 def _sorted_norm_values(observations: list[Observation], attr: str) -> list[str]:
@@ -598,6 +739,48 @@ def _attach_conflicts(
     return tuple(sorted(all_conflicts, key=_conflict_sort_key))
 
 
+def _apply_destinations(
+    findings: list[Finding],
+    observation: Observation,
+    destinations: Destinations | None,
+) -> list[Finding]:
+    resolved: list[Finding] = []
+    for finding in findings:
+        if destinations is not None:
+            action, link = destinations.resolve(finding.kind, observation)
+        else:
+            action, link = finding.action, safe_url(finding.link)
+        if action != finding.action or link != finding.link:
+            finding = replace(finding, link=link, action=action)
+        resolved.append(finding)
+    return resolved
+
+
+def _filter_links(findings: list[Finding], destinations: Destinations | None) -> list[Finding]:
+    """The one gate every link passes after the findings are gathered.
+
+    Plain rule: when a reviewed-host list is set, no link of a finding
+    leaves it - protection, OS support, and connector advisory links from
+    the reviewed stores included.
+    """
+    allowed = destinations.allowed_hosts if destinations is not None else None
+    gated: list[Finding] = []
+    for finding in findings:
+        link = safe_url(finding.link, allowed_hosts=allowed)
+        action = finding.action if link is not None else None
+        if link != finding.link or action != finding.action:
+            finding = replace(finding, link=link, action=action)
+        gated.append(finding)
+    return gated
+
+
+def _to_findings(raw: list[tuple[str, str, str, str | None]], *, stale: bool) -> list[Finding]:
+    return [
+        Finding(_SEVERITY_BY_NAME[severity], kind, summary, link, stale=stale)
+        for severity, kind, summary, link in raw
+    ]
+
+
 def _device(
     group: list[Observation],
     by_source: dict[str, SourceRecord],
@@ -605,38 +788,65 @@ def _device(
     *,
     join_keys: tuple[JoinKey, ...] = (),
     quarantined_macs: frozenset[str] = frozenset(),
+    lifecycle: OsLifecycleCatalog | None = None,
+    catalog: ConnectorPolicyCatalog | None = None,
+    destinations: Destinations | None = None,
 ) -> Device:
-    if len(group) == 1:
-        observation = group[0]
-        findings = _findings(observation, now)
-        if len(findings) > 1:
-            findings.sort(key=_finding_key)
-        return Device(
-            name=observation.name.strip() or observation.name,
-            kinds={observation.kind},
-            observations=group,
-            findings=findings,
-            gaps=_gaps(observation, by_source[observation.source]),
-            id=_device_id(group, quarantined_macs),
-            join_keys=join_keys,
-        )
-    ordered = sorted(group, key=_observation_key)
+    ordered = group if len(group) == 1 else sorted(group, key=_observation_key)
     name = ordered[0].name.strip() or ordered[0].name
     findings = []
-    gaps: list[str] = []
+    gaps = []
     for observation in ordered:
-        findings.extend(_findings(observation, now))
-        gaps.extend(_gaps(observation, by_source[observation.source]))
+        record = by_source[observation.source]
+        findings.extend(
+            _apply_destinations(
+                _findings(observation, record, now),
+                observation,
+                destinations,
+            )
+        )
+        gaps.extend(_gaps(observation, record))
+    kinds = {o.kind for o in ordered}
+    protection, alerts, missing = assess_protection(ordered, kinds, by_source, now)
+    support, support_alerts, support_gaps = assess_support(
+        ordered, kinds, by_source, now, lifecycle
+    )
+    findings.extend(_to_findings(alerts, stale=protection.stale))
+    findings.extend(_to_findings(support_alerts, stale=support is not None and support.stale))
+    gaps.extend(missing)
+    gaps.extend(support_gaps)
+    connector, connector_findings, connector_gaps = assess_connector(
+        ordered, by_source, now, catalog
+    )
+    findings.extend(
+        _to_findings(
+            connector_findings,
+            stale=connector is not None and connector.status == "stale",
+        )
+    )
+    for gap in connector_gaps:
+        if gap not in gaps:
+            gaps.append(gap)
+    appliance, app_findings, app_gaps = assess_appliance(ordered, by_source, now)
+    findings.extend(_to_findings(app_findings, stale=appliance is not None and appliance.stale))
+    findings = _filter_links(findings, destinations)
+    for gap in app_gaps:
+        if gap not in gaps:
+            gaps.append(gap)
     if len(findings) > 1:
         findings.sort(key=_finding_key)
     return Device(
         name=name,
-        kinds={o.kind for o in ordered},
+        kinds=kinds,
         observations=ordered,
         findings=findings,
         gaps=gaps,
         id=_device_id(ordered, quarantined_macs),
         join_keys=join_keys,
+        protection=protection,
+        support=support,
+        connector=connector,
+        appliance=appliance,
     )
 
 
@@ -657,7 +867,14 @@ def _bucket(device: Device, view: View) -> list[Device]:
     return view.unknown if status == "unknown" else view.healthy
 
 
-def build(records: Iterable[SourceRecord], now: datetime) -> View:
+def build(
+    records: Iterable[SourceRecord],
+    now: datetime,
+    *,
+    lifecycle: OsLifecycleCatalog | None = None,
+    catalog: ConnectorPolicyCatalog | None = None,
+    destinations: Destinations | None = None,
+) -> View:
     records = list(records)
     by_source = {record.name: record for record in records}
     observations = [o for record in records for o in record.observations]
@@ -671,6 +888,9 @@ def build(records: Iterable[SourceRecord], now: datetime) -> View:
             now,
             join_keys=join_result.join_keys_by_root.get(root, ()),
             quarantined_macs=join_result.quarantined_macs,
+            lifecycle=lifecycle,
+            catalog=catalog,
+            destinations=destinations,
         )
         devices_by_root[root] = device
         _bucket(device, view).append(device)

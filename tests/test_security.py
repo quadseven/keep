@@ -46,6 +46,8 @@ def test_security_is_linked_and_read_only():
         "configured": False,
         "people": [],
         "incidents": [],
+        "notices": [],
+        "notices_table": True,
     }
     for path in ("/security", "/api/v1/security"):
         assert web.post(path, headers=HEADERS).status_code == 405
@@ -148,16 +150,22 @@ def test_a_claimed_control_or_breach_status_requires_a_valid_date(security_db):
 
 @pytest.fixture
 def security_with_devices(security_db):
-    with closing(sqlite3.connect(security_db)) as db:
+    with closing(sqlite3.connect(security_db)) as db, db:
         db.execute("PRAGMA synchronous = OFF")
-        db.executescript("""
+        db.execute(
+            """
             INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
                 (1, 'Action1', 'TEST-ENDPOINT-1', 'TEST-LABEL-1'),
-                (1, 'UniFi', '00:00:5e:00:53:01', 'TEST-LABEL-1'),
-                (1, 'UniFi', '00:00:5e:00:53:02', 'TEST-LABEL-2'),
+                (1, 'UniFi', ?, 'TEST-LABEL-1'),
+                (1, 'UniFi', ?, 'TEST-LABEL-2'),
                 (1, 'Action1', 'TEST-ENDPOINT-4', 'TEST-UNREAD'),
                 (2, 'Action1', 'TEST-ENDPOINT-3', 'TEST-LABEL-3');
-        """)
+        """,
+            (
+                mac(1),
+                mac(2),
+            ),
+        )
     worst = obs(
         "TEST-WORST <i>",
         ref="TEST-ENDPOINT-1",
@@ -545,20 +553,23 @@ def test_load_reuses_supplied_device_index_and_matches_standalone_output(monkeyp
 def test_device_owners_match_case_insensitive_source_ref_and_normalized_macs(security_db):
     # RFC 7042 documentation range (00:00:5E:00:53:xx); hyphenated literals are
     # hyphen-formatted variants of 00:00:5E:00:53:xx to test normalization.
-    with closing(sqlite3.connect(security_db)) as db:
-        db.executescript("""
+    with closing(sqlite3.connect(security_db)) as db, db:
+        db.execute(
+            """
             INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
                 (1, 'action1', '  test-endpoint-1  ', 'TEST-LABEL-1'),
                 -- RFC 7042 documentation range (00:00:5E:00:53:xx), hyphen-formatted variant
                 (1, 'UNIFI', '00-00-5E-00-53-01', 'TEST-LABEL-1'),
                 -- RFC 7042 documentation range (00:00:5E:00:53:xx)
-                (1, '  UniFi  ', '00:00:5E:00:53:02', 'TEST-LABEL-2');
-        """)
+                (1, '  UniFi  ', ?, 'TEST-LABEL-2');
+        """,
+            (mac(2).upper(),),
+        )
     computer = obs(
         "TEST-JOINED-HOST",
         ref="TEST-ENDPOINT-1",
         # RFC 7042 documentation range (00:00:5E:00:53:xx), hyphen-formatted variant
-        # of 00:00:5e:00:53:01 to test normalization.
+        # of the first fixture to test normalization.
         macs=("00-00-5E-00-53-01",),
         updates_critical=3,
     )
@@ -571,15 +582,15 @@ def test_device_owners_match_case_insensitive_source_ref_and_normalized_macs(sec
                 source="UniFi",
                 kind=Kind.CLIENT,
                 # RFC 7042 documentation range (00:00:5E:00:53:xx)
-                ref="00:00:5e:00:53:01",
-                macs=("00:00:5e:00:53:01",),
+                ref=mac(1),
+                macs=(mac(1),),
             ),
             obs(
                 "TEST-SWITCH",
                 source="UniFi",
                 kind=Kind.NETWORK_DEVICE,
                 # RFC 7042 documentation range (00:00:5E:00:53:xx), hyphen-formatted variant
-                # of 00:00:5e:00:53:02 to test normalization.
+                # of the second fixture to test normalization.
                 ref="00-00-5e-00-53-02",
                 macs=("00-00-5e-00-53-02",),
                 firmware_pending=True,
@@ -597,13 +608,16 @@ def test_device_owners_match_case_insensitive_source_ref_and_normalized_macs(sec
 
 
 def test_device_owners_deduplicate_equivalent_unmatched_keys_and_ignore_blank_keys(security_db):
-    with closing(sqlite3.connect(security_db)) as db:
-        db.executescript("""
+    with closing(sqlite3.connect(security_db)) as db, db:
+        db.execute(
+            """
             INSERT INTO device_owners (person_id, source, source_ref, label) VALUES
-                (1, 'UniFi', '00:00:5E:00:53:09', 'TEST-OFFLINE-A'),
+                (1, 'UniFi', ?, 'TEST-OFFLINE-A'),
                 (1, 'unifi', '00-00-5e-00-53-09', 'TEST-OFFLINE-B'),
                 (1, '   ', '   ', 'TEST-BLANK-OWNER');
-        """)
+        """,
+            (mac(9).upper(),),
+        )
     blank_record = SourceRecord(
         "   ",
         SourceState.OK,
@@ -621,6 +635,8 @@ def test_device_owners_deduplicate_equivalent_unmatched_keys_and_ignore_blank_ke
             "worst": None,
             "findings": [],
             "unknown": [],
+            "protection": None,
+            "support": None,
         },
         {
             "name": "TEST-OFFLINE-A",
@@ -631,6 +647,8 @@ def test_device_owners_deduplicate_equivalent_unmatched_keys_and_ignore_blank_ke
             "worst": None,
             "findings": [],
             "unknown": [],
+            "protection": None,
+            "support": None,
         },
     ]
 
@@ -660,7 +678,7 @@ def _posture_client(security_db: Path, monkeypatch: pytest.MonkeyPatch):
             (1, "TEST-SOURCE-A", "TEST-REF-ATTN", "TEST-LABEL-ATTN"),
             (1, "TEST-SOURCE-A", "TEST-REF-UNK", "TEST-LABEL-UNK"),
             (1, "TEST-SOURCE-A", "TEST-REF-OK", "TEST-LABEL-OK"),
-            (1, "TEST-SOURCE-B", "00:00:5e:00:53:44", "TEST-LABEL-CLIENT"),
+            (1, "TEST-SOURCE-B", mac(0x44), "TEST-LABEL-CLIENT"),
             (1, "TEST-SOURCE-A", "TEST-REF-NONE", "TEST-UNMATCHED"),
         ],
     )
@@ -696,7 +714,7 @@ def _posture_client(security_db: Path, monkeypatch: pytest.MonkeyPatch):
                 "TEST-CLIENT",
                 source="TEST-SOURCE-B",
                 kind=Kind.CLIENT,
-                ref="00:00:5e:00:53:44",
+                ref=mac(0x44),
                 macs=(mac(0x44),),
                 vulns_critical=None,
             ),
@@ -737,10 +755,12 @@ def test_security_page_renders_findings_pills_and_https_links(security_db, monke
         f'<a {href} aria-label="3 critical vulnerabilities for TEST-WORKSTATION">'
         "3 critical vulnerabilities</a></li>"
     ) in html
+    seen = NOW - timedelta(minutes=15)
     assert (
         f'<li><span class="pill high">high</span> '
         f'<a {href} aria-label="Offline, last seen 15 minutes ago for TEST-WORKSTATION">'
-        "Offline, last seen 15 minutes ago</a></li>"
+        f'Offline, last seen <time datetime="{seen.isoformat().replace("+00:00", "Z")}">'
+        "15 minutes ago</time></a></li>"
     ) in html
     assert (
         f'<li><span class="pill low">low</span> '
@@ -896,3 +916,383 @@ def test_security_page_renders_unknown_gaps_and_unmatched_placeholder(security_d
     assert '<li class="meta">Unknown: TEST-SOURCE-A did not report other updates</li>' in html
     assert '<li class="meta">Unknown: TEST-SOURCE-A did not report reboot state</li>' in html
     assert "No device reading available." in html
+
+
+def _seed_products(security_db: Path, script: str) -> None:
+    with closing(sqlite3.connect(security_db)) as db:
+        db.execute("PRAGMA synchronous = OFF")
+        db.executescript("PRAGMA foreign_keys = ON;\n" + script)
+
+
+def _notice_rows(security_db: Path) -> list[dict]:
+    payload = client([], security_db=security_db).get("/api/v1/security", headers=HEADERS).json()
+    return payload["notices"]
+
+
+TWO_AFFECTED_PRODUCTS = """
+    INSERT INTO products (id, name, version_scheme, installed_version, version_checked_on)
+        VALUES (1, 'TEST-PRODUCT-A', 'dotted', '2.3.0', '2026-03-01'),
+               (2, 'TEST-PRODUCT-B', 'dotted', '2.3.0', '2026-03-01');
+    INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
+                                 severity, action, link, revised_on) VALUES
+        (1, 1, 'TEST-VENDOR', 'TEST-ADV-1', '2.3.4', 'high', 'Update to 2.3.4 or later',
+         'https://advisories.example.com/TEST-ADV-1', '2026-03-02'),
+        (2, 2, 'TEST-VENDOR', 'TEST-ADV-1', '2.3.4', 'high', 'Update to 2.3.4 or later',
+         'https://advisories.example.com/TEST-ADV-1', '2026-03-02');
+"""
+
+REVISE_NOTICE_1 = """
+    INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
+                                 severity, action, link, revised_on) VALUES
+        (1, 1, 'TEST-VENDOR', 'TEST-ADV-1', '2.3.5', 'critical',
+         'Update to 2.3.5 or later', 'https://advisories.example.com/TEST-ADV-1',
+         '2026-03-03')
+    ON CONFLICT (product_id, publisher, reference) DO UPDATE SET
+        min_safe_version = excluded.min_safe_version,
+        severity = excluded.severity,
+        action = excluded.action,
+        revised_on = excluded.revised_on
+"""
+
+
+def test_a_notice_matches_each_affected_product_exactly_once(security_db):
+    _seed_products(security_db, TWO_AFFECTED_PRODUCTS)
+    rows = {row["product"]: row for row in _notice_rows(security_db)}
+    assert list(rows) == ["TEST-PRODUCT-A", "TEST-PRODUCT-B"]
+    for row in rows.values():
+        assert row["status"] == "affected"
+        assert row["floor"] == "2.3.4"
+        assert len(row["notices"]) == 1
+        assert row["unknown"] == []
+    assert rows["TEST-PRODUCT-A"]["notices"][0] == {
+        "id": 1,
+        "publisher": "TEST-VENDOR",
+        "reference": "TEST-ADV-1",
+        "min_safe_version": "2.3.4",
+        "severity": "high",
+        "action": "Update to 2.3.4 or later",
+        "link": "https://advisories.example.com/TEST-ADV-1",
+        "revised_on": "2026-03-02",
+        "comparison": "older",
+    }
+
+
+def test_a_duplicate_notice_row_for_one_product_is_refused(security_db):
+    _seed_products(security_db, TWO_AFFECTED_PRODUCTS)
+    with closing(sqlite3.connect(security_db)) as db:
+        # A complete duplicate row (all nine columns, new id) must fail on the
+        # UNIQUE (product_id, publisher, reference) identity, not slip in.
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed"):
+            db.execute(
+                """
+                INSERT INTO product_notices (id, product_id, publisher, reference,
+                                             min_safe_version, severity, action, link,
+                                             revised_on)
+                VALUES (7, 1, 'TEST-VENDOR', 'TEST-ADV-1', '9.9.9', 'low', 'Duplicate',
+                        'https://advisories.example.com/TEST-ADV-1', '2026-03-04')
+                """
+            )
+    assert _notice_rows(security_db)[0]["notices"][0]["severity"] == "high"
+
+
+def test_a_notice_revision_keeps_its_identity(security_db):
+    _seed_products(security_db, TWO_AFFECTED_PRODUCTS)
+    with closing(sqlite3.connect(security_db)) as db, db:
+        db.execute(REVISE_NOTICE_1)
+    rows = {row["product"]: row for row in _notice_rows(security_db)}
+    revised = rows["TEST-PRODUCT-A"]["notices"]
+    assert len(revised) == 1
+    assert revised[0]["id"] == 1
+    assert revised[0]["min_safe_version"] == "2.3.5"
+    assert revised[0]["severity"] == "critical"
+    assert revised[0]["comparison"] == "older"
+    assert rows["TEST-PRODUCT-A"]["floor"] == "2.3.5"
+    assert rows["TEST-PRODUCT-B"]["notices"][0]["id"] == 2
+    assert rows["TEST-PRODUCT-B"]["notices"][0]["min_safe_version"] == "2.3.4"
+
+
+FLOOR_PRODUCTS = """
+    INSERT INTO products (id, name, version_scheme, installed_version) VALUES
+        (1, 'TEST-OLDER', 'dotted', '2.2.0'),
+        (2, 'TEST-EQUAL', 'dotted', '2.3.4'),
+        (3, 'TEST-NEWER', 'dotted', '2.4.0');
+    INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
+                                 severity, action, revised_on) VALUES
+        (1, 1, 'TEST-VENDOR', 'TEST-FLOOR-210', '2.1.0', 'low', 'Review notice',
+         '2026-03-02'),
+        (2, 1, 'TEST-VENDOR', 'TEST-FLOOR-234', '2.3.4', 'high', 'Review notice',
+         '2026-03-02'),
+        (3, 2, 'TEST-VENDOR', 'TEST-FLOOR-234', '2.3.4', 'high', 'Review notice',
+         '2026-03-02'),
+        (4, 3, 'TEST-VENDOR', 'TEST-FLOOR-210', '2.1.0', 'low', 'Review notice',
+         '2026-03-02'),
+        (5, 3, 'TEST-VENDOR', 'TEST-FLOOR-234', '2.3.4', 'high', 'Review notice',
+         '2026-03-02');
+"""
+
+
+def test_an_older_release_matches_the_highest_applicable_floor(security_db):
+    _seed_products(security_db, FLOOR_PRODUCTS)
+    assert [row["product"] for row in _notice_rows(security_db)] == [
+        "TEST-OLDER",
+        "TEST-EQUAL",
+        "TEST-NEWER",
+    ]
+    rows = {row["product"]: row for row in _notice_rows(security_db)}
+    older = rows["TEST-OLDER"]
+    assert older["status"] == "affected"
+    assert older["floor"] == "2.3.4"
+    assert [(item["reference"], item["comparison"]) for item in older["notices"]] == [
+        ("TEST-FLOOR-210", "newer"),
+        ("TEST-FLOOR-234", "older"),
+    ]
+
+
+def test_equal_and_newer_releases_meet_the_highest_floor(security_db):
+    _seed_products(security_db, FLOOR_PRODUCTS)
+    rows = {row["product"]: row for row in _notice_rows(security_db)}
+    assert rows["TEST-EQUAL"]["status"] == "safe"
+    assert rows["TEST-EQUAL"]["floor"] == "2.3.4"
+    assert rows["TEST-EQUAL"]["notices"][0]["comparison"] == "equal"
+    assert rows["TEST-NEWER"]["status"] == "safe"
+    assert rows["TEST-NEWER"]["floor"] == "2.3.4"
+    assert [(item["reference"], item["comparison"]) for item in rows["TEST-NEWER"]["notices"]] == [
+        ("TEST-FLOOR-210", "newer"),
+        ("TEST-FLOOR-234", "newer"),
+    ]
+
+
+def test_a_newer_available_release_alone_is_no_safety_floor(security_db):
+    _seed_products(
+        security_db,
+        """
+        INSERT INTO products (id, name, version_scheme, installed_version, available_version)
+            VALUES (1, 'TEST-UNREVIEWED', 'dotted', '2.9.0', '3.0.0');
+    """,
+    )
+    row = _notice_rows(security_db)[0]
+    assert row["status"] == "unknown" and row["floor"] is None
+    assert row["installed"] == "2.9.0" and row["available"] == "3.0.0"
+    assert row["notices"] == [] and row["unknown"] == ["No reviewed notices for this product."]
+
+
+def test_incomparable_and_missing_releases_stay_unknown_with_named_gaps(security_db):
+    _seed_products(
+        security_db,
+        """
+        INSERT INTO products (id, name, version_scheme, installed_version) VALUES
+            (1, 'TEST-INCOMPARABLE', 'dotted', 'TEST-BETA'),
+            (2, 'TEST-MISSING', 'dotted', NULL);
+        INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
+                                     severity, action, revised_on) VALUES
+            (1, 1, 'TEST-VENDOR', 'TEST-ADV-BETA', '2.3.4', 'high', 'Review notice',
+             '2026-03-02'),
+            (2, 2, 'TEST-VENDOR', 'TEST-ADV-MISSING', '2.3.4', 'high', 'Review notice',
+             '2026-03-02');
+    """,
+    )
+    rows = {row["product"]: row for row in _notice_rows(security_db)}
+    beta = rows["TEST-INCOMPARABLE"]
+    assert beta["status"] == "unknown" and beta["floor"] is None
+    assert beta["notices"][0]["comparison"] is None
+    assert beta["unknown"] == [
+        "TEST-VENDOR TEST-ADV-BETA: installed release TEST-BETA does not compare with minimum"
+        " safe version 2.3.4 under the dotted scheme"
+    ]
+    missing = rows["TEST-MISSING"]
+    assert missing["status"] == "unknown" and missing["installed"] is None
+    assert missing["notices"][0]["comparison"] is None
+    assert missing["unknown"] == ["TEST-VENDOR TEST-ADV-MISSING: no installed release recorded"]
+
+
+def test_invalid_notice_input_cannot_clear_a_prior_finding(security_db):
+    _seed_products(
+        security_db,
+        """
+        INSERT INTO products (id, name, version_scheme, installed_version) VALUES
+            (1, 'TEST-PRODUCT', 'dotted', '2.3.0');
+        INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
+                                     severity, action, revised_on) VALUES
+            (1, 1, 'TEST-VENDOR', 'TEST-ADV-1', '2.3.4', 'high', 'Update to 2.3.4 or later',
+             '2026-03-02');
+    """,
+    )
+    assert _notice_rows(security_db)[0]["status"] == "affected"
+    with closing(sqlite3.connect(security_db)) as db, db:
+        db.execute("UPDATE product_notices SET min_safe_version = 'not-a-release' WHERE id = 1")
+    row = _notice_rows(security_db)[0]
+    assert row["status"] == "unknown" and row["floor"] is None
+    assert row["notices"][0]["comparison"] is None
+    assert row["notices"][0]["min_safe_version"] == "not-a-release"
+    assert row["unknown"] == [
+        "TEST-VENDOR TEST-ADV-1: installed release 2.3.0 does not compare with minimum"
+        " safe version not-a-release under the dotted scheme"
+    ]
+    page = client([], security_db=security_db).get("/security", headers=HEADERS).text
+    assert "TEST-ADV-1" in page
+    assert "Update to 2.3.4 or later" in page
+    assert "does not compare" in page
+
+
+def test_product_notices_never_alter_recorded_incidents(security_with_incidents):
+    _seed_products(
+        security_with_incidents,
+        """
+        INSERT INTO products (id, name, version_scheme, installed_version) VALUES
+            (1, 'TEST-SERVICE', 'dotted', '1.0.0');
+        INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
+                                     severity, action, revised_on) VALUES
+            (1, 1, 'TEST-VENDOR', 'TEST-ADV-1', '2.0.0', 'critical', 'Update the service',
+             '2026-03-02');
+    """,
+    )
+    web = client([], security_db=security_with_incidents)
+    with_notices = web.get("/api/v1/security", headers=HEADERS).json()["incidents"]
+    with closing(sqlite3.connect(security_with_incidents)) as db, db:
+        db.execute("DELETE FROM product_notices")
+        db.execute("DELETE FROM products")
+    without = web.get("/api/v1/security", headers=HEADERS).json()["incidents"]
+    assert with_notices == without
+    assert len(with_notices) == 4
+
+
+NOTICES_PAGE_PRODUCTS = """
+    INSERT INTO products (id, name, version_scheme, installed_version, version_checked_on)
+        VALUES
+            (1, 'TEST-AFFECTED <i>', 'dotted', '2.3.0', '2026-03-01'),
+            (2, 'TEST-SAFE', 'dotted', '2.5.0', '2026-03-01'),
+            (3, 'TEST-NO-NOTICE', 'dotted', '1.0.0', NULL),
+            (4, 'TEST-HTTP-LINK', 'dotted', '2.0.0', NULL),
+            (5, 'TEST-JS-LINK', 'dotted', '2.0.0', NULL);
+    INSERT INTO product_notices (id, product_id, publisher, reference, min_safe_version,
+                                 severity, action, link, revised_on) VALUES
+        (1, 1, 'TEST-VENDOR', 'TEST-ADV-1', '2.3.4', 'high', 'Update <version> or later',
+         'https://advisories.example.com/TEST-ADV-1', '2026-03-02'),
+        (2, 2, 'TEST-VENDOR', 'TEST-FLOOR-234', '2.3.4', 'medium', 'Review notice',
+         'https://advisories.example.com/TEST-FLOOR-234', '2026-03-02'),
+        (3, 2, 'TEST-VENDOR', 'TEST-FLOOR-210', '2.1.0', 'low', 'Review notice',
+         'https://advisories.example.com/TEST-FLOOR-210', '2026-03-02'),
+        (4, 4, 'TEST-VENDOR', 'TEST-ADV-HTTP', '2.3.4', 'high', 'Review notice',
+         'http://advisories.example.com/TEST-ADV-HTTP', '2026-03-02'),
+        (5, 5, 'TEST-VENDOR', 'TEST-ADV-JS', '2.3.4', 'high', 'Review notice',
+         'javascript:alert(1)', '2026-03-02');
+"""
+
+
+def _notice_page(security_db: Path) -> str:
+    return client([], security_db=security_db).get("/security", headers=HEADERS).text
+
+
+def test_security_page_shows_notice_evidence_and_safe_links(security_db):
+    _seed_products(security_db, NOTICES_PAGE_PRODUCTS)
+    page = _notice_page(security_db)
+    assert page.index("<h2>Product notices</h2>") < page.index("<h2>Incident feed</h2>")
+    assert "TEST-AFFECTED &lt;i&gt;" in page
+    assert "TEST-AFFECTED <i>" not in page
+    assert '<span class="pill high">high</span>' in page
+    assert 'Installed 2.3.0 (checked <time datetime="2026-03-01">2026-03-01</time>)' in page
+    assert "Minimum safe version: 2.3.4 (installed 2.3.0 is older)" in page
+    assert "Action: Update &lt;version&gt; or later" in page
+    assert (
+        'href="https://advisories.example.com/TEST-ADV-1" rel="noreferrer">TEST-VENDOR TEST-ADV-1'
+        in page
+    )
+    assert '(revised <time datetime="2026-03-02">2026-03-02</time>)' in page
+
+
+def test_security_page_omits_unsafe_notice_links(security_db):
+    _seed_products(security_db, NOTICES_PAGE_PRODUCTS)
+    page = _notice_page(security_db)
+    assert "http://advisories.example.com" not in page
+    assert "javascript:alert(1)" not in page
+    assert "TEST-ADV-HTTP" in page
+    assert "TEST-ADV-JS" in page
+
+
+def test_security_page_shows_safe_unknown_products_and_triage_count(security_db):
+    assert "No product notices recorded." in _notice_page(security_db)
+    _seed_products(security_db, NOTICES_PAGE_PRODUCTS)
+    page = _notice_page(security_db)
+    assert '<span class="state ok">Safe</span>' in page
+    assert "Meets minimum safe version: 2.3.4 (highest applicable)" in page
+    assert '<span class="state wait">Unknown</span>' in page
+    assert '<li class="meta">Unknown: No reviewed notices for this product.</li>' in page
+    assert '<b>Affected products</b> <span class="state bad">3</span>' in page
+
+
+@pytest.fixture
+def old_schema_db(security_db):
+    """A file made with the schema that shipped before the notices work: the
+    two notices tables and their index are absent, while the operator rows the
+    template recorded (two people, one control) and one incident remain."""
+    with closing(sqlite3.connect(security_db)) as db:
+        db.executescript("""
+            DROP INDEX IF EXISTS idx_product_notices_product_id;
+            DROP TABLE IF EXISTS product_notices;
+            DROP TABLE IF EXISTS products;
+            INSERT INTO services (id, name) VALUES (1, 'TEST-SERVICE');
+            INSERT INTO service_accounts (person_id, service_id) VALUES (1, 1), (2, 1);
+            INSERT INTO incidents (id, kind, service_id, person_id, title, severity, action,
+                                   reported_on, state, state_checked_on) VALUES
+                (1, 'vendor', 1, NULL, 'TEST-VENDOR', 'high', 'Update the service',
+                 '2026-02-01', 'open', '2026-02-01');
+        """)
+    return security_db
+
+
+def test_a_file_without_the_notices_tables_still_shows_people_and_incidents(old_schema_db):
+    data = security.load(old_schema_db, [], NOW)
+    assert data.configured is True
+    assert data.notices_table is False
+    assert data.notices == []
+    # The names and titles come from the fixture's rows, not from any verdict.
+    assert [person.name for person in data.people] == ["TEST-ADULT <b>", "TEST-SECOND"]
+    assert [incident.title for incident in data.incidents] == ["TEST-VENDOR"]
+
+
+def test_the_api_marks_a_missing_notices_table(old_schema_db):
+    payload = client([], security_db=old_schema_db).get("/api/v1/security", headers=HEADERS).json()
+    assert payload["configured"] is True
+    assert payload["notices_table"] is False
+    assert payload["notices"] == []
+    assert [person["name"] for person in payload["people"]] == ["TEST-ADULT <b>", "TEST-SECOND"]
+    assert [incident["title"] for incident in payload["incidents"]] == ["TEST-VENDOR"]
+
+
+def test_the_page_names_the_missing_table_instead_of_claiming_safety(old_schema_db):
+    page = client([], security_db=old_schema_db).get("/security", headers=HEADERS).text
+    assert "The security file has no product notices table yet." in page
+    assert "No product notices recorded." not in page
+    assert '<span class="state ok">Safe</span>' not in page
+    assert "TEST-ADULT &lt;b&gt;" in page
+    assert "TEST-VENDOR" in page
+    assert '<b>Affected products</b> <span class="state wait">Unknown</span>' in page
+
+
+def test_rerunning_the_init_adds_the_notices_tables_and_touches_no_other_rows(old_schema_db):
+    def snapshot(db):
+        # Literal queries only: the table names are fixed, nothing is built.
+        return (
+            db.execute("SELECT * FROM people").fetchall(),
+            db.execute("SELECT * FROM controls").fetchall(),
+            db.execute("SELECT * FROM services").fetchall(),
+            db.execute("SELECT * FROM service_accounts").fetchall(),
+            db.execute("SELECT * FROM incidents").fetchall(),
+        )
+
+    with closing(sqlite3.connect(old_schema_db)) as db:
+        before = snapshot(db)
+        db.executescript(SCHEMA.read_text(encoding="ascii"))
+        after = snapshot(db)
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
+    assert before == after
+    assert {"products", "product_notices"} <= tables
+
+
+def test_a_file_with_only_the_products_table_still_reads_as_no_table(tmp_path):
+    path = tmp_path / "partial.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(SCHEMA.read_text(encoding="ascii"))
+        db.executescript("DROP INDEX idx_product_notices_product_id; DROP TABLE product_notices;")
+    data = security.load(path, [], NOW)
+    assert data.notices_table is False and data.notices == []

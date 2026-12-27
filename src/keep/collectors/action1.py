@@ -12,6 +12,7 @@ from keep.collectors import Fetch
 from keep.collectors.parse import count, mac, machine_id, required, serial, text
 from keep.model import Kind, Observation, SourceError
 from keep.net import fetch_json
+from keep.protection import normalize_os_family, parse_protection_dict, parse_support_dict
 
 PAGE_SIZE = 100
 MAX_PAGES = 100
@@ -158,13 +159,28 @@ class Action1Collector:
     def _observation(self, item: dict[str, Any], now: datetime) -> Observation:
         updates = _pair(item.get("missing_updates"), "missing_updates")
         vulns = _pair(item.get("vulnerabilities"), "vulnerabilities")
+        detail = text(item.get("OS")) or text(item.get("platform"))
+        raw_av = item.get("antivirus")
+        if raw_av is None:
+            raw_av = item.get("endpoint_protection")
+        protection = parse_protection_dict(raw_av, source_kind="managed", field="antivirus")
+        support = parse_support_dict(item.get("os_support"), field="os_support")
+        os_family = normalize_os_family(
+            item.get("os_family") or item.get("OS") or item.get("platform")
+        )
+        os_edition = text(item.get("os_edition")) or text(item.get("OS_edition"))
+        os_release = (
+            text(item.get("os_release"))
+            or text(item.get("OS_release"))
+            or text(item.get("OS_version"))
+        )
         return Observation(
             source=self.name,
             ref=required(item, "id"),
             observed_at=now,
             kind=Kind.COMPUTER,
             name=text(item.get("name")) or text(item.get("device_name")) or required(item, "id"),
-            detail=text(item.get("OS")) or text(item.get("platform")),
+            detail=detail,
             serial=serial(item.get("serial")),
             machine_id=_machine_id(item),
             macs=_macs(item.get("MAC")),
@@ -176,6 +192,11 @@ class Action1Collector:
             vulns_other=vulns[1],
             reboot_required=_yes_no(item.get("reboot_required")),
             link=self.base_url.split("/api/", 1)[0],
+            os_family=os_family,
+            os_edition=os_edition,
+            os_release=os_release,
+            protection=protection,
+            support=support,
         )
 
     def collect(self) -> list[Observation]:

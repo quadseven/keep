@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from fixtures import mac
-from keep.inventory import Device, Finding, Severity, View
+from keep.inventory import Device, Finding, Severity, View, build
 from keep.model import Kind, Observation, SourceFailure, SourceRecord, SourceState
 from keep.page import _age, _matches_query, inventory_page, locked_page
 
@@ -399,3 +399,78 @@ def test_device_findings_and_failures_render_list_role_and_pill_space():
         '<a href="https://console.example.com/device/3"'
     ) in html
     assert '<li><span class="pill low">low</span> Reboot required</li>' in html
+
+
+def _workload_view() -> View:
+    return View(
+        attention=[
+            Device(
+                name="web-busy",
+                kinds={Kind.WORKLOAD},
+                observations=[
+                    Observation(
+                        source="Kubernetes",
+                        ref="TEST-POD-UID-0003:app",
+                        observed_at=NOW,
+                        kind=Kind.WORKLOAD,
+                        name="web-busy",
+                        detail="container app in namespace team-a",
+                        online=False,
+                        last_seen=NOW - timedelta(minutes=5),
+                    )
+                ],
+                findings=[
+                    Finding(
+                        Severity.HIGH,
+                        "offline",
+                        "Unready, last seen 5 minutes ago",
+                        last_seen=NOW - timedelta(minutes=5),
+                    )
+                ],
+                gaps=["Kubernetes did not report critical vulnerabilities"],
+                id="dev-0001",
+            )
+        ],
+        unknown=[],
+        healthy=[],
+        clients=[],
+    )
+
+
+def test_workload_card_shows_digest_parent_and_unready():
+    record = SourceRecord(
+        "Kubernetes",
+        SourceState.OK,
+        last_success=NOW,
+        observations=[
+            Observation(
+                source="Kubernetes",
+                ref="TEST-POD-UID-0001:app",
+                observed_at=NOW,
+                kind=Kind.WORKLOAD,
+                name="web-1",
+                detail="container app in namespace team-a",
+                online=True,
+                image_digest="sha256:" + "a1b2c3d4" * 8,
+                parent_ref="TEST-RS-UID-0001",
+                parent_name="web",
+            )
+        ],
+    )
+    view = build([record], NOW)
+    html = inventory_page(view, [record], [], IDENTITY, NOW)
+    assert "sha256:" + "a1b2c3d4" * 8 in html
+    assert "Parent:" in html and "TEST-RS-UID-0001" in html and "web" in html
+
+
+def test_unready_finding_renders_a_time_element():
+    html = inventory_page(_workload_view(), [], [], IDENTITY, NOW)
+    assert "Unready, last seen" in html
+    assert '<time datetime="' in html
+
+
+def test_the_page_note_lists_only_what_is_still_missing():
+    record = SourceRecord("Action1", SourceState.OK, last_success=NOW, observations=[])
+    html = inventory_page(_empty_view(), [record], [], IDENTITY, NOW)
+    assert "Not collected yet: SSH hosts, image SBOM matching." in html
+    assert "Proxmox" not in html

@@ -93,6 +93,26 @@ def test_a_finding_from_a_stale_reading_stays_visible():
     assert view.attention[0].gaps
 
 
+def test_every_finding_from_a_failed_reading_carries_stale():
+    # Ticket #108: a finding is confirmed only when its source read OK. The view
+    # must carry the provenance itself - a failed read's vulnerability, offline
+    # or reboot finding may stay visible, but never as a confirmed fact.
+    failed = record(
+        "Action1",
+        computer(vulns_critical=2, reboot_required=True),
+        computer("host-2", online=False, last_seen=NOW),
+        state=SourceState.FAILED,
+        reason="timed out",
+    )
+    view = build([failed], NOW)
+    for device in view.attention:
+        assert device.findings
+        assert all(finding.stale for finding in device.findings)
+    ok_view = build([record("Action1", computer(vulns_critical=2))], NOW)
+    assert ok_view.attention[0].findings
+    assert not any(finding.stale for finding in ok_view.attention[0].findings)
+
+
 def test_worst_comes_first():
     view = build(
         [
@@ -1511,3 +1531,96 @@ def test_transitive_mac_join_serial_conflict_records_conflict():
     assert view.conflicts == (expected,)
     assert first.join_conflicts == (expected,)
     assert second.join_conflicts == (expected,)
+
+
+def workload(name="web-1", **over):
+    fields = dict(
+        source="Kubernetes",
+        ref="TEST-POD-UID-0001:app",
+        observed_at=NOW,
+        kind=Kind.WORKLOAD,
+        name=name,
+        detail="container app in namespace test",
+        online=True,
+        image_digest="sha256:" + "a1b2c3d4" * 8,
+        parent_ref="TEST-RS-UID-0001",
+        parent_name="web",
+    )
+    fields.update(over)
+    return Observation(**fields)
+
+
+def workload_record(*observations, state=SourceState.OK):
+    return SourceRecord(
+        "Kubernetes", state, last_success=NOW, last_attempt=NOW, observations=list(observations)
+    )
+
+
+def test_recreated_instance_with_the_same_label_stays_separate():
+    old = workload(name="web-1", ref="TEST-POD-UID-0001:app")
+    new = workload(name="web-1", ref="TEST-POD-UID-0002:app")
+    view = build([workload_record(old, new)], NOW)
+    assert [d.name for d in view.unknown] == ["web-1", "web-1"]
+    ids = {d.id for d in view.unknown}
+    assert len(ids) == 2
+
+
+def test_two_replicas_share_the_digest_and_keep_separate_parents():
+    replica_a = workload(
+        name="web-a",
+        ref="TEST-POD-UID-0001:app",
+        parent_ref="TEST-POD-UID-0001",
+        parent_name="web-a",
+    )
+    replica_b = workload(
+        name="web-b",
+        ref="TEST-POD-UID-0002:app",
+        parent_ref="TEST-POD-UID-0002",
+        parent_name="web-b",
+    )
+    view = build([workload_record(replica_a, replica_b)], NOW)
+    assert len(view.unknown) == 2
+    digests = {o.image_digest for d in view.unknown for o in d.observations if o.image_digest}
+    assert digests == {"sha256:" + "a1b2c3d4" * 8}
+    parents = {o.parent_ref for d in view.unknown for o in d.observations}
+    assert parents == {"TEST-POD-UID-0001", "TEST-POD-UID-0002"}
+
+
+def test_unready_workload_lands_in_attention_as_unready():
+    unready = workload(name="web-2", ref="TEST-POD-UID-0003:app", online=False)
+    view = build([workload_record(unready)], NOW)
+    assert [d.name for d in view.attention] == ["web-2"]
+    finding = view.attention[0].findings[0]
+    assert finding.severity is Severity.HIGH
+    assert finding.summary.startswith("Unready")
+
+
+def test_offline_computer_still_says_offline():
+    host = computer(name="host-9", online=False)
+    record = SourceRecord("Action1", SourceState.OK, last_success=NOW, observations=[host])
+    view = build([record], NOW)
+    assert view.attention[0].findings[0].summary.startswith("Offline")
+
+
+def test_ready_workload_without_digest_or_vulnerability_evidence_is_unknown():
+    ready = workload(
+        name="web-3",
+        ref="TEST-POD-UID-0004:app",
+        image_digest=None,
+        parent_ref=None,
+        parent_name=None,
+    )
+    view = build([workload_record(ready)], NOW)
+    assert [d.name for d in view.unknown] == ["web-3"]
+    gaps = view.unknown[0].gaps
+    assert any("did not report the image digest" in gap for gap in gaps)
+    assert any("did not report critical vulnerabilities" in gap for gap in gaps)
+    assert any("did not report other vulnerabilities" in gap for gap in gaps)
+    assert view.healthy == []
+
+
+def test_a_workload_with_full_evidence_is_not_unknown():
+    covered = workload(name="web-4", ref="TEST-POD-UID-0005:app", vulns_critical=0, vulns_other=0)
+    view = build([workload_record(covered)], NOW)
+    assert view.healthy != []
+    assert view.unknown == []

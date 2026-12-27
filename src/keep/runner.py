@@ -1,10 +1,4 @@
-"""Runs the collectors and holds the latest reading of each source.
-
-Readings live in memory, with an optional atomic local JSON snapshot cache so
-last-known observations survive restarts while staying fail-closed until a live
-poll succeeds. A failed read keeps the last good observations, which inventory
-marks stale, and records the failure.
-"""
+"""Collect complete source readings and retain the last good batch on failure."""
 
 from __future__ import annotations
 
@@ -19,12 +13,32 @@ from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
-from datetime import UTC, datetime
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+import psycopg
 
 from keep.collectors import Collector
-from keep.model import Kind, Observation, SourceError, SourceFailure, SourceRecord, SourceState
+from keep.episodes import advance
+from keep.model import (
+    ApplianceReport,
+    ConnectorBuildReport,
+    Kind,
+    Observation,
+    ProtectionReport,
+    SourceError,
+    SourceFailure,
+    SourceRecord,
+    SourceState,
+    StoragePoolReading,
+    SupportReport,
+)
+from keep.protection import parse_iso_date
+
+if TYPE_CHECKING:
+    from keep.storage import ReadingStore
 
 log = logging.getLogger("keep.runner")
 FAILURES_KEPT = 200
@@ -86,8 +100,125 @@ def _parse_macs(value: Any) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _serialize_observation(obs: Observation) -> dict[str, Any]:
+def _serialize_connector(report: ConnectorBuildReport | None) -> dict[str, Any] | None:
+    if report is None:
+        return None
     return {
+        "product": report.product,
+        "enrollment_ref": report.enrollment_ref,
+        "installed_build": report.installed_build,
+        "controller_release": report.controller_release,
+        "latest_downloadable_build": report.latest_downloadable_build,
+        "reported_at": _format_dt(report.reported_at),
+    }
+
+
+def _deserialize_connector(raw: Any) -> ConnectorBuildReport | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("connector must be an object or null")
+    return ConnectorBuildReport(
+        product=_req_str(raw, "product"),
+        enrollment_ref=_opt_str(raw, "enrollment_ref"),
+        installed_build=_opt_str(raw, "installed_build"),
+        controller_release=_opt_str(raw, "controller_release"),
+        latest_downloadable_build=_opt_str(raw, "latest_downloadable_build"),
+        reported_at=_parse_dt(raw.get("reported_at"), required=False),
+    )
+
+
+def _deserialize_protection(raw: Any) -> ProtectionReport | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("protection must be an object or null")
+    source_kind = _req_str(raw, "source_kind")
+    if source_kind not in {"managed", "local"}:
+        raise ValueError("protection source_kind must be managed or local")
+    scan_mode = _opt_str(raw, "scan_mode")
+    if scan_mode is not None and scan_mode not in {"realtime", "scheduled"}:
+        raise ValueError("protection scan_mode must be realtime or scheduled")
+    return ProtectionReport(
+        source_kind=source_kind,
+        provider=_opt_str(raw, "provider"),
+        realtime_enabled=_opt_bool(raw, "realtime_enabled"),
+        definitions_current=_opt_bool(raw, "definitions_current"),
+        assessed_at=_parse_dt(raw.get("assessed_at"), required=False),
+        last_scan_at=_parse_dt(raw.get("last_scan_at"), required=False),
+        scan_mode=scan_mode,
+        installed=_opt_bool(raw, "installed"),
+    )
+
+
+def _deserialize_support(raw: Any) -> SupportReport | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("support must be an object or null")
+    return SupportReport(
+        edition=_opt_str(raw, "edition"),
+        release=_opt_str(raw, "release"),
+        end_of_support_on=parse_iso_date(
+            _opt_str(raw, "end_of_support_on"), field="end_of_support_on"
+        ),
+        published_on=parse_iso_date(_opt_str(raw, "published_on"), field="published_on"),
+        source=_opt_str(raw, "source"),
+        link=_opt_str(raw, "link"),
+    )
+
+
+def _serialize_appliance(report: ApplianceReport | None) -> dict[str, Any] | None:
+    if report is None:
+        return None
+    return {
+        "role": report.role,
+        "reported_at": _format_dt(report.reported_at),
+        "expires_at": _format_dt(report.expires_at),
+        "firmware_current": report.firmware_current,
+        "firmware_target": report.firmware_target,
+        "pools": [
+            {"name": pool.name, "state": pool.state, "detail": pool.detail} for pool in report.pools
+        ],
+    }
+
+
+def _deserialize_pools(raw: Any) -> tuple[StoragePoolReading, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("appliance pools must be a list")
+    pools: list[StoragePoolReading] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("storage pool must be an object")
+        pools.append(
+            StoragePoolReading(
+                name=_req_str(item, "name"),
+                state=_req_str(item, "state"),
+                detail=_opt_str(item, "detail"),
+            )
+        )
+    return tuple(pools)
+
+
+def _deserialize_appliance(raw: Any) -> ApplianceReport | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("appliance must be an object or null")
+    return ApplianceReport(
+        role=_req_str(raw, "role"),
+        reported_at=_parse_dt(raw.get("reported_at"), required=False),
+        expires_at=_parse_dt(raw.get("expires_at"), required=False),
+        firmware_current=_opt_str(raw, "firmware_current"),
+        firmware_target=_opt_str(raw, "firmware_target"),
+        pools=_deserialize_pools(raw.get("pools")),
+    )
+
+
+def _serialize_observation(obs: Observation) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "source": obs.source,
         "ref": obs.ref,
         "observed_at": obs.observed_at.isoformat(),
@@ -106,8 +237,30 @@ def _serialize_observation(obs: Observation) -> dict[str, Any]:
         "reboot_required": obs.reboot_required,
         "firmware_pending": obs.firmware_pending,
         "firmware_target": obs.firmware_target,
+        "image_digest": obs.image_digest,
+        "parent_ref": obs.parent_ref,
+        "parent_name": obs.parent_name,
         "link": obs.link,
     }
+    if obs.os_family is not None:
+        payload["os_family"] = obs.os_family
+    if obs.os_edition is not None:
+        payload["os_edition"] = obs.os_edition
+    if obs.os_release is not None:
+        payload["os_release"] = obs.os_release
+    if obs.protection is not None:
+        payload["protection"] = {
+            **asdict(obs.protection),
+            "assessed_at": _format_dt(obs.protection.assessed_at),
+            "last_scan_at": _format_dt(obs.protection.last_scan_at),
+        }
+    if obs.support is not None:
+        payload["support"] = asdict(obs.support)
+    if obs.connector is not None:
+        payload["connector"] = _serialize_connector(obs.connector)
+    if obs.appliance is not None:
+        payload["appliance"] = _serialize_appliance(obs.appliance)
+    return payload
 
 
 def _deserialize_observation(raw: Any, expected_source: str) -> Observation:
@@ -139,7 +292,17 @@ def _deserialize_observation(raw: Any, expected_source: str) -> Observation:
         reboot_required=_opt_bool(raw, "reboot_required"),
         firmware_pending=_opt_bool(raw, "firmware_pending"),
         firmware_target=_opt_str(raw, "firmware_target"),
+        image_digest=_opt_str(raw, "image_digest"),
+        parent_ref=_opt_str(raw, "parent_ref"),
+        parent_name=_opt_str(raw, "parent_name"),
         link=_opt_str(raw, "link"),
+        os_family=_opt_str(raw, "os_family"),
+        os_edition=_opt_str(raw, "os_edition"),
+        os_release=_opt_str(raw, "os_release"),
+        protection=_deserialize_protection(raw.get("protection")),
+        support=_deserialize_support(raw.get("support")),
+        connector=_deserialize_connector(raw.get("connector")),
+        appliance=_deserialize_appliance(raw.get("appliance")),
     )
 
 
@@ -216,6 +379,9 @@ class Runner:
         collectors: Sequence[Collector],
         interval_seconds: float,
         cache_path: Path | None = None,
+        *,
+        store: ReadingStore | None = None,
+        read_sources: Sequence[str] | None = None,
     ):
         # Zero, negative and nan make Event.wait return at once, so the loop
         # would call every source back to back; inf makes wait raise and stops
@@ -225,12 +391,21 @@ class Runner:
                 "KEEP_COLLECT_INTERVAL_SECONDS must be a finite number of seconds, "
                 f"at least {MIN_INTERVAL_SECONDS:g}"
             )
+        if store is not None and cache_path is not None:
+            raise ValueError("choose one inventory store")
+        self.reader = read_sources is not None
+        if self.reader and (store is None or collectors):
+            raise ValueError("shared readers need storage and no collectors")
+        self.storage_available = False
+        self.store = store
+        self._unpublished: dict[str, SourceFailure] = {}
         self.collectors = list(collectors)
         self.interval = interval_seconds
         self.cache_path = Path(cache_path) if cache_path is not None else None
         self.lock = threading.Lock()
         self._cache_lock = threading.Lock()
-        self.records = {c.name: SourceRecord(name=c.name) for c in self.collectors}
+        names = read_sources if read_sources is not None else [c.name for c in self.collectors]
+        self.records = {name: SourceRecord(name) for name in names}
         self.failures: deque[SourceFailure] = deque(maxlen=FAILURES_KEPT)
         self.generation = 0
         self.stop = threading.Event()
@@ -269,58 +444,141 @@ class Runner:
                     "cache_save_failed path=%s error=%s", self.cache_path, type(error).__name__
                 )
 
+    def _mark_overdue(self, records: dict[str, SourceRecord]) -> None:
+        threshold = datetime.now(UTC) - timedelta(seconds=2 * self.interval)
+        for record in records.values():
+            if (
+                record.state is SourceState.OK
+                and record.last_attempt is not None
+                and record.last_attempt < threshold
+            ):
+                record.state = SourceState.FAILED
+                record.reason = "collection overdue"
+
+    def _refresh(self) -> None:
+        if self.store is None:
+            return
+        try:
+            records, failures = self.store.read(self.records)
+        except (psycopg.Error, ValueError, TypeError):
+            self.storage_available = False
+            log.warning("inventory_read_failed")
+            for record in self.records.values():
+                if record.reason != "storage unavailable":
+                    record.state = SourceState.FAILED
+                    record.reason = "storage unavailable"
+                    self.generation += 1
+            return
+        self.storage_available = True
+        if self.reader:
+            self._mark_overdue(records)
+        # A rejected transaction cannot record its own failure. Keep that gap
+        # visible in this process until a newer attempt reaches storage.
+        for name, failure in list(self._unpublished.items()):
+            record = records[name]
+            if record.last_attempt is not None and record.last_attempt >= failure.at:
+                del self._unpublished[name]
+                continue
+            record.state = SourceState.FAILED
+            record.last_attempt = failure.at
+            record.reason = failure.reason
+            failures.append(failure)
+        if self._unpublished:
+            failures = sorted(failures, key=lambda failure: failure.at)[-FAILURES_KEPT:]
+        if records != self.records or failures != list(self.failures):
+            self.records = records
+            self.failures = deque(failures, maxlen=FAILURES_KEPT)
+            self.generation += 1
+
     def snapshot(self) -> tuple[list[SourceRecord], list[SourceFailure]]:
-        with self.lock:
-            return [copy(record) for record in self.records.values()], list(self.failures)
+        records, failures, _ = self.snapshot_with_generation()
+        return records, failures
 
     def snapshot_with_generation(self) -> tuple[list[SourceRecord], list[SourceFailure], int]:
         with self.lock:
+            self._refresh()
             return (
                 [copy(record) for record in self.records.values()],
                 list(self.failures),
                 self.generation,
             )
 
-    def _fail(self, collector: Collector, now: datetime, reason: str) -> None:
-        log.warning("source_failed source=%s reason=%s", collector.name, reason)
+    def _publish(self, attempt: SourceRecord) -> None:
+        now = attempt.last_attempt
+        if now is None:
+            raise ValueError("poll requires a start time")
+        if self.store is not None:
+            try:
+                self.store.publish(attempt)
+            except (psycopg.Error, ValueError, TypeError):
+                log.warning("inventory_write_failed source=%s", attempt.name)
+                with self.lock:
+                    previous = self._unpublished.get(attempt.name)
+                    if previous is None or previous.at < now:
+                        self._unpublished[attempt.name] = SourceFailure(
+                            attempt.name, now, "storage unavailable"
+                        )
+            return
         with self.lock:
-            record = self.records[collector.name]
-            record.state = SourceState.FAILED
-            record.reason = reason
-            record.last_attempt = now
-            self.failures.append(SourceFailure(collector.name, now, reason))
+            previous = self.records[attempt.name]
+            if previous.last_attempt is not None and previous.last_attempt >= now:
+                return
+            if attempt.state is not SourceState.OK:
+                attempt.last_success = previous.last_success
+                attempt.observations = previous.observations
+                attempt.episodes = previous.episodes
+            else:
+                attempt.episodes = advance(
+                    previous.episodes, previous.last_attempt, now, attempt.observations
+                )
+            if attempt.state is SourceState.FAILED and attempt.reason:
+                self.failures.append(SourceFailure(attempt.name, now, attempt.reason))
+            self.records[attempt.name] = attempt
             self.generation += 1
+        if attempt.state is SourceState.OK:
+            self._save_cache()
 
-    def _collect_one(self, collector: Collector) -> None:
-        now = datetime.now(UTC)
+    @staticmethod
+    def _read_one(collector: Collector, now: datetime) -> SourceRecord:
         missing = collector.missing()
         if missing:
-            with self.lock:
-                record = self.records[collector.name]
-                record.state = SourceState.NOT_CONFIGURED
-                record.reason = "missing " + ", ".join(missing)
-                record.last_attempt = now
-                self.generation += 1
-            return
+            return SourceRecord(
+                collector.name, SourceState.NOT_CONFIGURED, "missing " + ", ".join(missing), now
+            )
         try:
             observations = collector.collect()
         except SourceError as error:
-            self._fail(collector, now, error.reason)
-            return
+            reason = error.reason
         except Exception as error:  # noqa: BLE001 - one source must not stop the others
-            log.exception("source_crashed source=%s", collector.name)
-            self._fail(collector, now, f"collector error: {type(error).__name__}")
-            return
-        with self.lock:
-            record = self.records[collector.name]
-            record.state = SourceState.OK
-            record.reason = None
-            record.last_attempt = now
-            record.last_success = now
-            record.observations = observations
-            self.generation += 1
-        self._save_cache()
-        log.info("source_ok source=%s observations=%d", collector.name, len(observations))
+            reason = f"collector error: {type(error).__name__}"
+        else:
+            return SourceRecord(
+                collector.name,
+                SourceState.OK,
+                last_attempt=now,
+                last_success=now,
+                observations=observations,
+            )
+        log.warning("source_failed source=%s reason=%s", collector.name, reason)
+        return SourceRecord(collector.name, SourceState.FAILED, reason, now)
+
+    def _collect_one(self, collector: Collector) -> None:
+        self._publish(self._read_one(collector, datetime.now(UTC)))
+
+    def publish_once(self) -> bool | None:
+        """Run a scheduled pass only if this process wins the current interval."""
+        if self.store is None or not self.collectors:
+            raise ValueError("scheduled publication requires shared storage and collectors")
+        claim = self.store.claim(self.interval)
+        if claim is None:
+            return None
+        with ThreadPoolExecutor(max_workers=len(self.collectors)) as pool:
+            futures = [pool.submit(self._read_one, c, claim.started_at) for c in self.collectors]
+            attempts = [future.result() for future in futures]
+        published = self.store.commit_batch(claim, attempts)
+        if published and claim.cleanup_due:
+            self.store.prune(claim.started_at)
+        return published
 
     def collect_once(self) -> None:
         if len(self.collectors) <= 1:
@@ -335,8 +593,17 @@ class Runner:
                 future.result()
 
     def _loop(self) -> None:
+        cleaned = None
         while not self.stop.is_set():
             self.collect_once()
+            now = datetime.now(UTC)
+            if self.store is not None and cleaned != now.date():
+                try:
+                    self.store.prune(now)
+                except psycopg.Error as error:
+                    log.warning("inventory_cleanup_failed error=%s", type(error).__name__)
+                else:
+                    cleaned = now.date()
             self.stop.wait(self.interval)
 
     def start(self) -> None:
