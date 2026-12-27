@@ -10,6 +10,7 @@ keeps retries and races honest.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from datetime import UTC, date, datetime, timedelta
 from itertools import chain
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import psycopg
 
@@ -394,19 +396,80 @@ def _one_line(text: str, limit: int) -> str:
     return collapsed[:limit].rstrip()
 
 
+# A hardware address with any separator or none. The last group of a UUID is
+# twelve hex digits too and stays.
+_HARDWARE_ADDRESS = re.compile(
+    r"(?<![0-9a-f])(?<![0-9a-f][:-])"
+    r"(?<![0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-)"
+    r"(?:[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}|[0-9a-f]{4}(?:\.[0-9a-f]{4}){2}|[0-9a-f]{12})"
+    r"(?![0-9a-f]|[:-][0-9a-f]{2}(?![0-9a-f]))",
+    re.IGNORECASE,
+)
+# Written like a network address, with its port or prefix length.
+_NETWORK_ADDRESS = re.compile(
+    r"(?:(?<!\d)(?<!\d\.)(?P<v4>\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)"
+    r"|\[?(?<![0-9a-z:])(?P<v6>[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7})(?![0-9a-z:]|\.\d)\]?)"
+    r"(?::\d{1,5}(?!\d)|/\d{1,3}(?!\d))?",
+    re.IGNORECASE,
+)
+# As in a host name made of the address.
+_DASHED_ADDRESS = re.compile(r"(?<!\d)(?<!\d-)(?P<v4>\d{1,3}(?:-\d{1,3}){3})(?!\d|-\d)")
+_TAILNET = re.compile(r"\.[\w-]+\.ts\.net\b\.?", re.IGNORECASE)
+
+
+def _drop_if_address(found: re.Match[str]) -> str:
+    named = found.groupdict()
+    try:
+        ipaddress.ip_address(named.get("v6") or named["v4"].replace("-", "."))
+    except ValueError:
+        return found[0]
+    return ""
+
+
+def _drop_addresses(text: str) -> str:
+    # In this order: an IPv6 address can hold what looks like a hardware
+    # address, and that one what looks like a dashed IPv4 address.
+    text = _NETWORK_ADDRESS.sub(_drop_if_address, text)
+    text = _HARDWARE_ADDRESS.sub("", text)
+    return _DASHED_ADDRESS.sub(_drop_if_address, text)
+
+
+def _names_address(link: str) -> bool:
+    # Twice: an id that was already escaped is escaped again in a template.
+    plain = unquote(unquote(link))
+    return _drop_addresses(plain) != plain
+
+
+def _without_address(name: str) -> str:
+    """The name without the addresses and the tailnet's name in it. A device
+    that has only an address for a name keeps it on the pages."""
+    bare = _drop_addresses(name)
+    if bare != name:
+        bare = bare.replace("()", "").strip(" -_([:")
+    return _TAILNET.sub("", bare) or "unnamed device"
+
+
+def _summary_to_send(kind: str, summary: str) -> str:
+    """A storage finding without the appliance's own words about it: they name
+    drives by serial number. The page has them."""
+    if kind == "storage":
+        summary = re.sub(r"( is (?:degraded|faulted)): .*(?= \()", r"\1", summary)
+    return summary
+
+
 def _item_for(
     subject_id: str, subject_name: str, kind: str, finding: Finding, episode: int
 ) -> DigestItem:
     return DigestItem(
         subject_id=subject_id,
-        subject_name=_one_line(subject_name, MAX_TEXT_LENGTH),
+        subject_name=_one_line(_without_address(subject_name), MAX_TEXT_LENGTH),
         finding_key=kind,
         episode=episode,
         severity=SEVERITY_NAMES[finding.severity],
         severity_rank=int(finding.severity),
-        summary=_one_line(finding.summary, MAX_SUMMARY_LENGTH),
+        summary=_one_line(_summary_to_send(kind, finding.summary), MAX_SUMMARY_LENGTH),
         action=_ACTIONS.get((kind, finding.severity), _ACTION_FALLBACK),
-        link=finding.link,
+        link=None if finding.link and _names_address(finding.link) else finding.link,
     )
 
 
@@ -903,6 +966,10 @@ def _env_inputs(source: Mapping[str, str]) -> tuple | None:
     if chat is None or email is None:
         return None
     destinations = Destinations.from_env(source)
+    if destinations.allowed_hosts is None:
+        # The pages show an unreviewed link to a signed-in person. A message
+        # leaves the house, and a console's link is an address at home.
+        destinations = replace(destinations, allowed_hosts=frozenset())
     return (
         dsn,
         state_path,

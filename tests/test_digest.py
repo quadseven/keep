@@ -1367,7 +1367,9 @@ def test_the_documented_environment_tokens_reach_the_channel_senders(tmp_path: P
     assert sent[1][1]["Authorization"] == "Bearer TEST-EMAIL-TOKEN"
 
 
-def _run_with_one_critical(tmp_path: Path, monkeypatch, day: datetime = DAY1, **settings: str):
+def _run_with_one_critical(
+    tmp_path: Path, monkeypatch, day: datetime = DAY1, sick: Observation | None = None, **settings
+):
     """One run from the environment, all sources well, one critical finding.
     Gives the exit code and the (address, headers, body) of every send."""
     sent: list[tuple[str, dict[str, str], dict]] = []
@@ -1378,7 +1380,7 @@ def _run_with_one_critical(tmp_path: Path, monkeypatch, day: datetime = DAY1, **
 
         def read(self, names):
             records = {name: _ok(name=name, at=day) for name in DIGEST_SOURCES}
-            records["Action1"] = _ok(_obs(vulns_critical=1, at=day), at=day)
+            records["Action1"] = _ok(sick or _obs(vulns_critical=1, at=day), at=day)
             return records, []
 
     def fake_fetch_json(url, *, headers=None, body=None, trust_pem=None, any_success=False):
@@ -1401,7 +1403,11 @@ def _run_with_one_critical(tmp_path: Path, monkeypatch, day: datetime = DAY1, **
 
 def test_a_discord_channel_gets_one_text_that_can_notify_nobody(tmp_path: Path, monkeypatch):
     code, sent = _run_with_one_critical(
-        tmp_path, monkeypatch, KEEP_DIGEST_CHAT_FORMAT="discord", KEEP_DIGEST_EMAIL_URL="off"
+        tmp_path,
+        monkeypatch,
+        KEEP_DIGEST_CHAT_FORMAT="discord",
+        KEEP_DIGEST_EMAIL_URL="off",
+        KEEP_ALLOWED_LINK_HOSTS="console.example.com",
     )
     assert code == 0
     [(_, headers, body)] = sent
@@ -1414,6 +1420,91 @@ def test_a_discord_channel_gets_one_text_that_can_notify_nobody(tmp_path: Path, 
         "allowed_mentions": {"parse": []},
         "flags": 4,
     }
+
+
+@pytest.mark.parametrize("form", ["", "discord"], ids=["plain", "discord"])
+def test_no_address_at_home_leaves_with_a_message(tmp_path: Path, monkeypatch, form):
+    sick = _obs(mac(1), vulns_critical=1, at=DAY1)
+    sick = replace(sick, link="https://192.0.2.1")
+    code, sent = _run_with_one_critical(
+        tmp_path,
+        monkeypatch,
+        sick=sick,
+        KEEP_DIGEST_CHAT_FORMAT=form,
+        KEEP_DIGEST_EMAIL_URL="https://hooks.example.com/email",
+    )
+    assert (code, len(sent)) == (0, 2)
+    for _, _, body in sent:
+        said = json.dumps(body)
+        assert "unnamed device" in said
+        assert "192.0.2.1" not in said and "00:00:5e" not in said.replace("\\", "")
+
+
+@pytest.mark.parametrize(
+    ("name", "sent"),
+    [
+        ("192.0.2.15", "unnamed device"),
+        ("2001:db8::42", "unnamed device"),
+        (mac(2), "unnamed device"),
+        (mac(2).replace(":", "-").upper(), "unnamed device"),
+        (f"switch-{mac(2)}", "switch"),
+        ("gateway (192.0.2.1)", "gateway"),
+        ("gateway 192.0.2.1:8443", "gateway"),
+        ("gateway_192.0.2.1", "gateway"),
+        ("gateway 192.0.2.0/24", "gateway"),
+        ("ip-192-0-2-1", "ip"),
+        ("gateway [2001:db8::42]:443", "gateway"),
+        ("gateway_2001:db8::42", "gateway"),
+        ("ap 00-00-50-00-5e-01", "ap"),
+        (f"gateway {mac(2)}:0:42", "gateway"),
+        (f"switch_{mac(2)}", "switch"),
+        (f"ap {mac(2).replace(':', '')}", "ap"),
+        (f"ap{mac(2).replace(':', '').upper()}", "ap"),
+        ("ap 0000.5e00.5302", "ap"),
+        ("nas.example-tailnet.ts.net", "nas"),
+        ("TEST-HOST-1", "TEST-HOST-1"),
+        ("web-7d9f-abc", "web-7d9f-abc"),
+        ("backup 04:59:30", "backup 04:59:30"),
+        ("release 24.10.1", "release 24.10.1"),
+        ("backup 2026-12-27 04:59", "backup 2026-12-27 04:59"),
+        ("vm 7d444840-9dc0-41d1-b245-5ffdce74fad2", "vm 7d444840-9dc0-41d1-b245-5ffdce74fad2"),
+    ],
+)
+def test_a_name_is_sent_without_the_address_in_it(name, sent):
+    assert digest_module._without_address(name) == sent
+
+
+def _sent_item(kind: str, summary: str, link: str | None = None):
+    finding = Finding(Severity.HIGH, kind, summary, link)
+    return digest_module._item_for("TEST-1", "TEST-HOST-1", kind, finding, 1)
+
+
+def test_a_link_that_names_an_address_is_not_sent():
+    # A template link carries the source's own id, and UniFi's is the address.
+    own_id = mac(3)
+    for link in (
+        "https://ops.example.com/x?ref=" + own_id.replace(":", "%3A"),
+        "https://ops.example.com/x?ref=" + own_id.replace(":", "%253A"),
+        "https://ops.example.com/device_" + own_id.replace(":", ""),
+        "https://192.0.2.1/x",
+        "https://192.0.2.1:8443/x",
+        "https://[2001:db8::42]:8443/x",
+    ):
+        assert _sent_item("firmware", "New", link).link is None, link
+    for kept in (
+        "https://ops.example.com/x?ref=TEST-HOST-1",
+        "https://ops.example.com:8443/x/24.10.1",
+    ):
+        assert _sent_item("firmware", "New", kept).link == kept
+
+
+def test_a_storage_finding_is_sent_without_the_drive_it_names():
+    told = "Storage pool tank is faulted: disk TEST-SERIAL (bay 2) offline (reported 2026-01-01)"
+    assert _sent_item("storage", told).summary == (
+        "Storage pool tank is faulted (reported 2026-01-01)"
+    )
+    bare = "Storage pool tank is degraded (reported 2026-01-01)"
+    assert _sent_item("storage", bare).summary == bare
 
 
 def _item(name: str = "TEST-HOST-1", number: int = 1, link: str | None = None):
