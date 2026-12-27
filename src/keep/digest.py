@@ -73,6 +73,7 @@ _ACTIONS = {
 _ACTION_FALLBACK = "Review finding"
 MAX_TEXT_LENGTH = 100
 MAX_SUMMARY_LENGTH = 200
+DISCORD_CONTENT_LIMIT = 2000
 # One daily cycle of slack: a source whose last attempt is older has stopped.
 SOURCE_FRESHNESS = timedelta(hours=25)
 
@@ -155,6 +156,26 @@ class DigestMessage:
             "text": self.text,
             "items": [item.to_dict() for item in self.items],
         }
+
+
+def discord_payload(message: DigestMessage) -> dict[str, Any]:
+    """The message as a Discord webhook takes it: one text of bounded length.
+
+    Whole lines go in, worst first as the digest orders them, and the last
+    line says how many did not fit. No name in it can notify anybody."""
+    lines = message.text.split("\n")
+    fitting = len(lines)
+    text = message.text
+    while _utf16_length(text) > DISCORD_CONTENT_LIMIT and fitting > 1:
+        fitting -= 1
+        rest = f"and {len(lines) - fitting} more, see the Keep page"
+        text = "\n".join([*lines[:fitting], rest])
+    # Bit 4 leaves out link previews.
+    return {"content": text, "allowed_mentions": {"parse": []}, "flags": 4}
+
+
+def _utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
 
 
 @dataclass(frozen=True)
@@ -528,19 +549,32 @@ class WebhookSender:
     ``uncertain`` field - net knows where the request began to go out, the
     reason's text does not."""
 
-    def __init__(self, url: str, bearer_token: str | None = None):
+    def __init__(
+        self,
+        url: str,
+        bearer_token: str | None = None,
+        payload: Callable[[DigestMessage], dict[str, Any]] = DigestMessage.to_payload,
+    ):
         self._url = url
         self._bearer_token = bearer_token
+        self._payload = payload
 
     def __call__(self, message: DigestMessage) -> None:
-        headers = {"Content-Type": "application/json"}
+        # Some webhook services refuse a request that names no client.
+        headers = {"Content-Type": "application/json", "User-Agent": "keep-digest"}
         if self._bearer_token:
             headers["Authorization"] = f"Bearer {self._bearer_token}"
-        body = json.dumps(message.to_payload(), sort_keys=True).encode("utf-8")
+        body = json.dumps(self._payload(message), sort_keys=True).encode("utf-8")
         try:
             fetch_json(self._url, headers=headers, body=body, any_success=True)
         except SourceError as error:
             raise DeliveryError(error.reason, uncertain=error.uncertain) from error
+
+
+def channel_off(message: DigestMessage) -> None:
+    """The sender of a channel the operator switched off: nothing is claimed,
+    marked or failed for it, so what is still open is told once it is on."""
+    raise AssertionError("a channel that is off sends nothing")
 
 
 _CLAIM_STATES = {
@@ -655,6 +689,8 @@ def _deliver_channel(
     max_attempts: int,
     acknowledgements: Iterable[Acknowledgement] = (),
 ) -> tuple[DeliveryState | None, DeliveryRecord | None]:
+    if sender is channel_off:
+        return None, None
     items_json = (
         encode_items([item.to_dict() for item in candidate_items]) if candidate_items else None
     )
@@ -766,24 +802,26 @@ def deliver_daily_digest(
     )
 
 
-def _channel_urls(
-    source: Mapping[str, str],
-) -> tuple[str | None, str | None, str | None, str | None] | None:
-    """Read both channel addresses and their documented bearer tokens, or
-    None when an address is set but the request line cannot carry it."""
-    urls: list[str | None] = []
-    tokens: list[str | None] = []
-    for url_key, token_key in (
-        ("KEEP_DIGEST_CHAT_URL", "KEEP_DIGEST_CHAT_TOKEN"),
-        ("KEEP_DIGEST_EMAIL_URL", "KEEP_DIGEST_EMAIL_TOKEN"),
-    ):
-        url = (source.get(url_key) or "").strip() or None
-        if url is not None and (refusal := url_refusal(url)) is not None:
-            log.error("digest_channel_address_refused key=%s reason=%s", url_key, refusal)
-            return None
-        urls.append(url)
-        tokens.append((source.get(token_key) or "").strip() or None)
-    return urls[0], tokens[0], urls[1], tokens[1]
+_FORMATS = {"": DigestMessage.to_payload, "discord": discord_payload}
+
+
+def _env_sender(source: Mapping[str, str], channel: str) -> tuple[ChannelSender | None] | None:
+    """The sender of one channel, None in it when no address is set, or None
+    when a setting of the channel cannot be meant."""
+    prefix = f"KEEP_DIGEST_{channel}"
+    url = (source.get(f"{prefix}_URL") or "").strip()
+    if not url:
+        return (None,)
+    if url == "off":
+        return (channel_off,)
+    if (refusal := url_refusal(url)) is not None:
+        log.error("digest_channel_address_refused key=%s reason=%s", f"{prefix}_URL", refusal)
+        return None
+    payload = _FORMATS.get((source.get(f"{prefix}_FORMAT") or "").strip())
+    if payload is None:
+        log.error("digest_channel_format_unknown key=%s", f"{prefix}_FORMAT")
+        return None
+    return (WebhookSender(url, (source.get(f"{prefix}_TOKEN") or "").strip() or None, payload),)
 
 
 def _required_paths(source: Mapping[str, str]) -> tuple[str, str] | None:
@@ -807,17 +845,17 @@ def _env_inputs(source: Mapping[str, str]) -> tuple | None:
     ack_path = (source.get("KEEP_ACKNOWLEDGEMENTS_FILE") or "").strip() or None
     acks = load_acknowledgements(ack_path) if ack_path else []
 
-    channels = _channel_urls(source)
-    if channels is None:
+    chat = _env_sender(source, "CHAT")
+    email = _env_sender(source, "EMAIL")
+    if chat is None or email is None:
         return None
-    chat_url, chat_token, email_url, email_token = channels
     destinations = Destinations.from_env(source)
     return (
         dsn,
         state_path,
         acks,
-        WebhookSender(chat_url, chat_token) if chat_url else None,
-        WebhookSender(email_url, email_token) if email_url else None,
+        chat[0],
+        email[0],
         destinations,
     )
 
