@@ -1027,6 +1027,56 @@ def test_run_from_env_handles_missing_config_and_wired_execution(tmp_path: Path,
     assert sent_urls == ["https://hooks.example.com/chat", "https://hooks.example.com/email"]
 
 
+def test_a_channel_address_the_environment_cannot_mean_fails_the_run(tmp_path: Path, monkeypatch):
+    # An address read from the environment that the request line cannot
+    # carry is refused at start: the run fails with exit code 2 and sends
+    # nothing, instead of finding out mid-send and going uncertain.
+    sent_urls: list[str] = []
+
+    class _FakeReadingStore:
+        def __init__(self, dsn: str):
+            self.dsn = dsn
+
+        def read(self, names):
+            return {name: _ok(_obs(at=DAY1), name=name, at=DAY1) for name in DIGEST_SOURCES}, []
+
+    def fake_fetch_json(url, *, headers=None, body=None, trust_pem=None, any_success=False):
+        sent_urls.append(url)
+        return {"ok": True}
+
+    monkeypatch.setattr(digest_module, "ReadingStore", _FakeReadingStore)
+    monkeypatch.setattr(digest_module, "fetch_json", fake_fetch_json)
+    for bad in ("https://hooks.example.com/a b", "https://[::1/x"):
+        code = digest_module.run_from_env(
+            {
+                "KEEP_INVENTORY_DSN": "postgresql://localhost/test",
+                "KEEP_DIGEST_STATE_DB": str(tmp_path / "state.sqlite3"),
+                "KEEP_DIGEST_CHAT_URL": bad,
+                "KEEP_DIGEST_EMAIL_URL": "https://hooks.example.com/email",
+            },
+            now=DAY1,
+        )
+        assert code == 2
+    assert sent_urls == []
+
+
+def test_a_sender_whose_address_the_request_line_cannot_carry_confirms_the_failure(
+    monkeypatch,
+):
+    # Direct senders meet the same refusal, at the same place: the delivery
+    # is a confirmed failure, not an uncertainty - nothing may be silenced.
+    monkeypatch.setattr(
+        net,
+        "_verified_socket",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("no socket expected")),
+    )
+    sender = WebhookSender("https://hooks.example.com/a b")
+    message = DigestMessage(day=date(2026, 1, 10), channel="chat", items=(), text="Daily digest")
+    with pytest.raises(DeliveryError) as caught:
+        sender(message)
+    assert caught.value.uncertain is False
+
+
 def test_a_source_that_stopped_answering_fails_the_run(tmp_path: Path, monkeypatch):
     # Ticket #108: a silence must not look like health. A source with no record,
     # or one whose last attempt is days old, makes the run fail even when the

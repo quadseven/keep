@@ -118,18 +118,21 @@ def _verified_socket(
     """A TLS socket past verification, closed by force at the total deadline.
 
     The deadline is set before the name lookup, so resolution, every connect
-    attempt, the handshake and the exchange all share the one total budget.
+    attempt, the secure context, the handshake and the exchange all share the
+    one total budget.
     """
     raw = _connect(parts, limits, deadline)
-    try:
-        left = _remaining(deadline)
-    except TimeoutError:
-        raw.close()
-        raise
     raw.settimeout(limits.read_timeout)
     tls = _context(trust_pem).wrap_socket(
         raw, server_hostname=parts.hostname, do_handshake_on_connect=False
     )
+    try:
+        # After the context, not before: building it is work inside the same
+        # budget, and a slow first parse must fail at the time limit.
+        left = _remaining(deadline)
+    except TimeoutError:
+        tls.close()
+        raise
 
     def expire() -> None:
         expired.set()
@@ -169,9 +172,11 @@ def _read_body(response: http.client.HTTPResponse, max_bytes: int) -> bytes:
 def _answer_error(status: int, any_success: bool) -> SourceError | None:
     """The error for a refused answer, or None for an acceptable one.
 
-    A refused or redirected request is known not to have been taken, except
-    a 408 (the peer may still act on what arrived) and any 5xx (peer-side)."""
-    taken = status == 408 or status >= 500
+    A refused answer is known not to have been taken, except a 408 (the peer
+    may still act on what arrived), any 5xx (peer-side), and any 3xx - after
+    a post, a redirect may answer a request the peer already took, so it is
+    uncertain like a 408."""
+    taken = status == 408 or status >= 500 or 300 <= status < 400
     if status in (401, 403):
         return SourceError(f"auth refused (HTTP {status})", uncertain=taken)
     if status != 200 and not (any_success and 200 <= status < 300):
@@ -231,6 +236,36 @@ def _validate_headers(headers: dict[str, str] | None) -> None:
             raise SourceError(f"refused: header {name} is not latin-1")
 
 
+_URL_PCHAR_RE = re.compile(r"[\x00-\x20\x7f]")
+
+
+def url_refusal(url: str) -> str | None:
+    """Why the request line cannot carry this address, or None when it can.
+
+    White space and control characters cannot go into a request line: the
+    client library refuses them only mid-exchange, past the write flag, so
+    they are refused here instead - where the headers are - and a post that
+    never left stays a confirmed failure. A malformed address - a bracket
+    that does not close, a port that cannot be read - is refused the same
+    way, with fixed text: no part of the address reaches a reason."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "URL cannot be parsed"
+    try:
+        # Read for its side effect: a port that is not a number, or one out
+        # of range, raises here - before anything is sent - instead of
+        # mid-connect with the port text in the error.
+        _ = parts.port
+    except ValueError:
+        return "URL has an unreadable port"
+    if parts.scheme != "https" or not parts.hostname:
+        return "not an https URL"
+    if _URL_PCHAR_RE.search(parts.path or "") or _URL_PCHAR_RE.search(parts.query or ""):
+        return "URL has a control character or white space"
+    return None
+
+
 def _reason(error: Exception) -> str:
     """The fixed, displayable reason for a failed exchange."""
     if isinstance(error, TimeoutError):
@@ -280,9 +315,10 @@ def fetch_json(
     Errors carry ``uncertain``: true once the request began to go out, false
     only when the peer is known not to have taken it.
     """
+    refusal = url_refusal(url)
+    if refusal is not None:
+        raise SourceError(f"refused: {refusal}")
     parts = urlsplit(url)
-    if parts.scheme != "https" or not parts.hostname:
-        raise SourceError("refused: not an https URL")
     _validate_headers(headers)
     expired = threading.Event()
     deadline = time.monotonic() + limits.total_timeout

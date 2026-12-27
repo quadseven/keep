@@ -458,56 +458,66 @@ def test_exchange_does_not_create_a_default_ssl_context(monkeypatch):
         server.close()
 
 
+class FakeRawSocket:
+    def __init__(self):
+        self.timeout = None
+        self.closed = False
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def close(self):
+        self.closed = True
+
+
+class FakeTLSSocket:
+    def __init__(self):
+        self.handshake_done = False
+        self.closed = False
+
+    def do_handshake(self):
+        self.handshake_done = True
+
+    def close(self):
+        self.closed = True
+
+
+class FakeContext:
+    def __init__(self, tls_sock, raw_sock):
+        self.tls_sock = tls_sock
+        self.raw_sock = raw_sock
+
+    def wrap_socket(self, sock, *, server_hostname=None, do_handshake_on_connect=True):
+        assert sock is self.raw_sock
+        assert server_hostname == "example.com"
+        assert do_handshake_on_connect is False
+        return self.tls_sock
+
+
+class FakeTimer:
+    def __init__(self, interval, function, timers):
+        self.interval = interval
+        self.function = function
+        self.daemon = False
+        self.started = False
+        self.cancelled = False
+        timers.append(self)
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.cancelled = True
+
+
+def _assert_timer_started(timer):
+    assert timer.daemon is True
+    assert timer.started is True
+
+
 def test_verified_socket_expire_ignores_oserror_from_shutdown(monkeypatch):
     shutdown_calls = []
     timers = []
-
-    class FakeRawSocket:
-        def __init__(self):
-            self.timeout = None
-            self.closed = False
-
-        def settimeout(self, timeout):
-            self.timeout = timeout
-
-        def close(self):
-            self.closed = True
-
-    class FakeTLSSocket:
-        def __init__(self):
-            self.handshake_done = False
-            self.closed = False
-
-        def do_handshake(self):
-            self.handshake_done = True
-
-        def close(self):
-            self.closed = True
-
-    class FakeContext:
-        def __init__(self, tls_sock):
-            self.tls_sock = tls_sock
-
-        def wrap_socket(self, sock, *, server_hostname=None, do_handshake_on_connect=True):
-            assert sock is raw_sock
-            assert server_hostname == "example.com"
-            assert do_handshake_on_connect is False
-            return self.tls_sock
-
-    class FakeTimer:
-        def __init__(self, interval, function):
-            self.interval = interval
-            self.function = function
-            self.daemon = False
-            self.started = False
-            self.cancelled = False
-            timers.append(self)
-
-        def start(self):
-            self.started = True
-
-        def cancel(self):
-            self.cancelled = True
 
     def failing_shutdown(sock, how):
         shutdown_calls.append((sock, how))
@@ -519,16 +529,17 @@ def test_verified_socket_expire_ignores_oserror_from_shutdown(monkeypatch):
     parts = urlsplit("https://example.com/api")
 
     monkeypatch.setattr(net, "_connect", lambda *args, **kwargs: raw_sock)
-    monkeypatch.setattr(net, "_context", lambda trust_pem: FakeContext(tls_sock))
-    monkeypatch.setattr(threading, "Timer", FakeTimer)
+    monkeypatch.setattr(net, "_context", lambda trust_pem: FakeContext(tls_sock, raw_sock))
+    monkeypatch.setattr(
+        threading, "Timer", lambda interval, function: FakeTimer(interval, function, timers)
+    )
     monkeypatch.setattr(socket.socket, "shutdown", failing_shutdown)
 
     with net._verified_socket(parts, None, Limits(), expired, time.monotonic() + 5.0) as tls:
         assert tls is tls_sock
         assert tls_sock.handshake_done is True
         assert len(timers) == 1
-        assert timers[0].daemon is True
-        assert timers[0].started is True
+        _assert_timer_started(timers[0])
         assert not expired.is_set()
         timers[0].function()
         assert expired.is_set()
@@ -580,7 +591,8 @@ def test_fetch_json_times_out_cleanly_when_expire_shutdown_raises_oserror(monkey
 @pytest.mark.parametrize(
     "status,taken",
     [
-        (301, False),
+        (303, True),
+        (307, True),
         (400, False),
         (403, False),
         (408, True),
@@ -589,8 +601,9 @@ def test_fetch_json_times_out_cleanly_when_expire_shutdown_raises_oserror(monkey
     ],
 )
 def test_an_answer_says_whether_the_peer_may_have_taken_the_message(status, taken):
-    # A refused or redirected answer is known not to have been taken, except a
-    # 408 (the peer may still act on what arrived) and the 5xx family.
+    # A refused answer is known not to have been taken, except a 408 (the
+    # peer may still act on what arrived), the 5xx family, and a 3xx: after
+    # a post, a redirect may answer a request the peer already took.
     server = Server(http(status, b"no"))
     try:
         with pytest.raises(SourceError) as caught:
@@ -598,6 +611,58 @@ def test_an_answer_says_whether_the_peer_may_have_taken_the_message(status, take
     finally:
         server.close()
     assert caught.value.uncertain is taken
+
+
+def test_an_address_the_request_line_cannot_carry_is_refused_before_a_byte(monkeypatch):
+    # White space or a control character cannot go into a request line. The
+    # refusal belongs with the header refusals - before the write flag - so
+    # a post that never left is a confirmed failure, not an uncertainty.
+    monkeypatch.setattr(
+        net,
+        "_verified_socket",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("no socket expected")),
+    )
+    for bad in ("https://hooks.example.com/a b", "https://hooks.example.com/a?x=1\x7f"):
+        with pytest.raises(SourceError) as caught:
+            fetch_json(bad, body=b"x")
+        assert caught.value.uncertain is False
+        assert caught.value.reason.startswith("refused: ")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["https://hooks.example.com:TEST-NOT-A-PORT/x", "https://[::1/x"],
+)
+def test_a_url_the_parser_cannot_read_is_refused_with_a_fixed_reason(bad):
+    # A port that is not a number, or a bracket that does not close, makes
+    # the parser itself raise - and the raw error carries part of the URL.
+    # The refusal belongs where the other address refusals live: fixed text,
+    # certain failure, nothing of the address in the reason.
+    with pytest.raises(SourceError) as caught:
+        fetch_json(bad, body=b"x")
+    assert caught.value.uncertain is False
+    assert caught.value.reason.startswith("refused: ")
+    assert "TEST-NOT-A-PORT" not in caught.value.reason
+    assert "::1" not in caught.value.reason
+
+
+def test_time_spent_building_the_tls_context_counts_against_the_total_limit(monkeypatch):
+    server = Server(http(200, json.dumps({"ok": 1}).encode()))
+    real_context = net._context
+
+    def slow_context(trust_pem):
+        time.sleep(0.2)
+        return real_context(trust_pem)
+
+    monkeypatch.setattr(net, "_context", slow_context)
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(
+                server.url, trust_pem=server.pem, limits=Limits(read_timeout=5, total_timeout=0.05)
+            )
+    finally:
+        server.close()
+    assert caught.value.reason == "timed out"
 
 
 def test_a_failed_handshake_is_known_not_taken():

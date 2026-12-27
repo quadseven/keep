@@ -330,8 +330,6 @@ class DigestStore:
                     (prev.episode + 1, source, day_str, now_str, subject_id, finding_key),
                 )
             elif prev.source != source:
-                # The reading that speaks for this finding changed; recovery
-                # must be proved by whichever source reports it now.
                 db.execute(
                     """
                     UPDATE digest_finding_state
@@ -411,7 +409,6 @@ class DigestStore:
                     (now_str,),
                 ).fetchall()
                 for row in rows:
-                    # The send may have reached the peer: quiet what it carried.
                     _advance_reported(
                         db,
                         row["channel"],
@@ -477,10 +474,6 @@ class DigestStore:
                 return ClaimOutcome.UNCERTAIN, _row_to_delivery(updated)
             return ClaimOutcome.IN_PROGRESS, record
         if items_json is None:
-            # Nothing left to say: settle here, inside the claim's one
-            # transaction. The row never goes through sending, no attempt is
-            # consumed, and a worker killed anywhere nearby cannot turn items
-            # that were confirmed refused into an uncertain send.
             db.execute(
                 """
                 UPDATE digest_delivery
@@ -503,10 +496,6 @@ class DigestStore:
             return ClaimOutcome.SETTLED, record
         if record.attempts >= max_attempts:
             return ClaimOutcome.EXHAUSTED, record
-        # The claim writes what is true now into the record, in the same
-        # transaction that takes the attempt: a retry killed on its way still
-        # leaves behind exactly what it said, and the hold reads that list. A
-        # row closed without a send opens again for items that exist now.
         db.execute(
             """
             UPDATE digest_delivery
@@ -550,9 +539,6 @@ class DigestStore:
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                # The race the pre-claim holds cannot see: a live send of this
-                # channel on another day is in progress, so this claim stands
-                # down rather than saying the same thing twice.
                 racing = db.execute(
                     """
                     SELECT * FROM digest_delivery

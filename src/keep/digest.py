@@ -35,7 +35,7 @@ from keep.digest_store import (
 from keep.inventory import Finding, Severity, build
 from keep.links import Destinations
 from keep.model import SourceError, SourceRecord, SourceState
-from keep.net import fetch_json
+from keep.net import fetch_json, url_refusal
 from keep.storage import ReadingStore
 
 log = logging.getLogger("keep.digest")
@@ -48,8 +48,6 @@ SEVERITY_NAMES = {
 }
 SEVERITY_BY_NAME = {label: level for level, label in SEVERITY_NAMES.items()}
 
-# Every collector the app can read, so a configured source the digest never
-# reads could not hide behind "unknown source".
 DIGEST_SOURCES = (
     "Action1",
     "UniFi",
@@ -184,7 +182,6 @@ def _parse_ack_entry(raw: Any) -> Acknowledgement | None:
     severity = SEVERITY_BY_NAME.get(sev_name.strip().lower())
     if severity is None:
         return None
-    # A valid explicit episode is a positive int; anything else invalidates the entry.
     raw_ep = raw.get("episode")
     try:
         parsed_date = date.fromisoformat(ack_on.strip())
@@ -660,10 +657,6 @@ def _deliver_channel(
             return None, None
         return _CLAIM_STATES[outcome], record
 
-    # The claim itself wrote what is true now into the record, narrowed by
-    # the filter inside its transaction: a retry killed on its way still
-    # leaves behind exactly what it said, and the record holds exactly what
-    # will be sent - so this send says what the record keeps, nothing more.
     saved_items = tuple(DigestItem.from_dict(raw) for raw in decode_items(record.items_json))
     return _send_prepared(
         day=day,
@@ -752,28 +745,50 @@ def deliver_daily_digest(
     )
 
 
-def _env_sender(source: Mapping[str, str], url_key: str) -> WebhookSender | None:
-    """A webhook sender for one channel, or None when no endpoint is configured."""
-    url = (source.get(url_key) or "").strip() or None
-    if url is None:
-        return None
-    return WebhookSender(url)
+def _channel_urls(source: Mapping[str, str]) -> tuple[str | None, str | None] | None:
+    """Read both channel addresses, or None when one is set but the request
+    line cannot carry it."""
+    urls = []
+    for key in ("KEEP_DIGEST_CHAT_URL", "KEEP_DIGEST_EMAIL_URL"):
+        url = (source.get(key) or "").strip() or None
+        if url is not None and (refusal := url_refusal(url)) is not None:
+            log.error("digest_channel_address_refused key=%s reason=%s", key, refusal)
+            return None
+        urls.append(url)
+    return urls[0], urls[1]
+
+
+def _required_paths(source: Mapping[str, str]) -> tuple[str, str] | None:
+    """The two keys no run can do without, or None when either is unset."""
+    dsn = (source.get("KEEP_INVENTORY_DSN") or "").strip()
+    state_path = (source.get("KEEP_DIGEST_STATE_DB") or "").strip()
+    return (dsn, state_path) if dsn and state_path else None
 
 
 def _env_inputs(source: Mapping[str, str]) -> tuple | None:
-    """Resolve the run's configuration, or None when a required key is missing."""
-    dsn = (source.get("KEEP_INVENTORY_DSN") or "").strip()
-    state_path = (source.get("KEEP_DIGEST_STATE_DB") or "").strip()
-    if not dsn or not state_path:
+    """Resolve the run's configuration, or None when a required key is missing
+    or a configured channel address cannot be meant."""
+    got = _required_paths(source)
+    if got is None:
         return None
+    dsn, state_path = got
 
     ack_path = (source.get("KEEP_ACKNOWLEDGEMENTS_FILE") or "").strip() or None
     acks = load_acknowledgements(ack_path) if ack_path else []
 
-    chat_sender = _env_sender(source, "KEEP_DIGEST_CHAT_URL")
-    email_sender = _env_sender(source, "KEEP_DIGEST_EMAIL_URL")
+    channels = _channel_urls(source)
+    if channels is None:
+        return None
+    chat_url, email_url = channels
     destinations = Destinations.from_env(source)
-    return dsn, state_path, acks, chat_sender, email_sender, destinations
+    return (
+        dsn,
+        state_path,
+        acks,
+        WebhookSender(chat_url) if chat_url else None,
+        WebhookSender(email_url) if email_url else None,
+        destinations,
+    )
 
 
 def run_from_env(env: Mapping[str, str] | None = None, *, now: datetime | None = None) -> int:
