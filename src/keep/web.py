@@ -16,6 +16,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from keep import api, security
+from keep.collectors import Collector
 from keep.collectors.action1 import Action1Collector
 from keep.collectors.beszel import BeszelCollector
 from keep.collectors.kubernetes import KubernetesCollector
@@ -195,6 +196,11 @@ def _refused_json(reason: str) -> JSONResponse:
 
 
 def _readyz_response(runner: Runner) -> PlainTextResponse:
+    if getattr(runner, "reader", False):
+        runner.snapshot()
+        if runner.storage_available:
+            return PlainTextResponse("ok")
+        return PlainTextResponse("storage unavailable", 503)
     thread = getattr(runner, "thread", None)
     if thread is not None and thread.is_alive():
         return PlainTextResponse("ok")
@@ -303,20 +309,13 @@ def _whois_cache_ttl(raw: str | None) -> float:
     return ttl
 
 
-def from_env() -> FastAPI:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+def poll_interval() -> float:
+    return float(os.environ.get("KEEP_COLLECT_INTERVAL_SECONDS") or DEFAULT_INTERVAL_SECONDS)
+
+
+def collectors_from_env() -> list[Collector]:
     env = os.environ.get
-    gate = Gate(
-        proxy_token=env("KEEP_PROXY_TOKEN", ""),
-        trusted_proxies=_words("KEEP_TRUSTED_PROXY_CIDRS"),
-        allowed_logins=set(_words("KEEP_ALLOWED_LOGINS")),
-        allowed_nodes=set(_words("KEEP_ALLOWED_NODES")),
-        whois=localapi_whois(
-            env("KEEP_TAILSCALED_SOCKET", "/var/run/tailscale/tailscaled.sock"),
-            ttl_seconds=_whois_cache_ttl(env("KEEP_WHOIS_CACHE_TTL_SECONDS")),
-        ),
-    )
-    collectors = [
+    return [
         Action1Collector(
             env("KEEP_ACTION1_BASE_URL"),
             env("KEEP_ACTION1_CLIENT_ID"),
@@ -349,9 +348,40 @@ def from_env() -> FastAPI:
             env("KEEP_BESZEL_CERT_PEM"),
         ),
     ]
-    interval = float(env("KEEP_COLLECT_INTERVAL_SECONDS") or DEFAULT_INTERVAL_SECONDS)
+
+
+def from_env() -> FastAPI:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+    env = os.environ.get
+    gate = Gate(
+        proxy_token=env("KEEP_PROXY_TOKEN", ""),
+        trusted_proxies=_words("KEEP_TRUSTED_PROXY_CIDRS"),
+        allowed_logins=set(_words("KEEP_ALLOWED_LOGINS")),
+        allowed_nodes=set(_words("KEEP_ALLOWED_NODES")),
+        whois=localapi_whois(
+            env("KEEP_TAILSCALED_SOCKET", "/var/run/tailscale/tailscaled.sock"),
+            ttl_seconds=_whois_cache_ttl(env("KEEP_WHOIS_CACHE_TTL_SECONDS")),
+        ),
+    )
     database = env("KEEP_INVENTORY_DSN")
-    runner = Runner(collectors, interval, store=ReadingStore(database) if database else None)
-    runner.start()
+    interval = poll_interval()
+    if database:
+        # Readers need only the source names. Credentials belong to the publisher.
+        runner = Runner(
+            [],
+            interval,
+            store=ReadingStore(database),
+            read_sources=[
+                Action1Collector.name,
+                UnifiCollector.name,
+                ProxmoxCollector.name,
+                TailscaleCollector.name,
+                KubernetesCollector.name,
+                BeszelCollector.name,
+            ],
+        )
+    else:
+        runner = Runner(collectors_from_env(), interval)
+        runner.start()
     security_path = env("KEEP_SECURITY_DB")
     return create_app(gate, runner, security_db=Path(security_path) if security_path else None)

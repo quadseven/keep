@@ -13,7 +13,7 @@ from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -218,6 +218,7 @@ class Runner:
         cache_path: Path | None = None,
         *,
         store: ReadingStore | None = None,
+        read_sources: Sequence[str] | None = None,
     ):
         # Zero, negative and nan make Event.wait return at once, so the loop
         # would call every source back to back; inf makes wait raise and stops
@@ -229,6 +230,10 @@ class Runner:
             )
         if store is not None and cache_path is not None:
             raise ValueError("choose one inventory store")
+        self.reader = read_sources is not None
+        if self.reader and (store is None or collectors):
+            raise ValueError("shared readers need storage and no collectors")
+        self.storage_available = False
         self.store = store
         self._unpublished: dict[str, SourceFailure] = {}
         self.collectors = list(collectors)
@@ -236,7 +241,8 @@ class Runner:
         self.cache_path = Path(cache_path) if cache_path is not None else None
         self.lock = threading.Lock()
         self._cache_lock = threading.Lock()
-        self.records = {c.name: SourceRecord(name=c.name) for c in self.collectors}
+        names = read_sources if read_sources is not None else [c.name for c in self.collectors]
+        self.records = {name: SourceRecord(name) for name in names}
         self.failures: deque[SourceFailure] = deque(maxlen=FAILURES_KEPT)
         self.generation = 0
         self.stop = threading.Event()
@@ -275,12 +281,24 @@ class Runner:
                     "cache_save_failed path=%s error=%s", self.cache_path, type(error).__name__
                 )
 
+    def _mark_overdue(self, records: dict[str, SourceRecord]) -> None:
+        threshold = datetime.now(UTC) - timedelta(seconds=2 * self.interval)
+        for record in records.values():
+            if (
+                record.state is SourceState.OK
+                and record.last_attempt is not None
+                and record.last_attempt < threshold
+            ):
+                record.state = SourceState.FAILED
+                record.reason = "collection overdue"
+
     def _refresh(self) -> None:
         if self.store is None:
             return
         try:
             records, failures = self.store.read(self.records)
         except (psycopg.Error, ValueError, TypeError):
+            self.storage_available = False
             log.warning("inventory_read_failed")
             for record in self.records.values():
                 if record.reason != "storage unavailable":
@@ -288,6 +306,9 @@ class Runner:
                     record.reason = "storage unavailable"
                     self.generation += 1
             return
+        self.storage_available = True
+        if self.reader:
+            self._mark_overdue(records)
         # A rejected transaction cannot record its own failure. Keep that gap
         # visible in this process until a newer attempt reaches storage.
         for name, failure in list(self._unpublished.items()):
@@ -354,16 +375,13 @@ class Runner:
         if attempt.state is SourceState.OK:
             self._save_cache()
 
-    def _collect_one(self, collector: Collector) -> None:
-        now = datetime.now(UTC)
+    @staticmethod
+    def _read_one(collector: Collector, now: datetime) -> SourceRecord:
         missing = collector.missing()
         if missing:
-            self._publish(
-                SourceRecord(
-                    collector.name, SourceState.NOT_CONFIGURED, "missing " + ", ".join(missing), now
-                )
+            return SourceRecord(
+                collector.name, SourceState.NOT_CONFIGURED, "missing " + ", ".join(missing), now
             )
-            return
         try:
             observations = collector.collect()
         except SourceError as error:
@@ -371,18 +389,33 @@ class Runner:
         except Exception as error:  # noqa: BLE001 - one source must not stop the others
             reason = f"collector error: {type(error).__name__}"
         else:
-            self._publish(
-                SourceRecord(
-                    collector.name,
-                    SourceState.OK,
-                    last_attempt=now,
-                    last_success=now,
-                    observations=observations,
-                )
+            return SourceRecord(
+                collector.name,
+                SourceState.OK,
+                last_attempt=now,
+                last_success=now,
+                observations=observations,
             )
-            return
         log.warning("source_failed source=%s reason=%s", collector.name, reason)
-        self._publish(SourceRecord(collector.name, SourceState.FAILED, reason, now))
+        return SourceRecord(collector.name, SourceState.FAILED, reason, now)
+
+    def _collect_one(self, collector: Collector) -> None:
+        self._publish(self._read_one(collector, datetime.now(UTC)))
+
+    def publish_once(self) -> bool | None:
+        """Run a scheduled pass only if this process wins the current interval."""
+        if self.store is None or not self.collectors:
+            raise ValueError("scheduled publication requires shared storage and collectors")
+        claim = self.store.claim(self.interval)
+        if claim is None:
+            return None
+        with ThreadPoolExecutor(max_workers=len(self.collectors)) as pool:
+            futures = [pool.submit(self._read_one, c, claim.started_at) for c in self.collectors]
+            attempts = [future.result() for future in futures]
+        published = self.store.commit_batch(claim, attempts)
+        if published and claim.cleanup_due:
+            self.store.prune(claim.started_at)
+        return published
 
     def collect_once(self) -> None:
         if len(self.collectors) <= 1:
