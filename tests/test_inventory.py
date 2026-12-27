@@ -93,6 +93,26 @@ def test_a_finding_from_a_stale_reading_stays_visible():
     assert view.attention[0].gaps
 
 
+def test_every_finding_from_a_failed_reading_carries_stale():
+    # Ticket #108: a finding is confirmed only when its source read OK. The view
+    # must carry the provenance itself - a failed read's vulnerability, offline
+    # or reboot finding may stay visible, but never as a confirmed fact.
+    failed = record(
+        "Action1",
+        computer(vulns_critical=2, reboot_required=True),
+        computer("host-2", online=False, last_seen=NOW),
+        state=SourceState.FAILED,
+        reason="timed out",
+    )
+    view = build([failed], NOW)
+    for device in view.attention:
+        assert device.findings
+        assert all(finding.stale for finding in device.findings)
+    ok_view = build([record("Action1", computer(vulns_critical=2))], NOW)
+    assert ok_view.attention[0].findings
+    assert not any(finding.stale for finding in ok_view.attention[0].findings)
+
+
 def test_worst_comes_first():
     view = build(
         [

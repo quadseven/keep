@@ -46,6 +46,9 @@ class Finding:
     # The reading's own exact moment for offline findings, so the page never
     # has to re-pair a rendered row with its observation.
     last_seen: datetime | None = None
+    # The source whose reading produced the finding, so recovery can be
+    # proved by that source alone; derived findings carry none.
+    source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -428,11 +431,22 @@ def _pending_update(
     episode = record.episodes.get((item.ref, metric))
     days = int(episode.seconds // 86400) if episode else None
     kind = "firmware" if metric == "firmware_pending" else "updates"
-    return Finding(severity, kind, summary, item.link, days, record.state is not SourceState.OK)
+    return Finding(
+        severity,
+        kind,
+        summary,
+        item.link,
+        days,
+        record.state is not SourceState.OK,
+        source=item.source,
+    )
 
 
 def _findings(observation: Observation, record: SourceRecord, now: datetime) -> list[Finding]:
     o = observation
+    # Provenance travels on the finding itself: when this reading's source did
+    # not read OK, every finding built from it is stale, whatever its kind.
+    stale = record.state is not SourceState.OK
     found: list[Finding] = []
     if o.vulns_critical:
         found.append(
@@ -441,12 +455,19 @@ def _findings(observation: Observation, record: SourceRecord, now: datetime) -> 
                 "vulnerability",
                 f"{o.vulns_critical} critical vulnerabilities",
                 o.link,
+                stale=stale,
+                source=o.source,
             )
         )
     if o.vulns_other:
         found.append(
             Finding(
-                Severity.MEDIUM, "vulnerability", f"{o.vulns_other} other vulnerabilities", o.link
+                Severity.MEDIUM,
+                "vulnerability",
+                f"{o.vulns_other} other vulnerabilities",
+                o.link,
+                stale=stale,
+                source=o.source,
             )
         )
     if o.online is False:
@@ -457,7 +478,9 @@ def _findings(observation: Observation, record: SourceRecord, now: datetime) -> 
                 "offline",
                 f"{unavailable_label(o.kind)}{when}",
                 o.link,
+                stale=stale,
                 last_seen=o.last_seen,
+                source=o.source,
             )
         )
     if o.updates_critical:
@@ -488,7 +511,9 @@ def _findings(observation: Observation, record: SourceRecord, now: datetime) -> 
             )
         )
     if o.reboot_required:
-        found.append(Finding(Severity.LOW, "reboot", "Reboot required", o.link))
+        found.append(
+            Finding(Severity.LOW, "reboot", "Reboot required", o.link, stale=stale, source=o.source)
+        )
     return found
 
 

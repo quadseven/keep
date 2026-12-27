@@ -157,11 +157,26 @@ def _read_body(response: http.client.HTTPResponse, max_bytes: int) -> bytes:
     while chunk := response.read1(65536):
         size += len(chunk)
         if size > max_bytes:
-            raise SourceError("response too large")
+            # The answer head arrived, so the peer took the request; only the
+            # body is unusable, and the delivery cannot be called refused.
+            raise SourceError("response too large", uncertain=True)
         chunks.append(chunk)
     if response.length not in (None, 0):
-        raise SourceError("response truncated")
+        raise SourceError("response truncated", uncertain=True)
     return b"".join(chunks)
+
+
+def _answer_error(status: int, any_success: bool) -> SourceError | None:
+    """The error for a refused answer, or None for an acceptable one.
+
+    A refused or redirected request is known not to have been taken, except
+    a 408 (the peer may still act on what arrived) and any 5xx (peer-side)."""
+    taken = status == 408 or status >= 500
+    if status in (401, 403):
+        return SourceError(f"auth refused (HTTP {status})", uncertain=taken)
+    if status != 200 and not (any_success and 200 <= status < 300):
+        return SourceError(f"unexpected HTTP {status}", uncertain=taken)
+    return None
 
 
 def _exchange(
@@ -170,17 +185,30 @@ def _exchange(
     headers: dict[str, str] | None,
     body: bytes | None,
     max_bytes: int,
+    *,
+    any_success: bool = False,
+    write_state: list[bool] | None = None,
 ) -> bytes:
+    """One request/response exchange. Flags ``write_state`` once the request
+    began to go out; fetch_json decides uncertainty from that one flag."""
     connection = http.client.HTTPSConnection(parts.hostname, parts.port or 443, context=tls.context)
     connection.sock = tls
     target = parts.path + (f"?{parts.query}" if parts.query else "")
     method = "POST" if body is not None else "GET"
+    if write_state is not None:
+        write_state[0] = True
     connection.request(method, target, body=body, headers=headers or {})
     response = connection.getresponse()
-    if response.status in (401, 403):
-        raise SourceError(f"auth refused (HTTP {response.status})")
-    if response.status != 200:
-        raise SourceError(f"unexpected HTTP {response.status}")
+    error = _answer_error(response.status, any_success)
+    if error is not None:
+        raise error
+    if any_success:
+        # The 2xx answer already is the delivery: the body need not be read to
+        # the end, and nothing that breaks out of reading it can unsend.
+        try:
+            return _read_body(response, max_bytes)
+        except (OSError, http.client.HTTPException, SourceError):
+            return b""
     return _read_body(response, max_bytes)
 
 
@@ -214,6 +242,24 @@ def _reason(error: Exception) -> str:
     return "connection failed"
 
 
+def _document(data: bytes, any_success: bool) -> Any:
+    """The answer body under the strict or the lenient reading.
+
+    Only ``any_success`` - the sender's reading - may take an empty body or
+    a body that is not JSON; a reader gets a failed read for both, and both
+    failures say the peer took the request."""
+    if not data:
+        if any_success:
+            return None
+        raise SourceError("malformed JSON", uncertain=True)
+    try:
+        return json.loads(data)
+    except ValueError as error:
+        if any_success:
+            return data.decode("utf-8", "replace")
+        raise SourceError("malformed JSON", uncertain=True) from error
+
+
 def fetch_json(
     url: str,
     *,
@@ -221,11 +267,18 @@ def fetch_json(
     body: bytes | None = None,
     trust_pem: str | None = None,
     limits: Limits = Limits(),  # noqa: B008 - frozen, shared safely
+    any_success: bool = False,
 ) -> Any:
     """GET, or POST when body is given, and return the parsed JSON document.
 
-    Only a 200 counts. With trust_pem, that certificate is the only one
-    accepted; without it, the system trust store and hostname checks apply.
+    Only a 200 counts, unless ``any_success`` accepts every 2xx with whatever
+    body arrives (a webhook owes no JSON) - readers stay strict, senders ask
+    for the lenient reading, and a lenient send is delivered once a 2xx is
+    seen, even if the time limit fires on the rest of the answer. With
+    trust_pem, that certificate is the only one accepted; without it, the
+    system trust store and hostname checks apply.
+    Errors carry ``uncertain``: true once the request began to go out, false
+    only when the peer is known not to have taken it.
     """
     parts = urlsplit(url)
     if parts.scheme != "https" or not parts.hostname:
@@ -233,16 +286,29 @@ def fetch_json(
     _validate_headers(headers)
     expired = threading.Event()
     deadline = time.monotonic() + limits.total_timeout
+    write_state = [False]
     try:
         with _verified_socket(parts, trust_pem, limits, expired, deadline) as tls:
-            data = _exchange(tls, parts, headers, body, limits.max_bytes)
+            data = _exchange(
+                tls,
+                parts,
+                headers,
+                body,
+                limits.max_bytes,
+                any_success=any_success,
+                write_state=write_state,
+            )
     except SourceError:
         raise
     except (OSError, http.client.HTTPException) as error:
-        raise SourceError("timed out" if expired.is_set() else _reason(error)) from error
-    if expired.is_set():
-        raise SourceError("timed out")
-    try:
-        return json.loads(data)
-    except ValueError as error:
-        raise SourceError("malformed JSON") from error
+        # The one place uncertainty is decided from how far the exchange got:
+        # before the first written byte the peer is known not to have taken
+        # the request; past it, whether it took it is unknown.
+        raise SourceError(
+            "timed out" if expired.is_set() else _reason(error), uncertain=write_state[0]
+        ) from error
+    # The late limit is the reader's alone: a lenient exchange only returns
+    # after a 2xx was seen, and a seen 2xx already is the delivery.
+    if expired.is_set() and not any_success:
+        raise SourceError("timed out", uncertain=write_state[0])
+    return _document(data, any_success)

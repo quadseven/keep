@@ -5,6 +5,7 @@ import socket
 import ssl
 import threading
 import time
+from contextlib import contextmanager
 from http.client import HTTPException
 from urllib.parse import urlsplit
 
@@ -574,3 +575,201 @@ def test_fetch_json_times_out_cleanly_when_expire_shutdown_raises_oserror(monkey
 
     assert caught.value.reason == "timed out"
     assert thread_errors == []
+
+
+@pytest.mark.parametrize(
+    "status,taken",
+    [
+        (301, False),
+        (400, False),
+        (403, False),
+        (408, True),
+        (500, True),
+        (503, True),
+    ],
+)
+def test_an_answer_says_whether_the_peer_may_have_taken_the_message(status, taken):
+    # A refused or redirected answer is known not to have been taken, except a
+    # 408 (the peer may still act on what arrived) and the 5xx family.
+    server = Server(http(status, b"no"))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=server.pem)
+    finally:
+        server.close()
+    assert caught.value.uncertain is taken
+
+
+def test_a_failed_handshake_is_known_not_taken():
+    server = Server(http(200, b"{}"))
+    other = Server(http(200, b"{}"), cert="other")
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=other.pem)
+    finally:
+        other.close()
+        server.thread.join(2)
+        server.listener.close()
+    assert caught.value.reason == "TLS error"
+    assert caught.value.uncertain is False
+
+
+def test_a_sender_gets_any_2xx_with_whatever_body_arrives():
+    # A webhook owes no JSON: the lenient reading accepts every 2xx and
+    # hands back what came, parsed when it parses.
+    empty = Server(http(204, b""))
+    try:
+        assert fetch_json(empty.url, trust_pem=empty.pem, any_success=True) is None
+    finally:
+        empty.close()
+    plain = Server(http(202, b"ok"))
+    try:
+        assert fetch_json(plain.url, trust_pem=plain.pem, any_success=True) == "ok"
+    finally:
+        plain.close()
+    payload = Server(http(200, b'{"sent":true}'))
+    try:
+        assert fetch_json(payload.url, trust_pem=payload.pem, any_success=True) == {"sent": True}
+    finally:
+        payload.close()
+
+
+def test_a_strict_reader_still_rejects_a_non_json_2xx_as_uncertain():
+    # Readers keep the strict 200-and-JSON reading; the field still says the
+    # peer took the message.
+    server = Server(http(200, b"ok"))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=server.pem)
+    finally:
+        server.close()
+    assert caught.value.reason == "malformed JSON"
+    assert caught.value.uncertain is True
+
+
+def _wired_read(monkeypatch, status, read1):
+    """A connection whose answer head arrives on its own but whose body read
+    is whatever ``read1`` does - for breaks that a clean FIN never produces."""
+
+    class Reply:
+        length = None
+
+        def __init__(self):
+            self.status = status
+
+        def read1(self, size):
+            return read1(size)
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return Reply()
+
+    class Plug:
+        context = None
+
+    @contextmanager
+    def verified(*args, **kwargs):
+        yield Plug()
+
+    monkeypatch.setattr(net, "_verified_socket", verified)
+    monkeypatch.setattr(net.http.client, "HTTPSConnection", Connection)
+
+
+def test_a_strict_reader_refuses_an_empty_answer():
+    # Only the lenient sender reading may take an empty body; for a reader an
+    # empty answer is a broken one, never a document.
+    server = Server(http(200, b""))
+    try:
+        with pytest.raises(SourceError) as caught:
+            fetch_json(server.url, trust_pem=server.pem)
+    finally:
+        server.close()
+    assert caught.value.reason == "malformed JSON"
+
+
+def test_an_empty_answer_still_satisfies_a_lenient_sender():
+    server = Server(http(200, b""))
+    try:
+        assert fetch_json(server.url, trust_pem=server.pem, any_success=True) is None
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("error", [ConnectionResetError, TimeoutError])
+def test_a_break_while_the_answer_is_read_is_never_confirmed_not_taken(monkeypatch, error):
+    # The answer head arrived, so the request went out; however the body read
+    # breaks, nobody may call the delivery known not to have been taken.
+    def broken(size):
+        raise error()
+
+    _wired_read(monkeypatch, 200, broken)
+    with pytest.raises(SourceError) as caught:
+        fetch_json("https://reader.example.com/devices")
+    assert caught.value.uncertain is True
+
+
+def test_a_lenient_sender_whose_answer_breaks_while_being_read_is_delivered(monkeypatch):
+    # The 2xx head already is the delivery: the body need not be read to the
+    # end, and a break out of it cannot unsend the message.
+    def broken(size):
+        raise ConnectionResetError()
+
+    _wired_read(monkeypatch, 200, broken)
+    assert fetch_json("https://hooks.example.com/x", body=b"{}", any_success=True) is None
+
+
+def _wired_answer_that_outlives_its_limit(monkeypatch):
+    """A 2xx answer whose body read outlasts the total time limit: the limit
+    fires while the body is still being read."""
+
+    class Reply:
+        status = 200
+        length = None
+
+        def read1(self, size):
+            time.sleep(0.3)
+            raise ConnectionResetError()
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return Reply()
+
+    class Plug:
+        context = None
+
+    @contextmanager
+    def verified(parts, pem, limits, expired, deadline):
+        threading.Timer(0.1, expired.set).start()
+        yield Plug()
+
+    monkeypatch.setattr(net, "_verified_socket", verified)
+    monkeypatch.setattr(net.http.client, "HTTPSConnection", Connection)
+
+
+def test_a_slow_answer_after_a_2xx_head_is_still_a_delivery(monkeypatch):
+    # The time limit firing while a lenient body is still arriving cannot
+    # turn a seen 2xx into a failure: the message is already out.
+    _wired_answer_that_outlives_its_limit(monkeypatch)
+    assert fetch_json("https://hooks.example.com/x", body=b"{}", any_success=True) is None
+
+
+def test_a_reader_out_of_time_while_the_body_is_read_still_fails(monkeypatch):
+    # Readers keep the time limit exactly as it is: past the limit a strict
+    # read is a timed-out failure, and it says the request went out.
+    _wired_answer_that_outlives_its_limit(monkeypatch)
+    with pytest.raises(SourceError) as caught:
+        fetch_json("https://reader.example.com/devices")
+    assert caught.value.reason == "timed out"
+    assert caught.value.uncertain is True
