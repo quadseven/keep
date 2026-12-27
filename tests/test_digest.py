@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import ssl
@@ -2366,3 +2367,11 @@ def test_the_record_holds_exactly_what_the_claim_will_send(tmp_path: Path):
     )
     assert outcome.name == "SEND" and record is not None
     assert [raw["subject_id"] for raw in decode_items(record.items_json)] == ["TEST-HOST-2"]
+
+
+def test_seen_subjects_takes_no_default():
+    # A caller that omits the day's device list would end the finding of
+    # every device the run did not prove. The store refuses such a call
+    # outright instead of guessing an empty day.
+    parameters = inspect.signature(DigestStore.sync_episodes).parameters
+    assert parameters["seen_subjects"].default is inspect.Parameter.empty

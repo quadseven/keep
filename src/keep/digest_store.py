@@ -402,7 +402,7 @@ class DigestStore:
         sources: Mapping[tuple[str, str], str | None],
         ok_sources: Iterable[str] = (),
         run_sources: Iterable[str] = (),
-        seen_subjects: Iterable[str] = (),
+        seen_subjects: Iterable[str],
         severities: Mapping[tuple[str, str], int] | None = None,
     ) -> dict[tuple[str, str], FindingState]:
         """Advance episodes for confirmed active and confirmed recovered findings only.
