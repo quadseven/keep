@@ -78,12 +78,15 @@ def _identifiers(device: Device) -> dict[str, list[str]]:
 
 
 def _finding(f: Finding) -> dict[str, Any]:
-    return {
+    result: dict[str, Any] = {
         "severity": SEVERITY_NAMES[int(f.severity)],
         "kind": f.kind,
         "summary": f.summary,
         "link": f.link,
     }
+    if f.kind in {"updates", "firmware"}:
+        result.update(days_behind=f.days_behind, stale=f.stale)
+    return result
 
 
 def _device(device: Device, status: str) -> dict[str, Any]:

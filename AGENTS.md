@@ -221,4 +221,6 @@ AI brains work this repo beside the operator. No brain outranks another. **Loom 
 
 ## Pitfalls
 
+- The in-memory runner tests include opaque readings. A direct field lookup can stop the polling loop. Treat absent update fields as unknown.
+
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
