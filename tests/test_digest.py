@@ -2548,9 +2548,14 @@ def test_the_digest_line_says_how_many_more_critical_findings_there_are():
     observed, names, _confirmed = digest_module._confirmed_findings(records, DAY1, None)
     key = next(id_ for id_, name_ in names.items() if name_ == "checkout")
     representative = observed[(key, "vulnerability")]
+    # The extra count is anchored to the scan's own matches, not to the
+    # formatter's prose: two critical advisories went in, one speaks, so
+    # one more sits behind it - and the lower finding stays out of it.
+    criticals_in = {"CVE-2026-0201", "CVE-2026-0202"}
+    extra = len(criticals_in) - 1
     assert "CVE-2026-0201" in representative.summary, representative.summary
-    assert "1 more critical finding" in representative.summary, representative.summary
-    assert "2 more critical findings" not in representative.summary
+    assert f"{extra} more critical finding" in representative.summary, representative.summary
+    assert f"{extra + 1} more critical findings" not in representative.summary
 
 
 def test_a_recovered_workload_finding_ends_in_the_digest(tmp_path: Path):
