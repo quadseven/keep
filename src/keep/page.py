@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from datetime import UTC, date, datetime
 from html import escape
 
-from keep.inventory import Device, Finding, Severity, View, relative_age
+from keep.inventory import Device, Finding, Severity, View, relative_age, unavailable_label
 from keep.model import Kind, SourceFailure, SourceRecord, SourceState
 from keep.security import (
     Breach,
@@ -37,7 +37,7 @@ CONTROL_STATUS_STYLES = {
 }
 
 NOT_COLLECTED = (
-    "Not collected yet: antivirus, Proxmox, Kubernetes, SSH hosts, image SBOM matching. "
+    "Not collected yet: antivirus, SSH hosts, image SBOM matching. "
     "A device here has been checked only for what its listed sources report."
 )
 MEMORY_NOTE = "Device readings live in memory, so a restart clears them."
@@ -186,8 +186,9 @@ def _offline_last_seen_map(
     seen: dict[tuple[str, str | None], list[datetime]] = {}
     for observation in device.observations:
         if observation.online is False and observation.last_seen is not None:
+            label = unavailable_label(observation.kind)
             key = (
-                f"Offline, last seen {relative_age(observation.last_seen, now)}",
+                f"{label}, last seen {relative_age(observation.last_seen, now)}",
                 observation.link,
             )
             seen.setdefault(key, []).append(observation.last_seen)
@@ -197,12 +198,14 @@ def _offline_last_seen_map(
 def _finding_summary(
     finding: Finding, offline_seen: dict[tuple[str, str | None], list[datetime]]
 ) -> str:
-    prefix = "Offline, last seen "
-    if finding.kind == "offline" and finding.summary.startswith(prefix):
+    marker = ", last seen "
+    if finding.kind == "offline" and marker in finding.summary:
+        prefix, _, age = finding.summary.partition(marker)
+        prefix = f"{prefix}{marker}"
         matches = offline_seen.get((finding.summary, finding.link))
         if matches:
             moment = matches.pop(0)
-            return f"{prefix}{_time_moment(moment, finding.summary[len(prefix) :])}"
+            return f"{prefix}{_time_moment(moment, age)}"
     return escape(finding.summary)
 
 
@@ -239,6 +242,22 @@ def _gap_row(gap: str) -> str:
     return f'<li class="meta">Unknown: {escape(gap)}</li>'
 
 
+def _workload_rows(device: Device) -> list[str]:
+    """Image digests and parent references, one row per reading that has one."""
+    rows: list[str] = []
+    for observation in device.observations:
+        if observation.image_digest:
+            rows.append(f"<li>Image digest: {escape(observation.image_digest)}</li>")
+        if observation.parent_name or observation.parent_ref:
+            parts = []
+            if observation.parent_name:
+                parts.append(escape(observation.parent_name))
+            if observation.parent_ref:
+                parts.append(f'<span class="meta">({escape(observation.parent_ref)})</span>')
+            rows.append(f"<li>Parent: {' '.join(parts)}</li>")
+    return rows
+
+
 def _device(device: Device, now: datetime) -> str:
     kinds = ", ".join(sorted(kind.value for kind in device.kinds if kind is not Kind.CLIENT))
     meta = _join_meta(
@@ -247,6 +266,7 @@ def _device(device: Device, now: datetime) -> str:
     offline_seen = _offline_last_seen_map(device, now)
     rows = [_finding_row(finding, device.name, offline_seen) for finding in device.findings]
     rows.extend(_gap_row(gap) for gap in device.gaps)
+    rows.extend(_workload_rows(device))
     body = f'<ul role="list">{"".join(rows)}</ul>' if rows else ""
     return (
         f'<article class="dev"><div class="top"><h3 class="name">{escape(device.name)}</h3>'

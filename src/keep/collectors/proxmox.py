@@ -33,6 +33,8 @@ class _ParsedResource:
     detail: str
     online: bool | None
     apt_node: str | None
+    parent_ref: str | None
+    parent_name: str | None
 
 
 def _data(document: Any, what: str) -> list[dict[str, Any]]:
@@ -123,16 +125,23 @@ class ProxmoxCollector:
             name = text(item.get("name")) or node
             detail = "node"
             apt_node = node if online is True else None
+            parent_ref, parent_name = None, None
         else:
+            node = text(item.get("node"))
             name = required(item, "name")
-            detail = _guest_detail(resource_type, text(item.get("node")))
+            detail = _guest_detail(resource_type, node)
             apt_node = None
+            # A guest's parent is the node that runs it.
+            parent_ref = f"nodes/{node}" if node else None
+            parent_name = node
         return _ParsedResource(
             ref=ref,
             name=name,
             detail=detail,
             online=online,
             apt_node=apt_node,
+            parent_ref=parent_ref,
+            parent_name=parent_name,
         )
 
     def _observation(
@@ -147,6 +156,8 @@ class ProxmoxCollector:
             detail=resource.detail,
             online=resource.online,
             updates_other=updates_other,
+            parent_ref=resource.parent_ref,
+            parent_name=resource.parent_name,
             link=self.base_url,
         )
 

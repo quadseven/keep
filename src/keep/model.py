@@ -26,6 +26,7 @@ class Kind(Enum):
     COMPUTER = "computer"
     NETWORK_DEVICE = "network device"
     CLIENT = "network client"
+    WORKLOAD = "workload"
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,11 @@ class Observation:
     reboot_required: bool | None = None
     firmware_pending: bool | None = None
     firmware_target: str | None = None
+    # Workload evidence. The digest is the immutable image identity; the
+    # parent names what runs the workload. None when a source reports neither.
+    image_digest: str | None = None
+    parent_ref: str | None = None
+    parent_name: str | None = None
     link: str | None = None
 
 

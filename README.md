@@ -10,7 +10,7 @@ Keep is read-only. It reads each source's API, joins the records into devices, a
 - UniFi Network, local console API: adopted network devices with firmware state, and connected clients.
 - Proxmox VE: cluster nodes with pending APT package update counts, QEMU VMs, and LXC containers.
 - Tailscale: tailnet devices, online state, last seen, OS and client version, and posture serial numbers.
-- Kubernetes: cluster nodes with readiness state, heartbeat time, machine ID, and OS/kernel/kubelet versions.
+- Kubernetes: cluster nodes with readiness state, heartbeat time, machine ID, and OS/kernel/kubelet versions, plus each pod's containers with their readiness, exact image digest, and parent reference.
 - Beszel: monitored hosts from a Beszel hub with online state, last updated time, and host OS/kernel/agent details.
 - One page with a source status panel, a worst-first list, and folded lists for unknown, healthy and network-only devices.
 - A read-only JSON API for agents: `GET /api/v1/devices` and `GET /api/v1/sources`.
