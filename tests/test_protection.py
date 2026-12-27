@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -22,7 +22,7 @@ from keep.model import (
     SourceError,
     SupportReport,
 )
-from keep.protection import LifecycleEntry, OsLifecycleCatalog
+from keep.protection import LifecycleEntry, OsLifecycleCatalog, protection_valid_until
 from keep.runner import Runner
 from test_web import HEADERS, client, ok_record
 
@@ -345,12 +345,9 @@ def test_managed_endpoint_report_wins_over_local_and_local_fills_uncovered_syste
 # --- Box 2: OS support finding, missing support dates, API + both pages agree ---
 
 
-def test_unsupported_os_raises_separate_finding_even_when_protected_and_surfaces_agree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def _support_surfaces(tmp_path):
     # Source: #103 box 2 ("An unsupported system gets a separate finding even if protection
     # is active. Missing support dates remain unknown. The read API and both pages agree.")
-    _freeze_now(monkeypatch, NOW)
     catalog = OsLifecycleCatalog(
         [
             LifecycleEntry(
@@ -439,6 +436,14 @@ def test_unsupported_os_raises_separate_finding_even_when_protected_and_surfaces
     ]
     web = client(records, security_db=db_path, lifecycle=catalog)
 
+    return web
+
+
+def test_unsupported_os_raises_separate_finding_even_when_protected_and_surfaces_agree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _freeze_now(monkeypatch, NOW)
+    web = _support_surfaces(tmp_path)
     inv_devices = {
         d["name"]: d for d in web.get("/api/v1/devices", headers=HEADERS).json()["devices"]
     }
@@ -448,35 +453,21 @@ def test_unsupported_os_raises_separate_finding_even_when_protected_and_surfaces
     }
     inv_html = web.get("/", headers=HEADERS).text
     sec_html = web.get("/security", headers=HEADERS).text
-
     # 1. Unsupported Windows computer is protected yet flagged in attention with os_support finding.
     for surface in (inv_devices["win-eol-protected"], sec_devices["win-eol-protected"]):
-        assert surface["status"] == "attention"
-        assert surface["protection"]["status"] == "protected"
-        assert surface["protection"]["assessed_at"] == (NOW - timedelta(hours=1)).isoformat()
-        assert surface["support"]["status"] == "unsupported"
-        assert surface["support"]["end_of_support_on"] == "2025-10-14"
-        assert [f["kind"] for f in surface["findings"]] == ["os_support"]
-        assert surface["findings"][0]["severity"] == "high"
+        _assert_unsupported_device(surface)
     assert sec_devices["win-eol-protected"]["av_status"] == "protected"
     assert sec_devices["win-eol-protected"]["os_support"] == "unsupported"
 
     # 2. Missing support date stays unknown on both APIs and never becomes supported/healthy.
     for surface in (inv_devices["mac-missing-eos"], sec_devices["mac-missing-eos"]):
-        assert surface["status"] == "unknown"
-        assert surface["protection"]["status"] == "protected"
-        assert surface["support"]["status"] == "unknown"
-        assert surface["support"]["end_of_support_on"] is None
-        assert surface["findings"] == []
+        _assert_unknown_device(surface)
     assert sec_devices["mac-missing-eos"]["av_status"] == "protected"
     assert sec_devices["mac-missing-eos"]["os_support"] is None
 
     # 3. Supported Linux computer is healthy on both APIs.
     for surface in (inv_devices["linux-supported"], sec_devices["linux-supported"]):
-        assert surface["status"] == "healthy"
-        assert surface["protection"]["status"] == "protected"
-        assert surface["support"]["status"] == "supported"
-        assert surface["support"]["end_of_support_on"] == "2029-05-31"
+        _assert_supported_device(surface)
     assert sec_devices["linux-supported"]["av_status"] == "protected"
     assert sec_devices["linux-supported"]["os_support"] == "supported"
 
@@ -487,6 +478,31 @@ def test_unsupported_os_raises_separate_finding_even_when_protected_and_surfaces
         assert "Test Managed Guard" in html
         assert "protected" in html.lower()
         assert "OS support: Unknown" in html or "OS support: unknown" in html.lower()
+
+
+def _assert_unsupported_device(surface):
+    assert surface["status"] == "attention"
+    assert surface["protection"]["status"] == "protected"
+    assert surface["protection"]["assessed_at"] == (NOW - timedelta(hours=1)).isoformat()
+    assert surface["support"]["status"] == "unsupported"
+    assert surface["support"]["end_of_support_on"] == "2025-10-14"
+    assert [f["kind"] for f in surface["findings"]] == ["os_support"]
+    assert surface["findings"][0]["severity"] == "high"
+
+
+def _assert_unknown_device(surface):
+    assert surface["status"] == "unknown"
+    assert surface["protection"]["status"] == "protected"
+    assert surface["support"]["status"] == "unknown"
+    assert surface["support"]["end_of_support_on"] is None
+    assert surface["findings"] == []
+
+
+def _assert_supported_device(surface):
+    assert surface["status"] == "healthy"
+    assert surface["protection"]["status"] == "protected"
+    assert surface["support"]["status"] == "supported"
+    assert surface["support"]["end_of_support_on"] == "2029-05-31"
 
 
 # --- Box 3: Partial / timed-out report keeps prior evidence stale; workloads exempt ---
@@ -552,6 +568,11 @@ def test_partial_and_timed_out_local_protection_report_keeps_prior_evidence_stal
     assert view_ok.healthy[0].support.status == "supported"
     assert failures == []
 
+    _assert_partial_report(runner, catalog)
+    _assert_timed_out_report(runner, catalog)
+
+
+def _assert_partial_report(runner, catalog):
     # Second poll is deliberately partial -> prior evidence preserved, marked stale.
     runner.collect_once()
     records, failures = runner.snapshot()
@@ -569,6 +590,8 @@ def test_partial_and_timed_out_local_protection_report_keeps_prior_evidence_stal
     assert any("partial response" in gap for gap in stale_partial.gaps)
     assert failures[-1].reason == "partial response"
 
+
+def _assert_timed_out_report(runner, catalog):
     # Third poll times out -> prior evidence still preserved and marked stale.
     runner.collect_once()
     records, failures = runner.snapshot()
@@ -644,15 +667,7 @@ def test_action1_collector_reads_managed_protection_and_fails_closed_on_bad_payl
         return {"items": [good_endpoint], "total_items": 1}
 
     [obs] = Action1Collector(ACTION1_BASE, "TEST-ID", "TEST-SECRET", fetch=fake_fetch).collect()
-    assert obs.os_family == "windows"
-    assert obs.os_edition == "Windows 11 Pro"
-    assert obs.os_release == "24H2"
-    assert obs.protection is not None
-    assert obs.protection.source_kind == "managed"
-    assert obs.protection.provider == "Test Managed Guard"
-    assert obs.protection.realtime_enabled is True
-    assert obs.protection.definitions_current is True
-    assert obs.protection.assessed_at == NOW - timedelta(hours=2)
+    _assert_managed_report(obs)
 
     bad_endpoint = dict(good_endpoint, antivirus="enabled")
 
@@ -1016,3 +1031,23 @@ def test_missing_provider_blocks_scheduled_scan_credit():
     host = _desktop("TEST-INCOMPLETE", os_family="linux", protection=missing)
     [device] = build([ok_record(host)], NOW).unknown
     assert device.protection.status == "unknown"
+
+
+def test_support_boundary_uses_utc_day_for_both_guard_and_deadline():
+    records = [ok_record(_desktop("TEST-BOUNDARY", os_edition="Test OS"))]
+    east = datetime(9999, 12, 31, 0, 30, tzinfo=timezone(timedelta(hours=1)))
+    west = datetime(9999, 12, 30, 23, 30, tzinfo=timezone(-timedelta(hours=1)))
+    assert protection_valid_until(records, east) == datetime(9999, 12, 31, tzinfo=UTC)
+    assert protection_valid_until(records, west) is None
+
+
+def _assert_managed_report(obs):
+    assert obs.os_family == "windows"
+    assert obs.os_edition == "Windows 11 Pro"
+    assert obs.os_release == "24H2"
+    assert obs.protection is not None
+    assert obs.protection.source_kind == "managed"
+    assert obs.protection.provider == "Test Managed Guard"
+    assert obs.protection.realtime_enabled is True
+    assert obs.protection.definitions_current is True
+    assert obs.protection.assessed_at == NOW - timedelta(hours=2)

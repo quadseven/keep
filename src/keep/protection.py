@@ -509,19 +509,24 @@ def protection_valid_until(
     now: datetime,
 ) -> datetime | None:
     """The next assessment, expiry or UTC lifecycle date change in this view."""
+    today = now.astimezone(UTC).date()
     deadlines: list[datetime] = []
     for record in records:
         for item in record.observations:
-            if item.protection:
-                for when in (item.protection.assessed_at, item.protection.last_scan_at):
-                    if when is not None:
-                        deadlines.extend(_report_boundaries(when, now))
-            if item.support or item.os_edition:
-                # Re-evaluate dated lifecycle evidence at the next UTC midnight.
-                if now.date() < date.max:
-                    return_day = now.astimezone(UTC).date() + timedelta(days=1)
-                    deadlines.append(datetime.combine(return_day, time.min, tzinfo=UTC))
+            deadlines.extend(_observation_boundaries(item, now, today))
     return min(deadlines, default=None)
+
+
+def _observation_boundaries(item: Observation, now: datetime, today: date) -> list[datetime]:
+    deadlines = []
+    if item.protection:
+        for when in (item.protection.assessed_at, item.protection.last_scan_at):
+            if when is not None:
+                deadlines.extend(_report_boundaries(when, now))
+    if (item.support or item.os_edition) and today < date.max:
+        tomorrow = today + timedelta(days=1)
+        deadlines.append(datetime.combine(tomorrow, time.min, tzinfo=UTC))
+    return deadlines
 
 
 def _report_boundaries(when: datetime, now: datetime) -> list[datetime]:
