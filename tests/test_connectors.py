@@ -599,3 +599,9 @@ def test_connector_policies_read_the_reviewed_notice_store(tmp_path: Path):
     assert catalog.lookup("other-product") is None
     assert catalog.lookup(None) is None
     assert security.connector_policies(None).lookup("managed-connector") is None
+
+
+def test_a_store_that_was_never_written_yields_no_policies(tmp_path: Path):
+    catalog = security.connector_policies(tmp_path / "absent.sqlite3")
+
+    assert catalog.lookup("managed-connector") is None

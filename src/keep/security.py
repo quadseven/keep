@@ -429,7 +429,12 @@ def connector_policies(path: Path | None) -> ConnectorPolicyCatalog:
     """
     if path is None:
         return ConnectorPolicyCatalog(())
-    with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)) as db:
+    try:
+        conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)
+    except sqlite3.OperationalError:
+        # No store on disk yet (first run before the init): no policies yet.
+        return ConnectorPolicyCatalog(())
+    with closing(conn) as db:
         db.row_factory = sqlite3.Row
         if not _has_notices_tables(db):
             return ConnectorPolicyCatalog(())
