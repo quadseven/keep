@@ -9,10 +9,11 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from keep.appliances import ApplianceAssessment
 from keep.collectors import parse
 from keep.connectors import ConnectorAssessment, MatchedConnectorNotice
-from keep.inventory import Device, Finding, View
-from keep.model import Observation, SourceRecord
+from keep.inventory import Device, Finding, JoinConflict, View
+from keep.model import Observation, SourceRecord, StoragePoolReading
 from keep.protection import ProtectionAssessment, SupportAssessment
 from keep.security import (
     Breach,
@@ -159,6 +160,38 @@ def _support_assessment(assessment: SupportAssessment | None) -> dict[str, Any] 
     }
 
 
+def _storage_pool(pool: StoragePoolReading) -> dict[str, Any]:
+    return {"name": pool.name, "state": pool.state, "detail": pool.detail}
+
+
+def _appliance_assessment(assessment: ApplianceAssessment | None) -> dict[str, Any] | None:
+    if assessment is None:
+        return None
+    return {
+        "role": assessment.role,
+        "status": assessment.status,
+        "firmware_current": assessment.firmware_current,
+        "firmware_target": assessment.firmware_target,
+        "pools": [_storage_pool(pool) for pool in assessment.pools],
+        "reported_at": _when(assessment.reported_at),
+        "expires_at": _when(assessment.expires_at),
+        "source": assessment.source,
+        "stale": assessment.stale,
+        "reason": assessment.reason,
+    }
+
+
+def _join_conflict(conflict: JoinConflict) -> dict[str, Any]:
+    return {
+        "key_kind": conflict.key_kind,
+        "key_value": conflict.key_value,
+        "reason": conflict.reason,
+        "device_ids": list(conflict.device_ids),
+        "device_names": list(conflict.device_names),
+        "values": list(conflict.values),
+    }
+
+
 def _device(device: Device, status: str) -> dict[str, Any]:
     return {
         "name": device.name,
@@ -170,6 +203,8 @@ def _device(device: Device, status: str) -> dict[str, Any]:
         "protection": _protection_assessment(device.protection),
         "support": _support_assessment(device.support),
         "connector": _connector(device.connector),
+        "appliance": _appliance_assessment(device.appliance),
+        "join_conflicts": [_join_conflict(c) for c in device.join_conflicts],
         "findings": [_finding(f) for f in device.findings],
         "unknown": list(device.gaps),
         "readings": [_reading(o) for o in device.observations],

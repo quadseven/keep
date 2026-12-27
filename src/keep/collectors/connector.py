@@ -160,7 +160,6 @@ class ConnectorInventoryCollector:
         else:
             raise SourceError("too many pages")
         return collected, total
-        return collected
 
     def _observation(self, item: dict[str, Any], now: datetime) -> Observation:
         ref = required(item, "id")
