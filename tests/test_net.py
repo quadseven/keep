@@ -458,66 +458,56 @@ def test_exchange_does_not_create_a_default_ssl_context(monkeypatch):
         server.close()
 
 
-class FakeRawSocket:
-    def __init__(self):
-        self.timeout = None
-        self.closed = False
-
-    def settimeout(self, timeout):
-        self.timeout = timeout
-
-    def close(self):
-        self.closed = True
-
-
-class FakeTLSSocket:
-    def __init__(self):
-        self.handshake_done = False
-        self.closed = False
-
-    def do_handshake(self):
-        self.handshake_done = True
-
-    def close(self):
-        self.closed = True
-
-
-class FakeContext:
-    def __init__(self, tls_sock, raw_sock):
-        self.tls_sock = tls_sock
-        self.raw_sock = raw_sock
-
-    def wrap_socket(self, sock, *, server_hostname=None, do_handshake_on_connect=True):
-        assert sock is self.raw_sock
-        assert server_hostname == "example.com"
-        assert do_handshake_on_connect is False
-        return self.tls_sock
-
-
-class FakeTimer:
-    def __init__(self, interval, function, timers):
-        self.interval = interval
-        self.function = function
-        self.daemon = False
-        self.started = False
-        self.cancelled = False
-        timers.append(self)
-
-    def start(self):
-        self.started = True
-
-    def cancel(self):
-        self.cancelled = True
-
-
-def _assert_timer_started(timer):
-    assert timer.daemon is True
-    assert timer.started is True
-
-
 def test_verified_socket_expire_ignores_oserror_from_shutdown(monkeypatch):
     shutdown_calls = []
     timers = []
+
+    class FakeRawSocket:
+        def __init__(self):
+            self.timeout = None
+            self.closed = False
+
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def close(self):
+            self.closed = True
+
+    class FakeTLSSocket:
+        def __init__(self):
+            self.handshake_done = False
+            self.closed = False
+
+        def do_handshake(self):
+            self.handshake_done = True
+
+        def close(self):
+            self.closed = True
+
+    class FakeContext:
+        def __init__(self, tls_sock):
+            self.tls_sock = tls_sock
+
+        def wrap_socket(self, sock, *, server_hostname=None, do_handshake_on_connect=True):
+            assert sock is raw_sock
+            assert server_hostname == "example.com"
+            assert do_handshake_on_connect is False
+            return self.tls_sock
+
+    class FakeTimer:
+        def __init__(self, interval, function):
+            self.interval = interval
+            self.function = function
+            self.daemon = False
+            self.started = False
+            self.cancelled = False
+            timers.append(self)
+
+        def start(self):
+            self.started = True
+
+        def cancel(self):
+            self.cancelled = True
 
     def failing_shutdown(sock, how):
         shutdown_calls.append((sock, how))
@@ -529,17 +519,16 @@ def test_verified_socket_expire_ignores_oserror_from_shutdown(monkeypatch):
     parts = urlsplit("https://example.com/api")
 
     monkeypatch.setattr(net, "_connect", lambda *args, **kwargs: raw_sock)
-    monkeypatch.setattr(net, "_context", lambda trust_pem: FakeContext(tls_sock, raw_sock))
-    monkeypatch.setattr(
-        threading, "Timer", lambda interval, function: FakeTimer(interval, function, timers)
-    )
+    monkeypatch.setattr(net, "_context", lambda trust_pem: FakeContext(tls_sock))
+    monkeypatch.setattr(threading, "Timer", FakeTimer)
     monkeypatch.setattr(socket.socket, "shutdown", failing_shutdown)
 
     with net._verified_socket(parts, None, Limits(), expired, time.monotonic() + 5.0) as tls:
         assert tls is tls_sock
         assert tls_sock.handshake_done is True
         assert len(timers) == 1
-        _assert_timer_started(timers[0])
+        assert timers[0].daemon is True
+        assert timers[0].started is True
         assert not expired.is_set()
         timers[0].function()
         assert expired.is_set()
@@ -644,6 +633,52 @@ def test_a_url_the_parser_cannot_read_is_refused_with_a_fixed_reason(bad):
     assert caught.value.reason.startswith("refused: ")
     assert "TEST-NOT-A-PORT" not in caught.value.reason
     assert "::1" not in caught.value.reason
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["https://hooks.example.com/caf\xe9", "https://hooks.example.com/a?x=\u2014"],
+)
+def test_an_address_with_a_character_outside_the_request_line_is_refused_before_a_byte(
+    monkeypatch, bad
+):
+    # The request line travels as ASCII: a letter outside it makes the client
+    # library raise mid-exchange, past the write flag, and a message that
+    # never left would stay quiet as an uncertainty. The refusal belongs in
+    # the gate, with the other address refusals.
+    monkeypatch.setattr(
+        net,
+        "_verified_socket",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("no socket expected")),
+    )
+    with pytest.raises(SourceError) as caught:
+        fetch_json(bad, body=b"x")
+    assert caught.value.uncertain is False
+    assert caught.value.reason.startswith("refused: ")
+
+
+def test_a_host_name_of_an_unencodable_length_is_refused_before_a_byte(monkeypatch):
+    # A host label longer than 63 letters cannot be encoded for the name
+    # lookup at all: the refusal belongs in the gate, before any socket.
+    monkeypatch.setattr(
+        net,
+        "_verified_socket",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("no socket expected")),
+    )
+    with pytest.raises(SourceError) as caught:
+        fetch_json("https://" + "a" * 64 + ".example.com/", body=b"x")
+    assert caught.value.uncertain is False
+    assert caught.value.reason.startswith("refused: ")
+
+
+def test_a_host_name_only_the_name_lookup_refuses_is_a_fixed_failure():
+    # A label the gate lets through - within the 63-letter limit - can grow
+    # past that limit when the name lookup encodes it: the lookup's refusal
+    # is a fixed, certain failure, never a raw encoder error.
+    with pytest.raises(SourceError) as caught:
+        fetch_json("https://" + "\xe9" * 63 + ".example.com/", body=b"x")
+    assert caught.value.uncertain is False
+    assert caught.value.reason == "URL has a host name that cannot be encoded"
 
 
 def test_time_spent_building_the_tls_context_counts_against_the_total_limit(monkeypatch):

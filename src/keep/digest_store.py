@@ -19,6 +19,8 @@ from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 
+from keep.inventory import Severity
+
 log = logging.getLogger("keep.digest_store")
 
 MAX_ERROR_LENGTH = 120
@@ -225,30 +227,81 @@ def _recovered_keys(
     existing: dict[tuple[str, str], FindingState],
     active: set[tuple[str, str]],
     confirmed: set[str],
+    seen: set[str],
     ok_sources: set[str],
     run_sources: Iterable[str] = (),
 ) -> set[tuple[str, str]]:
-    """The active findings this run may call over: the whole device arrived
-    confirmed, the kind has no finding left, and either the source that
-    reported the finding was read well this run - no other source's sighting
-    proves it - or the finding names no source at all, because the assessment
-    derived it, and every source the run asked was read well (a source that
-    is not configured was not asked and does not count; a configured source
-    that failed still does). A run whose source set is unknown never
-    recovers a derived finding."""
+    """The active findings this run may call over.
+
+    A finding the view still shows its device for needs the whole device
+    confirmed; a device no source listed at all is proved by the reading
+    itself - an empty report is a reading, not a silence. Either way the
+    finding is gone today, and its own source - or, for a derived finding,
+    every source of the run - read well this run. A run whose source set is
+    unknown never recovers a derived finding."""
     run = set(run_sources)
-    all_ok = bool(run) and ok_sources >= run
-    return {
-        key
-        for key, state in existing.items()
-        if state.status == "active"
-        and key[0] in confirmed
-        and key not in active
-        and (
-            (state.source is not None and state.source in ok_sources)
-            or (state.source is None and all_ok)
-        )
-    }
+    ok = set(ok_sources)
+    all_ok = bool(run) and ok >= run
+    recovered: set[tuple[str, str]] = set()
+    for key, state in existing.items():
+        if state.status != "active" or key in active:
+            continue
+        if key[0] in seen and key[0] not in confirmed:
+            continue  # The view still shows the device without proving it.
+        if _source_proves_over(state, ok, all_ok):
+            recovered.add(key)
+    return recovered
+
+
+def _source_proves_over(state: FindingState, ok: set[str], all_ok: bool) -> bool:
+    """The source that reported the finding was read well this run - no other
+    source's sighting proves it - or the finding names no source at all,
+    because the assessment derived it, and every source the run asked was
+    read well (a source that is not configured was not asked and does not
+    count; a configured source that failed still does)."""
+    return (state.source is not None and state.source in ok) or (state.source is None and all_ok)
+
+
+def _lower_confirmed_markers(
+    db: sqlite3.Connection,
+    existing: dict[tuple[str, str], FindingState],
+    active: set[tuple[str, str]],
+    confirmed: set[str],
+    severities: Mapping[tuple[str, str], int],
+    now_str: str,
+) -> None:
+    """A confirmed day that reads a finding lower follows it down: the chat
+    marker drops to the severity read today, and the email marker opens when
+    the finding is no longer a critical vulnerability, so a return to a
+    higher severity - or to critical - is told again. An unconfirmed day -
+    a failed read, a missing count - changes no marker."""
+    for key in sorted(active):
+        if key[0] not in confirmed:
+            continue
+        prev = existing.get(key)
+        if prev is None or prev.status != "active":
+            continue
+        severity = severities.get(key)
+        if severity is None:
+            continue
+        if severity < prev.chat_reported_severity and prev.chat_reported_episode == prev.episode:
+            db.execute(
+                """
+                UPDATE digest_finding_state
+                SET chat_reported_severity = ?, updated_at = ?
+                WHERE subject_id = ? AND finding_key = ?
+                """,
+                (severity, now_str, key[0], key[1]),
+            )
+        if severity < int(Severity.CRITICAL) and 0 < prev.email_reported_episode == prev.episode:
+            db.execute(
+                """
+                UPDATE digest_finding_state
+                SET email_reported_episode = 0, updated_at = ?
+                WHERE subject_id = ? AND finding_key = ?
+                """,
+                (now_str, key[0], key[1]),
+            )
 
 
 def _close_claimed_row(
@@ -349,16 +402,21 @@ class DigestStore:
         sources: Mapping[tuple[str, str], str | None],
         ok_sources: Iterable[str] = (),
         run_sources: Iterable[str] = (),
+        seen_subjects: Iterable[str] = (),
+        severities: Mapping[tuple[str, str], int] | None = None,
     ) -> dict[tuple[str, str], FindingState]:
         """Advance episodes for confirmed active and confirmed recovered findings only.
 
-        A finding counts as recovered only when its whole device arrived
-        confirmed this run (``confirmed_subjects``) and the source that
-        reported it (``sources`` remembers it per run) was read well in this
-        run (``ok_sources``) and no longer reports it. Another source that
-        still sees the device proves nothing about the finding; a source that
-        is not known in the record can never prove recovery. A failed read, a
-        missing metric or an unknown count can never prove recovery either.
+        A finding counts as recovered only when the view proves it: its device
+        arrived confirmed this run (``confirmed_subjects``), or no source
+        listed the device at all (``seen_subjects`` misses it - an empty
+        report is a reading) - and the source that reported it (``sources``
+        remembers it per run) was read well in this run (``ok_sources``) and
+        no longer reports it. Another source that still sees the device
+        proves nothing about the finding; a source that is not known in the
+        record can never prove recovery. A failed read, a missing metric or
+        an unknown count can never prove recovery either, and only a
+        confirmed day may lower a channel marker (``severities``).
         A finding that names no source - the assessment derived it - is over
         only when every source of the run (``run_sources``) was read well.
         """
@@ -366,7 +424,8 @@ class DigestStore:
         now_str = _iso(now)
         active = set(active_keys)
         confirmed = set(confirmed_subjects)
-        ok = set(ok_sources)
+        seen = set(seen_subjects)
+        marks = severities if severities is not None else {}
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
@@ -374,8 +433,11 @@ class DigestStore:
                     (row["subject_id"], row["finding_key"]): _row_to_finding_state(row)
                     for row in db.execute("SELECT * FROM digest_finding_state")
                 }
-                recovered = _recovered_keys(existing, active, confirmed, ok, run_sources)
+                recovered = _recovered_keys(
+                    existing, active, confirmed, seen, set(ok_sources), run_sources
+                )
                 self._sync_active(db, existing, active, sources, day_str, now_str)
+                _lower_confirmed_markers(db, existing, active, confirmed, marks, now_str)
                 for subject_id, finding_key in sorted(recovered):
                     db.execute(
                         """

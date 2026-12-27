@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import ssl
 import threading
 from contextlib import contextmanager
 from dataclasses import replace
@@ -29,6 +30,7 @@ from keep.digest_store import DeliveryState, DigestStore, decode_items, encode_i
 from keep.inventory import Finding, Severity, build
 from keep.links import Destinations
 from keep.model import Kind, Observation, SourceError, SourceRecord, SourceState, UpdateEpisode
+from test_net import Server, http
 
 DAY1 = datetime(2026, 1, 10, 14, 0, tzinfo=UTC)
 DAY2 = DAY1 + timedelta(days=1)
@@ -195,6 +197,150 @@ def test_a_worsened_finding_reports_once_then_quiets_at_the_same_severity(tmp_pa
     res4 = deliver_daily_digest([day4_rec], DAY4, store, chat_sender=chat, email_sender=email)
     assert res4.chat_status is None
     assert len(chat.sent) == 2
+
+
+def test_a_finding_that_improves_and_worsens_again_is_told_again(tmp_path: Path):
+    # A finding that worsens, improves and worsens again inside one episode
+    # is a worsening the second time: on a confirmed day the chat marker
+    # follows the finding down, so the return to HIGH is told again.
+    store = DigestStore(tmp_path / "flap.sqlite3")
+    chat = _RecordingSender()
+    email = _RecordingSender()
+    deliver_daily_digest(
+        [
+            _ok(
+                _obs(updates_other=3, at=DAY1),
+                at=DAY1,
+                episodes={("TEST-REF-1", "updates_other"): UpdateEpisode(None, 0, DAY1)},
+            )
+        ],
+        DAY1,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    res3 = deliver_daily_digest(
+        [_ok(_obs(updates_critical=1, updates_other=3, at=DAY3), at=DAY3)],
+        DAY3,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert res3.chat_status == DeliveryState.SENT
+    res4 = deliver_daily_digest(
+        [_ok(_obs(updates_other=3, at=DAY4), at=DAY4)],
+        DAY4,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert res4.chat_status is None  # the improvement itself says nothing
+    res5 = deliver_daily_digest(
+        [_ok(_obs(updates_critical=1, updates_other=3, at=DAY5), at=DAY5)],
+        DAY5,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert res5.chat_status == DeliveryState.SENT  # the second worsening is told
+    assert len(chat.sent) == 3
+    assert chat.sent[2].items[0].severity == "high"
+    assert len(email.sent) == 0
+
+
+def test_a_critical_vulnerability_that_improves_and_worsens_again_emails_again(tmp_path: Path):
+    # A critical vulnerability that improves and worsens again inside one
+    # episode qualifies again: a confirmed day that reads it below critical
+    # opens the email marker, and the return to critical sends a second mail.
+    store = DigestStore(tmp_path / "flap-mail.sqlite3")
+    chat = _RecordingSender()
+    email = _RecordingSender()
+    deliver_daily_digest(
+        [
+            _ok(
+                _obs(online=False, updates_critical=2, vulns_critical=1, vulns_other=4, at=DAY1),
+                at=DAY1,
+            )
+        ],
+        DAY1,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert len(email.sent) == 1
+    res3 = deliver_daily_digest(
+        [_ok(_obs(online=False, updates_critical=2, vulns_other=4, at=DAY3), at=DAY3)],
+        DAY3,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert res3.email_status is None  # the improvement says nothing; the marker opens
+    res4 = deliver_daily_digest(
+        [
+            _ok(
+                _obs(online=False, updates_critical=2, vulns_critical=1, vulns_other=4, at=DAY4),
+                at=DAY4,
+            )
+        ],
+        DAY4,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert res4.email_status == DeliveryState.SENT
+    assert len(email.sent) == 2
+
+
+def test_a_missing_count_between_two_critical_days_never_opens_the_email_again(
+    tmp_path: Path,
+):
+    # Only a confirmed day may move a marker: a count that is missing leaves
+    # the device unproved. Critical, then a day with the critical count
+    # absent, then critical again - one email, not two.
+    store = DigestStore(tmp_path / "missing-count.sqlite3")
+    chat = _RecordingSender()
+    email = _RecordingSender()
+    deliver_daily_digest(
+        [
+            _ok(
+                _obs(online=False, updates_critical=2, vulns_critical=1, vulns_other=4, at=DAY1),
+                at=DAY1,
+            )
+        ],
+        DAY1,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert len(email.sent) == 1
+    res2 = deliver_daily_digest(
+        [
+            _ok(
+                _obs(online=False, updates_critical=2, vulns_critical=None, vulns_other=4, at=DAY2),
+                at=DAY2,
+            )
+        ],
+        DAY2,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert res2.email_status is None
+    res3 = deliver_daily_digest(
+        [
+            _ok(
+                _obs(online=False, updates_critical=2, vulns_critical=1, vulns_other=4, at=DAY3),
+                at=DAY3,
+            )
+        ],
+        DAY3,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert res3.email_status is None  # the absent count never opened the marker
+    assert len(email.sent) == 1
 
 
 def _medium_update_acks(tmp_path: Path) -> list[Acknowledgement]:
@@ -1046,7 +1192,11 @@ def test_a_channel_address_the_environment_cannot_mean_fails_the_run(tmp_path: P
 
     monkeypatch.setattr(digest_module, "ReadingStore", _FakeReadingStore)
     monkeypatch.setattr(digest_module, "fetch_json", fake_fetch_json)
-    for bad in ("https://hooks.example.com/a b", "https://[::1/x"):
+    for bad in (
+        "https://hooks.example.com/a b",
+        "https://[::1/x",
+        "https://hooks.example.com/caf\xe9",
+    ):
         code = digest_module.run_from_env(
             {
                 "KEEP_INVENTORY_DSN": "postgresql://localhost/test",
@@ -1075,6 +1225,149 @@ def test_a_sender_whose_address_the_request_line_cannot_carry_confirms_the_failu
     with pytest.raises(DeliveryError) as caught:
         sender(message)
     assert caught.value.uncertain is False
+
+
+def test_a_sender_whose_address_the_request_line_cannot_encode_confirms_the_failure(
+    monkeypatch,
+):
+    # The same refusal through the sender: a letter outside the request line
+    # is refused in the gate, so the delivery is a confirmed failure.
+    monkeypatch.setattr(
+        net,
+        "_verified_socket",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("no socket expected")),
+    )
+    sender = WebhookSender("https://hooks.example.com/caf\xe9")
+    message = DigestMessage(day=date(2026, 1, 10), channel="chat", items=(), text="Daily digest")
+    with pytest.raises(DeliveryError) as caught:
+        sender(message)
+    assert caught.value.uncertain is False
+
+
+def test_a_sender_whose_host_name_only_the_lookup_refuses_confirms_the_failure():
+    # A host name the gate lets through can still fail when the name lookup
+    # encodes it: the delivery is a confirmed, fixed failure, never a raw
+    # encoder error and never an uncertainty.
+    sender = WebhookSender("https://" + "\xe9" * 63 + ".example.com/")
+    message = DigestMessage(day=date(2026, 1, 10), channel="chat", items=(), text="Daily digest")
+    with pytest.raises(DeliveryError) as caught:
+        sender(message)
+    assert caught.value.uncertain is False
+    assert "cannot be encoded" in caught.value.reason
+
+
+def test_the_documented_channel_tokens_go_out_as_bearer_headers(monkeypatch):
+    # The environment documents a bearer token per channel: a configured
+    # token travels as the Authorization header on that channel's send. The
+    # local listener's certificate is not one the system store trusts, so
+    # the socket's context is stood in for; the wire itself is real.
+    def trusting_context(trust_pem):
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        return context
+
+    monkeypatch.setattr(net, "_context", trusting_context)
+    server = Server(http(200, b"{}"))
+    try:
+        sender = WebhookSender(server.url, bearer_token="TEST-CHAT-TOKEN")
+        message = DigestMessage(day=date(2026, 1, 10), channel="chat", items=(), text="Digest")
+        sender(message)
+    finally:
+        server.close()
+    assert b"Authorization: Bearer TEST-CHAT-TOKEN" in server.received
+
+
+def test_a_channel_token_never_reaches_a_reason_or_a_log_line(caplog, monkeypatch):
+    # A refused or failed send says what happened, never the credential: the
+    # token appears in no error reason and in no log line.
+    def trusting_context(trust_pem):
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        return context
+
+    monkeypatch.setattr(net, "_context", trusting_context)
+    server = Server(http(500, b"no"))
+    try:
+        sender = WebhookSender(server.url, bearer_token="TEST-SECRET-TOKEN")
+        message = DigestMessage(day=date(2026, 1, 10), channel="chat", items=(), text="Digest")
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(DeliveryError) as caught:
+                sender(message)
+    finally:
+        server.close()
+    assert "TEST-SECRET-TOKEN" not in caught.value.reason
+    assert "TEST-SECRET-TOKEN" not in caplog.text
+
+
+def test_the_documented_environment_tokens_reach_the_channel_senders(tmp_path: Path, monkeypatch):
+    # The run reads both documented token keys and hands each to its own
+    # channel's sender.
+    sent: list[tuple[str, dict[str, str] | None]] = []
+
+    class _FakeReadingStore:
+        def __init__(self, dsn: str):
+            pass
+
+        def read(self, names):
+            return {
+                name: _ok(
+                    _obs(
+                        online=False, updates_critical=2, vulns_critical=1, vulns_other=4, at=DAY1
+                    ),
+                    name=name,
+                    at=DAY1,
+                )
+                for name in DIGEST_SOURCES
+            }, []
+
+    def fake_fetch_json(url, *, headers=None, body=None, trust_pem=None, any_success=False):
+        sent.append((url, headers))
+        return {"ok": True}
+
+    monkeypatch.setattr(digest_module, "ReadingStore", _FakeReadingStore)
+    monkeypatch.setattr(digest_module, "fetch_json", fake_fetch_json)
+    code = digest_module.run_from_env(
+        {
+            "KEEP_INVENTORY_DSN": "postgresql://localhost/test",
+            "KEEP_DIGEST_STATE_DB": str(tmp_path / "state.sqlite3"),
+            "KEEP_DIGEST_CHAT_URL": "https://hooks.example.com/chat",
+            "KEEP_DIGEST_CHAT_TOKEN": "TEST-CHAT-TOKEN",
+            "KEEP_DIGEST_EMAIL_URL": "https://hooks.example.com/email",
+            "KEEP_DIGEST_EMAIL_TOKEN": "TEST-EMAIL-TOKEN",
+        },
+        now=DAY1,
+    )
+    assert code == 0
+    assert sent[0][1]["Authorization"] == "Bearer TEST-CHAT-TOKEN"
+    assert sent[1][1]["Authorization"] == "Bearer TEST-EMAIL-TOKEN"
+
+
+def test_a_refused_channel_address_logs_only_its_own_cause(tmp_path: Path, monkeypatch, caplog):
+    # One true line per cause: an address the environment cannot mean is
+    # refused with its own log line, and no line claims the two required
+    # keys are missing.
+    class _FakeReadingStore:
+        def __init__(self, dsn: str):
+            pass
+
+        def read(self, names):
+            return {name: _ok(_obs(at=DAY1), name=name, at=DAY1) for name in DIGEST_SOURCES}, []
+
+    monkeypatch.setattr(digest_module, "ReadingStore", _FakeReadingStore)
+    with caplog.at_level(logging.ERROR):
+        code = digest_module.run_from_env(
+            {
+                "KEEP_INVENTORY_DSN": "postgresql://localhost/test",
+                "KEEP_DIGEST_STATE_DB": str(tmp_path / "state.sqlite3"),
+                "KEEP_DIGEST_CHAT_URL": "https://hooks.example.com/a b",
+            },
+            now=DAY1,
+        )
+    assert code == 2
+    assert "required" not in caplog.text
+    assert "refused" in caplog.text
 
 
 def test_a_source_that_stopped_answering_fails_the_run(tmp_path: Path, monkeypatch):
@@ -1895,6 +2188,89 @@ def test_a_source_that_read_well_and_dropped_the_device_calls_its_finding_over(t
         email_sender=email,
     )
     assert len(email.sent) == 2
+
+
+def test_a_source_whose_report_lists_no_device_calls_its_finding_over(tmp_path: Path):
+    # The README rule holds also when the device is gone from the view: the
+    # source read well this run and no longer names the device - an empty
+    # report is a reading, not a silence - so the finding is over, and its
+    # return the next day starts a new episode that is told again.
+    store = DigestStore(tmp_path / "empty-report.sqlite3")
+    chat = _RecordingSender()
+    email = _RecordingSender()
+    deliver_daily_digest(
+        [_ok(_obs(online=False, at=DAY1), at=DAY1)],
+        DAY1,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert len(chat.sent) == 1
+    res2 = deliver_daily_digest([_ok(at=DAY2)], DAY2, store, chat_sender=chat, email_sender=email)
+    assert res2.chat_status is None
+    [state] = store.list_finding_states()
+    assert (state.finding_key, state.status) == ("offline", "recovered")
+    res3 = deliver_daily_digest(
+        [_ok(_obs(online=False, at=DAY3), at=DAY3)],
+        DAY3,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert res3.chat_status == DeliveryState.SENT
+    [state] = store.list_finding_states()
+    assert state.episode == 2
+
+
+def test_a_failed_read_with_the_device_gone_from_the_view_is_never_over(tmp_path: Path):
+    # Gone from the view is over only when the reporting source read well:
+    # a failed read that lists nothing is a silence, not an empty report.
+    store = DigestStore(tmp_path / "gone-failed.sqlite3")
+    chat = _RecordingSender()
+    email = _RecordingSender()
+    deliver_daily_digest(
+        [_ok(_obs(online=False, at=DAY1), at=DAY1)],
+        DAY1,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    res2 = deliver_daily_digest(
+        [_failed(at=DAY2)], DAY2, store, chat_sender=chat, email_sender=email
+    )
+    assert res2.chat_status is None
+    [state] = store.list_finding_states()
+    assert (state.finding_key, state.status) == ("offline", "active")
+
+
+def test_a_derived_finding_is_over_when_the_run_read_everything_and_the_view_is_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # A derived finding names no source, so an empty view proves it over only
+    # when every source of the run was read well - the same rule the run
+    # applies when the device is still there.
+    found = {
+        1: {("host", "storage"): Finding(Severity.HIGH, "storage", "pool degraded", None)},
+        2: {},
+    }
+    store = DigestStore(tmp_path / "derived-empty.sqlite3")
+    chat = _RecordingSender()
+    for day in (1, 2):
+        now = DAY1 + timedelta(days=day - 1)
+        monkeypatch.setattr(
+            digest_module,
+            "_confirmed_findings",
+            lambda *_a, d=day: (found[d], {} if d == 2 else {"host": "Host"}, set()),
+        )
+        deliver_daily_digest(
+            [_ok(name="ApplianceReport", at=now)],
+            now,
+            store,
+            chat_sender=chat,
+            email_sender=_RecordingSender(),
+        )
+    [state] = store.list_finding_states()
+    assert (state.finding_key, state.status) == ("storage", "recovered")
 
 
 def test_a_close_without_a_send_gives_its_attempt_back(tmp_path: Path):

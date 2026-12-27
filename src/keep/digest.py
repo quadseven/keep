@@ -511,15 +511,17 @@ class WebhookSender:
     ``uncertain`` field - net knows where the request began to go out, the
     reason's text does not."""
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, bearer_token: str | None = None):
         self._url = url
+        self._bearer_token = bearer_token
 
     def __call__(self, message: DigestMessage) -> None:
+        headers = {"Content-Type": "application/json"}
+        if self._bearer_token:
+            headers["Authorization"] = f"Bearer {self._bearer_token}"
         body = json.dumps(message.to_payload(), sort_keys=True).encode("utf-8")
         try:
-            fetch_json(
-                self._url, headers={"Content-Type": "application/json"}, body=body, any_success=True
-            )
+            fetch_json(self._url, headers=headers, body=body, any_success=True)
         except SourceError as error:
             raise DeliveryError(error.reason, uncertain=error.uncertain) from error
 
@@ -700,6 +702,8 @@ def deliver_daily_digest(
         run_sources={
             record.name for record in record_list if record.state is not SourceState.NOT_CONFIGURED
         },
+        seen_subjects=device_names.keys(),
+        severities={key: int(finding.severity) for key, finding in observed.items()},
     )
     chat_items, email_items = _eligible_items(device_names, observed, states, acknowledgements)
 
@@ -745,24 +749,34 @@ def deliver_daily_digest(
     )
 
 
-def _channel_urls(source: Mapping[str, str]) -> tuple[str | None, str | None] | None:
-    """Read both channel addresses, or None when one is set but the request
-    line cannot carry it."""
-    urls = []
-    for key in ("KEEP_DIGEST_CHAT_URL", "KEEP_DIGEST_EMAIL_URL"):
-        url = (source.get(key) or "").strip() or None
+def _channel_urls(
+    source: Mapping[str, str],
+) -> tuple[str | None, str | None, str | None, str | None] | None:
+    """Read both channel addresses and their documented bearer tokens, or
+    None when an address is set but the request line cannot carry it."""
+    urls: list[str | None] = []
+    tokens: list[str | None] = []
+    for url_key, token_key in (
+        ("KEEP_DIGEST_CHAT_URL", "KEEP_DIGEST_CHAT_TOKEN"),
+        ("KEEP_DIGEST_EMAIL_URL", "KEEP_DIGEST_EMAIL_TOKEN"),
+    ):
+        url = (source.get(url_key) or "").strip() or None
         if url is not None and (refusal := url_refusal(url)) is not None:
-            log.error("digest_channel_address_refused key=%s reason=%s", key, refusal)
+            log.error("digest_channel_address_refused key=%s reason=%s", url_key, refusal)
             return None
         urls.append(url)
-    return urls[0], urls[1]
+        tokens.append((source.get(token_key) or "").strip() or None)
+    return urls[0], tokens[0], urls[1], tokens[1]
 
 
 def _required_paths(source: Mapping[str, str]) -> tuple[str, str] | None:
     """The two keys no run can do without, or None when either is unset."""
     dsn = (source.get("KEEP_INVENTORY_DSN") or "").strip()
     state_path = (source.get("KEEP_DIGEST_STATE_DB") or "").strip()
-    return (dsn, state_path) if dsn and state_path else None
+    if not (dsn and state_path):
+        log.error("KEEP_INVENTORY_DSN and KEEP_DIGEST_STATE_DB are required for keep.digest")
+        return None
+    return dsn, state_path
 
 
 def _env_inputs(source: Mapping[str, str]) -> tuple | None:
@@ -779,14 +793,14 @@ def _env_inputs(source: Mapping[str, str]) -> tuple | None:
     channels = _channel_urls(source)
     if channels is None:
         return None
-    chat_url, email_url = channels
+    chat_url, chat_token, email_url, email_token = channels
     destinations = Destinations.from_env(source)
     return (
         dsn,
         state_path,
         acks,
-        WebhookSender(chat_url) if chat_url else None,
-        WebhookSender(email_url) if email_url else None,
+        WebhookSender(chat_url, chat_token) if chat_url else None,
+        WebhookSender(email_url, email_token) if email_url else None,
         destinations,
     )
 
@@ -796,7 +810,8 @@ def run_from_env(env: Mapping[str, str] | None = None, *, now: datetime | None =
     source = os.environ if env is None else env
     inputs = _env_inputs(source)
     if inputs is None:
-        log.error("KEEP_INVENTORY_DSN and KEEP_DIGEST_STATE_DB are required for keep.digest")
+        # The cause already said its own true line: a missing required key or
+        # a refused channel address.
         return 2
     dsn, state_path, acks, chat_sender, email_sender, destinations = inputs
 

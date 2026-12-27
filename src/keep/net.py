@@ -86,7 +86,12 @@ def _resolve(host: str, port: int, deadline: float) -> list[tuple[Any, ...]]:
     if thread.is_alive():
         _timed_out()
     if failed:
-        raise failed[0]
+        error = failed[0]
+        if isinstance(error, UnicodeError):
+            # The lookup cannot encode the address: nothing was written, so
+            # the failure is certain and the text carries no part of it.
+            raise SourceError("URL has a host name that cannot be encoded") from error
+        raise error
     return found
 
 
@@ -236,18 +241,13 @@ def _validate_headers(headers: dict[str, str] | None) -> None:
             raise SourceError(f"refused: header {name} is not latin-1")
 
 
-_URL_PCHAR_RE = re.compile(r"[\x00-\x20\x7f]")
+# The request line travels as ASCII: anything outside printable ASCII cannot
+# go into it, whether a control character, white space or a letter beyond it.
+_URL_PCHAR_RE = re.compile(r"[^\x21-\x7e]")
 
 
-def url_refusal(url: str) -> str | None:
-    """Why the request line cannot carry this address, or None when it can.
-
-    White space and control characters cannot go into a request line: the
-    client library refuses them only mid-exchange, past the write flag, so
-    they are refused here instead - where the headers are - and a post that
-    never left stays a confirmed failure. A malformed address - a bracket
-    that does not close, a port that cannot be read - is refused the same
-    way, with fixed text: no part of the address reaches a reason."""
+def _malformed_refusal(url: str) -> str | None:
+    """Why the address cannot even be parsed, or None when it can."""
     try:
         parts = urlsplit(url)
     except ValueError:
@@ -259,10 +259,29 @@ def url_refusal(url: str) -> str | None:
         _ = parts.port
     except ValueError:
         return "URL has an unreadable port"
+    return None
+
+
+def url_refusal(url: str) -> str | None:
+    """Why the request line cannot carry this address, or None when it can.
+
+    White space, control characters and letters outside ASCII cannot go into
+    a request line: the client library refuses them only mid-exchange, past
+    the write flag, so they are refused here instead - where the headers are
+    - and a post that never left stays a confirmed failure. A malformed
+    address - a bracket that does not close, a port that cannot be read, a
+    host name that cannot be encoded for the name lookup - is refused the
+    same way, with fixed text: no part of the address reaches a reason."""
+    malformed = _malformed_refusal(url)
+    if malformed is not None:
+        return malformed
+    parts = urlsplit(url)  # Safe: the probe above parsed this very string.
     if parts.scheme != "https" or not parts.hostname:
         return "not an https URL"
+    if any(len(label) > 63 for label in parts.hostname.split(".")):
+        return "URL has a host name that cannot be encoded"
     if _URL_PCHAR_RE.search(parts.path or "") or _URL_PCHAR_RE.search(parts.query or ""):
-        return "URL has a control character or white space"
+        return "URL has a character the request line cannot carry"
     return None
 
 
