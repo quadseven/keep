@@ -57,6 +57,10 @@ Both report types use `provider`, a timezone-aware `assessed_at`, `definitions_c
 
 For OS support, supply `os_edition` and `os_release`. Set `KEEP_OS_LIFECYCLE_PATH` on the reader to a JSON file with an `entries` array keyed by exact `edition` and `release`. Each entry includes `source`, `published_on`, `end_of_support_on` and an optional HTTPS `link`. A report can also supply these fields in `os_support`. Use ISO calendar dates. Missing dates leave support unknown. An expired release produces its own finding even with active protection.
 
+### Image vulnerability scans
+
+A workload's containers name their exact image digests, and the scan collector reads those digests' verdicts from a read-only HTTPS JSON feed: set `KEEP_IMAGE_SCAN_REPORT_URL` (optional `KEEP_IMAGE_SCAN_REPORT_TOKEN` and `KEEP_IMAGE_SCAN_CERT_PEM`). The feed carries one document, `{"scans": [ ... ]}`; each entry is a scan report exactly as the scanner writes it - its matches with advisory, severity, fixed version and link, its image digest in `source.target`, and its vulnerability database build time in `descriptor.db`. The scanner's data is the distribution's own verdict; Keep invents no rows, so a package the scan does not list is not a finding. The scan and its database time must both be under a day old and zone-aware: an older or unreadable scan leaves the workload unknown with the reason, a missing digest on any image of the workload leaves it unknown, and a short or malformed document fails the source so the last good batch stays. A clean, current scan stands in for the workload's protection reading and lifts the update counts the workload collector cannot send. With no address set the collector still records its unconfigured state each poll, and the daily digest stays quiet.
+
 ## How missing data shows up
 
 A source that is unconfigured, unreachable, refused or malformed is labeled on the page with its reason. Its devices are never called healthy: a device is healthy only when every signal it should have was read successfully. A partial response fails the whole source, and an unknown count stays unknown rather than becoming zero.

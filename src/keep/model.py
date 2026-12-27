@@ -102,6 +102,31 @@ class ConnectorBuildReport:
 
 
 @dataclass(frozen=True)
+class VulnerabilityMatch:
+    """One affected-package row as the scanner reports it (#4/#105)."""
+
+    advisory: str
+    package: str
+    installed: str
+    severity: str
+    fixed_version: str | None = None
+    link: str | None = None
+
+
+@dataclass(frozen=True)
+class ImageScanReport:
+    """Digest-keyed image vulnerability scan report (#105)."""
+
+    digest: str | None
+    status: str  # "ok", or "unknown" when the scan itself cannot be read
+    scanned_at: datetime | None = None
+    feed_updated_at: datetime | None = None
+    scanner: str | None = None
+    matches: tuple[VulnerabilityMatch, ...] = ()
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
 class Observation:
     """One reading of one device from one source at one time."""
 
@@ -137,6 +162,7 @@ class Observation:
     # Installed connector build report from the management inventory.
     connector: ConnectorBuildReport | None = None
     appliance: ApplianceReport | None = None
+    image_scan: ImageScanReport | None = None
 
 
 @dataclass(frozen=True)

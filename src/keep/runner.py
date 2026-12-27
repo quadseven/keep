@@ -25,6 +25,7 @@ from keep.episodes import advance
 from keep.model import (
     ApplianceReport,
     ConnectorBuildReport,
+    ImageScanReport,
     Kind,
     Observation,
     ProtectionReport,
@@ -34,6 +35,7 @@ from keep.model import (
     SourceState,
     StoragePoolReading,
     SupportReport,
+    VulnerabilityMatch,
 )
 from keep.protection import parse_iso_date
 
@@ -217,6 +219,45 @@ def _deserialize_appliance(raw: Any) -> ApplianceReport | None:
     )
 
 
+def _serialize_image_scan(report: ImageScanReport) -> dict[str, Any]:
+    return {
+        **asdict(report),
+        "scanned_at": _format_dt(report.scanned_at),
+        "feed_updated_at": _format_dt(report.feed_updated_at),
+        "matches": [asdict(m) for m in report.matches],
+    }
+
+
+def _deserialize_image_scan(raw: Any) -> ImageScanReport | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("image_scan must be an object or null")
+    raw_matches = raw.get("matches", [])
+    if not isinstance(raw_matches, list) or not all(isinstance(m, dict) for m in raw_matches):
+        raise ValueError("image_scan matches must be a list of objects")
+    matches = tuple(
+        VulnerabilityMatch(
+            advisory=_req_str(m, "advisory"),
+            package=_req_str(m, "package"),
+            installed=_req_str(m, "installed"),
+            severity=_req_str(m, "severity"),
+            fixed_version=_opt_str(m, "fixed_version"),
+            link=_opt_str(m, "link"),
+        )
+        for m in raw_matches
+    )
+    return ImageScanReport(
+        digest=_opt_str(raw, "digest"),
+        status=_req_str(raw, "status"),
+        scanned_at=_parse_dt(raw.get("scanned_at"), required=False),
+        feed_updated_at=_parse_dt(raw.get("feed_updated_at"), required=False),
+        scanner=_opt_str(raw, "scanner"),
+        matches=matches,
+        reason=_opt_str(raw, "reason"),
+    )
+
+
 def _serialize_observation(obs: Observation) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "source": obs.source,
@@ -260,6 +301,8 @@ def _serialize_observation(obs: Observation) -> dict[str, Any]:
         payload["connector"] = _serialize_connector(obs.connector)
     if obs.appliance is not None:
         payload["appliance"] = _serialize_appliance(obs.appliance)
+    if obs.image_scan is not None:
+        payload["image_scan"] = _serialize_image_scan(obs.image_scan)
     return payload
 
 
@@ -303,6 +346,7 @@ def _deserialize_observation(raw: Any, expected_source: str) -> Observation:
         support=_deserialize_support(raw.get("support")),
         connector=_deserialize_connector(raw.get("connector")),
         appliance=_deserialize_appliance(raw.get("appliance")),
+        image_scan=_deserialize_image_scan(raw.get("image_scan")),
     )
 
 

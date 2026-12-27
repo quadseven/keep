@@ -30,7 +30,16 @@ from keep.digest import (
 from keep.digest_store import DeliveryState, DigestStore, decode_items, encode_items
 from keep.inventory import Finding, Severity, build
 from keep.links import Destinations
-from keep.model import Kind, Observation, SourceError, SourceRecord, SourceState, UpdateEpisode
+from keep.model import (
+    ImageScanReport,
+    Kind,
+    Observation,
+    SourceError,
+    SourceRecord,
+    SourceState,
+    UpdateEpisode,
+    VulnerabilityMatch,
+)
 from test_net import Server, http
 
 DAY1 = datetime(2026, 1, 10, 14, 0, tzinfo=UTC)
@@ -2387,3 +2396,134 @@ def test_seen_subjects_takes_no_default():
     # outright instead of guessing an empty day.
     parameters = inspect.signature(DigestStore.sync_episodes).parameters
     assert parameters["seen_subjects"].default is inspect.Parameter.empty
+
+
+_SCAN_DIGEST = "sha256:" + "c" * 64
+
+
+def _workload_obs(name="checkout", digest=_SCAN_DIGEST, at=DAY1) -> Observation:
+    # What the Kubernetes collector gives for a ready workload: a digest,
+    # an online state, and no vulnerability counts.
+    return Observation(
+        source="Kubernetes",
+        ref="TEST-POD-UID-9",
+        observed_at=at,
+        kind=Kind.WORKLOAD,
+        name=name,
+        detail="container app in namespace test",
+        image_digest=digest,
+        online=True,
+    )
+
+
+def _scan_match(advisory, severity="critical") -> VulnerabilityMatch:
+    return VulnerabilityMatch(advisory, "openssl", "1.2.3", severity, "2.0.1", None)
+
+
+def _scan_obs(digest=_SCAN_DIGEST, matches=(), at=DAY1) -> Observation:
+    report = ImageScanReport(
+        digest,
+        "ok",
+        at - timedelta(hours=1),
+        at - timedelta(hours=2),
+        "grype",
+        matches,
+        None,
+    )
+    return Observation(
+        "ImageScan",
+        digest,
+        at,
+        Kind.WORKLOAD,
+        digest,
+        image_digest=digest,
+        image_scan=report,
+    )
+
+
+def _scan_day(*observations, at=DAY1, name="Kubernetes"):
+    return _ok(*observations, name=name, at=at)
+
+
+def test_the_digest_line_says_how_many_more_critical_findings_there_are():
+    # The digest tells one line per device and kind. A second critical
+    # advisory on the same image must not vanish behind the first: the line
+    # names the one that speaks and says how many more of its level sit
+    # behind it. A lower finding does not count into that number.
+    records = [
+        _scan_day(_workload_obs(at=DAY1), at=DAY1),
+        _scan_day(
+            _scan_obs(
+                matches=(
+                    _scan_match("CVE-2026-0201"),
+                    _scan_match("CVE-2026-0202"),
+                    _scan_match("CVE-2026-0203", "medium"),
+                ),
+                at=DAY1,
+            ),
+            at=DAY1,
+            name="ImageScan",
+        ),
+    ]
+    observed, names, _confirmed = digest_module._confirmed_findings(records, DAY1, None)
+    key = next(id_ for id_, name_ in names.items() if name_ == "checkout")
+    representative = observed[(key, "vulnerability")]
+    assert "CVE-2026-0201" in representative.summary, representative.summary
+    assert "1 more critical finding" in representative.summary, representative.summary
+    assert "2 more critical findings" not in representative.summary
+
+
+def test_a_recovered_workload_finding_ends_in_the_digest(tmp_path: Path):
+    # A workload finding can end on a day whose proof is a clean, current
+    # scan: the collector reports no counts, the scan is the evidence, the
+    # day is confirmed because no gap stands - and the finding's return the
+    # next day starts a new episode that is told again.
+    store = DigestStore(tmp_path / "workload-recover.sqlite3")
+    chat = _RecordingSender()
+    email = _RecordingSender()
+    res1 = deliver_daily_digest(
+        [
+            _scan_day(_workload_obs(at=DAY1), at=DAY1),
+            _scan_day(
+                _scan_obs(matches=(_scan_match("CVE-2026-0204"),), at=DAY1),
+                at=DAY1,
+                name="ImageScan",
+            ),
+        ],
+        DAY1,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert res1.chat_status == DeliveryState.SENT
+    assert res1.email_status == DeliveryState.SENT
+    res2 = deliver_daily_digest(
+        [
+            _scan_day(_workload_obs(at=DAY2), at=DAY2),
+            _scan_day(_scan_obs(at=DAY2), at=DAY2, name="ImageScan"),
+        ],
+        DAY2,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert res2.chat_status is None
+    [state] = store.list_finding_states()
+    assert (state.finding_key, state.status) == ("vulnerability", "recovered")
+    res3 = deliver_daily_digest(
+        [
+            _scan_day(_workload_obs(at=DAY3), at=DAY3),
+            _scan_day(
+                _scan_obs(matches=(_scan_match("CVE-2026-0204"),), at=DAY3),
+                at=DAY3,
+                name="ImageScan",
+            ),
+        ],
+        DAY3,
+        store,
+        chat_sender=chat,
+        email_sender=email,
+    )
+    assert res3.chat_status == DeliveryState.SENT
+    [state] = store.list_finding_states()
+    assert state.episode == 2

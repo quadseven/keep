@@ -25,6 +25,12 @@ from keep.protection import (
     assess_protection,
     assess_support,
 )
+from keep.vuln_matching import (
+    SCAN_SOURCE_NAME,
+    WorkloadScanAssessment,
+    assess_workload_vulnerability,
+    index_image_scans,
+)
 
 
 class Severity(IntEnum):
@@ -95,6 +101,7 @@ class Device:
     # Release-policy judgment of this device's connector build reports.
     connector: ConnectorAssessment | None = None
     appliance: ApplianceAssessment | None = None
+    vulnerability_scan: WorkloadScanAssessment | None = None
 
     @property
     def worst(self) -> Severity:
@@ -582,6 +589,48 @@ def _gaps(observation: Observation, record: SourceRecord) -> list[str]:
     return gaps
 
 
+def _workload_vulns(
+    protection: ProtectionAssessment,
+    ordered: list[Observation],
+    kinds: set[Kind],
+    scans_by_digest: dict[str, list[tuple]] | None,
+    rejected_digests: dict[str, str] | None,
+    has_scan_source: bool,
+    digest_cache: dict[str, tuple] | None,
+    now: datetime,
+) -> tuple[WorkloadScanAssessment | None, ProtectionAssessment, list[Finding], list[str]]:
+    """The workload vulnerability part of one device: the scan assessment, the
+    protection a current clean scan stands in for, and the scan findings ready
+    to carry the scan's own staleness."""
+    vuln_scan, wl_protection, vuln_findings, vuln_gaps = assess_workload_vulnerability(
+        ordered,
+        kinds,
+        scans_by_digest or {},
+        rejected_digests or {},
+        has_scan_source,
+        now,
+        digest_cache if digest_cache is not None else {},
+    )
+    if wl_protection is not None:
+        protection = wl_protection
+    ready = _to_findings(vuln_findings, stale=vuln_scan is not None and vuln_scan.stale)
+    return vuln_scan, protection, ready, vuln_gaps
+
+
+def _without_count_gaps(gaps: list[str], vuln_scan: WorkloadScanAssessment | None) -> list[str]:
+    """The missing-count gaps a workload reading carries: a clean, current
+    image scan is the vulnerability evidence, so beside it the two counts
+    the collector never sends are no gap; without such a scan they stay."""
+    if vuln_scan is None or vuln_scan.status != "clean":
+        return gaps
+    return [
+        gap
+        for gap in gaps
+        if "did not report critical vulnerabilities" not in gap
+        and "did not report other vulnerabilities" not in gap
+    ]
+
+
 _KIND_PRIORITY = {
     Kind.COMPUTER: 0,
     Kind.NETWORK_DEVICE: 1,
@@ -774,7 +823,11 @@ def _filter_links(findings: list[Finding], destinations: Destinations | None) ->
     return gated
 
 
-def _to_findings(raw: list[tuple[str, str, str, str | None]], *, stale: bool) -> list[Finding]:
+def _to_findings(
+    raw: list[tuple[str, str, str, str | None]],
+    *,
+    stale: bool,
+) -> list[Finding]:
     return [
         Finding(_SEVERITY_BY_NAME[severity], kind, summary, link, stale=stale)
         for severity, kind, summary, link in raw
@@ -791,6 +844,10 @@ def _device(
     lifecycle: OsLifecycleCatalog | None = None,
     catalog: ConnectorPolicyCatalog | None = None,
     destinations: Destinations | None = None,
+    scans_by_digest: dict[str, list[tuple]] | None = None,
+    rejected_digests: dict[str, str] | None = None,
+    has_scan_source: bool = False,
+    digest_cache: dict[str, tuple] | None = None,
 ) -> Device:
     ordered = group if len(group) == 1 else sorted(group, key=_observation_key)
     name = ordered[0].name.strip() or ordered[0].name
@@ -829,10 +886,22 @@ def _device(
             gaps.append(gap)
     appliance, app_findings, app_gaps = assess_appliance(ordered, by_source, now)
     findings.extend(_to_findings(app_findings, stale=appliance is not None and appliance.stale))
+    vuln_scan, protection, vuln_findings, vuln_gaps = _workload_vulns(
+        protection,
+        ordered,
+        kinds,
+        scans_by_digest,
+        rejected_digests,
+        has_scan_source,
+        digest_cache,
+        now,
+    )
+    findings.extend(vuln_findings)
     findings = _filter_links(findings, destinations)
-    for gap in app_gaps:
+    for gap in app_gaps + vuln_gaps:
         if gap not in gaps:
             gaps.append(gap)
+    gaps = _without_count_gaps(gaps, vuln_scan)
     if len(findings) > 1:
         findings.sort(key=_finding_key)
     return Device(
@@ -847,6 +916,7 @@ def _device(
         support=support,
         connector=connector,
         appliance=appliance,
+        vulnerability_scan=vuln_scan,
     )
 
 
@@ -877,7 +947,14 @@ def build(
 ) -> View:
     records = list(records)
     by_source = {record.name: record for record in records}
-    observations = [o for record in records for o in record.observations]
+    scans_by_digest, rejected_digests, has_scan_source = index_image_scans(records)
+    digest_cache: dict[str, tuple] = {}
+    observations = [
+        o
+        for record in records
+        for o in record.observations
+        if not (o.source == SCAN_SOURCE_NAME and o.image_scan is not None)
+    ]
     view = View(attention=[], unknown=[], healthy=[], clients=[])
     join_result = _join(observations)
     devices_by_root: dict[int, Device] = {}
@@ -891,6 +968,10 @@ def build(
             lifecycle=lifecycle,
             catalog=catalog,
             destinations=destinations,
+            scans_by_digest=scans_by_digest,
+            rejected_digests=rejected_digests,
+            has_scan_source=has_scan_source,
+            digest_cache=digest_cache,
         )
         devices_by_root[root] = device
         _bucket(device, view).append(device)
