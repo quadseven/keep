@@ -196,12 +196,149 @@ def _gap_items(assessment: ConnectorAssessment, source: str) -> list[str]:
     return [f"{source} connector {label}: {assessment.reason}"]
 
 
+type _SharedFields = tuple[str, str | None, str | None, str | None]
+type _RawFinding = tuple[str, str, str, str | None]
+
+
+def _shared_fields(
+    entries: list[tuple[Observation, ConnectorBuildReport]],
+) -> _SharedFields:
+    """Product, enrollment, controller release and latest downloadable, first seen wins."""
+    product = entries[0][1].product
+    return (product, *_metadata(entries))
+
+
+def _assessment(
+    shared: _SharedFields,
+    report: ConnectorBuildReport,
+    source: str,
+    status: str,
+    *,
+    floor: str | None = None,
+    reason: str | None = None,
+    advisories: tuple[MatchedConnectorNotice, ...] = (),
+    valid_until: datetime | None = None,
+) -> ConnectorAssessment:
+    product, enrollment_ref, controller_release, latest_downloadable = shared
+    return ConnectorAssessment(
+        status=status,
+        product=product,
+        enrollment_ref=enrollment_ref,
+        installed_build=report.installed_build,
+        controller_release=controller_release,
+        latest_downloadable_build=latest_downloadable,
+        minimum_safe_build=floor,
+        report_source=source,
+        reported_at=report.reported_at,
+        reason=reason,
+        advisories=advisories,
+        valid_until=valid_until,
+    )
+
+
+def _refused(
+    shared: _SharedFields,
+    reason: str,
+    source: str = "",
+    report: ConnectorBuildReport | None = None,
+    valid_until: datetime | None = None,
+) -> tuple[ConnectorAssessment, list[_RawFinding], list[str]]:
+    """The unknown verdict for a report that cannot be judged at all."""
+    product, enrollment_ref, controller_release, latest_downloadable = shared
+    result = ConnectorAssessment(
+        status="unknown",
+        product=product,
+        enrollment_ref=enrollment_ref,
+        installed_build=report.installed_build if report is not None else None,
+        controller_release=controller_release,
+        latest_downloadable_build=latest_downloadable,
+        minimum_safe_build=None,
+        report_source=source or None,
+        reported_at=report.reported_at if report is not None else None,
+        reason=reason,
+        valid_until=valid_until,
+    )
+    label = f"{source} connector build" if source else "Connector build"
+    return result, [], [f"{label} is unknown: {reason}"]
+
+
+def _time_verdict(
+    report: ConnectorBuildReport, record: SourceRecord, now: datetime
+) -> tuple[str | None, bool, str | None, datetime | None]:
+    """Judge the report's age against the reading and the clock.
+
+    Returns (stale_reason, quiet_stale, unknown_reason, valid_until). A quiet
+    stale comes from a failed reading, whose generic gap line already says the
+    reading is stale, so the connector adds no second gap for it.
+    """
+    if record.state is not SourceState.OK:
+        return record.reason or "not read", True, None, None
+    if report.reported_at is None:
+        return None, False, "missing connector report timestamp", None
+    if report.reported_at > now:
+        return None, False, "connector report timestamp is in the future", report.reported_at
+    if now - report.reported_at > MAX_REPORT_AGE:
+        return f"connector report older than {MAX_REPORT_AGE_HOURS} hours", False, None, None
+    return None, False, None, None
+
+
+def _build_verdict(
+    installed: str | None, policy: ConnectorPolicy
+) -> tuple[str | None, str, tuple[MatchedConnectorNotice, ...], str | None]:
+    """Compare the installed build with the policy.
+
+    Returns (floor, status, matched notices, refusal reason). The reason is
+    set exactly when no verdict exists, so a dubious build can never clear.
+    """
+    if installed is None:
+        return None, "unknown", (), "unparseable installed connector build"
+    if compare(policy.scheme, installed, installed) is None:
+        # The build text itself is not a release under the declared scheme.
+        return None, "unknown", (), f"unparseable installed connector build {installed}"
+    floor, status, matched = _judgment(installed, policy)
+    if floor is None:
+        return None, "unknown", (), status
+    return floor, status, matched, None
+
+
+def _judge(
+    shared: _SharedFields,
+    report: ConnectorBuildReport,
+    source: str,
+    policy: ConnectorPolicy,
+    stale_reason: str | None,
+    quiet_stale: bool,
+) -> tuple[ConnectorAssessment, list[_RawFinding], list[str]]:
+    """Apply the build verdict under the time verdict: stale may warn, never clear."""
+    floor, status, matched, reason = _build_verdict(text(report.installed_build), policy)
+    if reason is not None and stale_reason is None:
+        return _refused(shared, reason, source, report=report)
+    if stale_reason is not None:
+        status, reason, valid_until = "stale", stale_reason, None
+    else:
+        valid_until = None
+        if report.reported_at is not None:
+            valid_until = report.reported_at + MAX_REPORT_AGE
+    result = _assessment(
+        shared,
+        report,
+        source,
+        status,
+        floor=floor,
+        reason=reason,
+        advisories=matched,
+        valid_until=valid_until,
+    )
+    gaps = [] if quiet_stale else _gap_items(result, source)
+    return result, _finding_items(result), gaps
+
+
 def assess_connector(
     observations: list[Observation],
     by_source: dict[str, SourceRecord],
     now: datetime,
     catalog: ConnectorPolicyCatalog | None = None,
-) -> tuple[ConnectorAssessment | None, list[tuple[str, str, str, str | None]], list[str]]:
+) -> tuple[ConnectorAssessment | None, list[_RawFinding], list[str]]:
     """Judge a device's connector reports against the reviewed notice store.
 
     Returns the assessment (None when the device carries no connector report),
@@ -210,34 +347,8 @@ def assess_connector(
     entries = [(obs, obs.connector) for obs in observations if obs.connector is not None]
     if not entries:
         return None, [], []
-    product = entries[0][1].product
-    enrollment_ref, controller_release, latest_downloadable = _metadata(entries)
-    policy = catalog.lookup(product) if catalog is not None else None
-
-    def assessment(
-        status: str,
-        report: ConnectorBuildReport | None = None,
-        source: str | None = None,
-        floor: str | None = None,
-        reason: str | None = None,
-        advisories: tuple[MatchedConnectorNotice, ...] = (),
-        valid_until: datetime | None = None,
-    ) -> ConnectorAssessment:
-        return ConnectorAssessment(
-            status=status,
-            product=product,
-            enrollment_ref=enrollment_ref,
-            installed_build=report.installed_build if report is not None else None,
-            controller_release=controller_release,
-            latest_downloadable_build=latest_downloadable,
-            minimum_safe_build=floor,
-            report_source=source,
-            reported_at=report.reported_at if report is not None else None,
-            reason=reason,
-            advisories=advisories,
-            valid_until=valid_until,
-        )
-
+    shared = _shared_fields(entries)
+    policy = catalog.lookup(shared[0]) if catalog is not None else None
     build_entries = [
         entry
         for entry in entries
@@ -249,87 +360,19 @@ def assess_connector(
             if len(build_entries) > 1
             else "missing installed connector build report"
         )
-        return assessment("unknown", reason=reason), [], [f"Connector build is unknown: {reason}"]
+        return _refused(shared, reason)
 
     obs, report = build_entries[0]
     source = obs.source
     if text(report.enrollment_ref) is None:
-        reason = "missing immutable enrollment reference"
-        return (
-            assessment("unknown", report, source, reason=reason),
-            [],
-            [f"{source} connector build is unknown: {reason}"],
-        )
+        return _refused(shared, "missing immutable enrollment reference", source, report=report)
     if policy is None:
-        reason = f"no reviewed release policy for {product}"
-        return (
-            assessment("unknown", report, source, reason=reason),
-            [],
-            [f"{source} connector build is unknown: {reason}"],
+        return _refused(
+            shared, f"no reviewed release policy for {shared[0]}", source, report=report
         )
-
-    # A failed reading keeps its last good batch; it may warn but cannot clear.
-    # The generic gap line already says the reading is stale, so the connector
-    # adds no second gap for that case.
-    record = by_source[source]
-    stale_reason: str | None = None
-    quiet_stale = False
-    if record.state is not SourceState.OK:
-        stale_reason = f"{record.reason or 'not read'}"
-        quiet_stale = True
-    elif report.reported_at is None:
-        reason = "missing connector report timestamp"
-        return (
-            assessment("unknown", report, source, reason=reason),
-            [],
-            [f"{source} connector build is unknown: {reason}"],
-        )
-    elif report.reported_at > now:
-        reason = "connector report timestamp is in the future"
-        return (
-            assessment("unknown", report, source, reason=reason, valid_until=report.reported_at),
-            [],
-            [f"{source} connector build is unknown: {reason}"],
-        )
-    elif now - report.reported_at > MAX_REPORT_AGE:
-        stale_reason = f"connector report older than {MAX_REPORT_AGE_HOURS} hours"
-
-    installed = text(report.installed_build)
-    floor: str | None = None
-    judged_status = "unknown"
-    matched: tuple[MatchedConnectorNotice, ...] = ()
-    judgment_reason: str | None = None
-    if installed is None:
-        judgment_reason = "unparseable installed connector build"
-    elif compare(policy.scheme, installed, installed) is None:
-        # The build text itself is not a release under the declared scheme.
-        judgment_reason = f"unparseable installed connector build {installed}"
-    else:
-        floor, judged_status, matched = _judgment(installed, policy)
-        if floor is None:
-            judgment_reason = judged_status
-            judged_status = "unknown"
-
-    if stale_reason is not None:
-        result = assessment(
-            "stale",
-            report,
-            source,
-            floor=floor,
-            reason=stale_reason,
-            advisories=matched,
-        )
-    elif judged_status != "compatible" and judged_status != "outdated":
-        result = assessment("unknown", report, source, reason=judgment_reason)
-    else:
-        result = assessment(
-            judged_status,
-            report,
-            source,
-            floor=floor,
-            advisories=matched,
-            valid_until=report.reported_at + MAX_REPORT_AGE if report.reported_at else None,
-        )
-
-    gaps = [] if quiet_stale else _gap_items(result, source)
-    return result, _finding_items(result), gaps
+    stale_reason, quiet_stale, unknown_reason, valid_until = _time_verdict(
+        report, by_source[source], now
+    )
+    if unknown_reason is not None:
+        return _refused(shared, unknown_reason, source, report=report, valid_until=valid_until)
+    return _judge(shared, report, source, policy, stale_reason, quiet_stale)

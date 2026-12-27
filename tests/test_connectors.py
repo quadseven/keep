@@ -126,9 +126,7 @@ def _freeze_now(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> None:
 # --- AC 1: the installed build decides, on the page and in the API ----------
 
 
-def test_fresh_report_is_judged_only_by_installed_build_not_controller_release(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def _fresh_devices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     _freeze_now(monkeypatch, NOW)
     outdated = _connector_obs(
         "conn-old.example",
@@ -143,7 +141,13 @@ def test_fresh_report_is_judged_only_by_installed_build_not_controller_release(
         security_db=_policy_db(tmp_path),
     )
     devices = {d["name"]: d for d in web.get("/api/v1/devices", headers=HEADERS).json()["devices"]}
-    html = web.get("/", headers=HEADERS).text
+    return web, devices
+
+
+def test_api_judges_fresh_report_only_by_installed_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, devices = _fresh_devices(tmp_path, monkeypatch)
 
     old = devices["conn-old.example"]
     assert old["status"] == "attention"
@@ -160,6 +164,13 @@ def test_fresh_report_is_judged_only_by_installed_build_not_controller_release(
     assert new["connector"]["status"] == "compatible"
     assert new["connector"]["installed_build"] == "2.4.2"
     assert new["connector"]["controller_release"] == "1.0.0"
+
+
+def test_page_shows_the_installed_build_the_controller_release_and_the_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web, _ = _fresh_devices(tmp_path, monkeypatch)
+    html = web.get("/", headers=HEADERS).text
 
     assert "2.3.5" in html and "9.9.9" in html
     assert "2.4.2" in html and "1.0.0" in html
@@ -298,56 +309,54 @@ def test_duplicate_rows_are_refused_by_collector_and_inventory():
     assert "duplicate" in (assessment.reason or "")
 
 
-def test_failed_second_page_preserves_previous_reading_as_stale():
-    page2 = f"{INVENTORY_URL}?page=2"
+def _edge_page(conn_id: str, name: str, enrollment: str) -> dict[str, object]:
+    return {
+        "id": conn_id,
+        "name": name,
+        "product": "managed-connector",
+        "enrollment_ref": enrollment,
+        "installed_build": "2.4.2",
+        "controller_release": "8.0.0",
+        "reported_at": (NOW - timedelta(minutes=10)).isoformat(),
+    }
 
-    def two_pages() -> dict[str, object]:
-        return {
+
+def _first_poll_pages(page2: str) -> dict[str, dict[str, object]]:
+    return {
+        INVENTORY_URL: {
             "total_items": 2,
             "next_page": page2,
-            "items": [
-                {
-                    "id": "conn-1",
-                    "name": "conn-edge-1.example",
-                    "product": "managed-connector",
-                    "enrollment_ref": "TEST-ENR-101",
-                    "installed_build": "2.4.2",
-                    "controller_release": "8.0.0",
-                    "reported_at": (NOW - timedelta(minutes=10)).isoformat(),
-                }
-            ],
-        }
-
-    def last_page() -> dict[str, object]:
-        return {
+            "items": [_edge_page("conn-1", "conn-edge-1.example", "TEST-ENR-101")],
+        },
+        page2: {
             "total_items": 2,
-            "items": [
-                {
-                    "id": "conn-2",
-                    "name": "conn-edge-2.example",
-                    "product": "managed-connector",
-                    "enrollment_ref": "TEST-ENR-102",
-                    "installed_build": "2.4.2",
-                    "controller_release": "8.0.0",
-                    "reported_at": (NOW - timedelta(minutes=10)).isoformat(),
-                }
-            ],
-        }
+            "items": [_edge_page("conn-2", "conn-edge-2.example", "TEST-ENR-102")],
+        },
+    }
 
-    pages = {INVENTORY_URL: two_pages(), page2: last_page()}
-    calls = 0
 
-    def fake_fetch(url: str, headers=None, trust_pem=None, limits=None):
-        nonlocal calls
-        calls += 1
-        if calls <= 2:
-            return pages[url]
+class _TwoPollFeed:
+    """Both pages on the first poll; page 2 times out on every later poll."""
+
+    def __init__(self) -> None:
+        self.page2 = f"{INVENTORY_URL}?page=2"
+        self.pages = _first_poll_pages(self.page2)
+        self.calls = 0
+
+    def fetch(self, url: str, headers=None, trust_pem=None, limits=None):
+        self.calls += 1
+        if self.calls <= 2:
+            return self.pages[url]
         if url == INVENTORY_URL:
-            return pages[INVENTORY_URL]
+            return self.pages[INVENTORY_URL]
         raise SourceError("timed out")
 
-    collector = ConnectorInventoryCollector(INVENTORY_URL, "TEST-TOKEN", fetch=fake_fetch)
+
+def test_failed_second_page_preserves_previous_reading_as_stale():
+    feed = _TwoPollFeed()
+    collector = ConnectorInventoryCollector(INVENTORY_URL, "TEST-TOKEN", fetch=feed.fetch)
     runner = Runner([collector], 60.0)
+
     runner.collect_once()
     records, failures = runner.snapshot()
     assert failures == []
@@ -394,9 +403,7 @@ def test_missing_or_unupgraded_policy_store_keeps_connector_unknown(tmp_path: Pa
 # --- AC 3: shown states and reviewed links ----------------------------------
 
 
-def test_unnumbered_reference_matches_and_opens_only_the_reviewed_link(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def _advisory_devices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     _freeze_now(monkeypatch, NOW)
     hit = _connector_obs(
         "conn-advisory.example",
@@ -410,7 +417,13 @@ def test_unnumbered_reference_matches_and_opens_only_the_reviewed_link(
         [ok_record(hit, meets, name="ConnectorInventory")], security_db=_policy_db(tmp_path)
     )
     devices = {d["name"]: d for d in web.get("/api/v1/devices", headers=HEADERS).json()["devices"]}
-    html = web.get("/", headers=HEADERS).text
+    return web, devices
+
+
+def test_unnumbered_reference_matches_with_severity_action_and_reviewed_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, devices = _advisory_devices(tmp_path, monkeypatch)
 
     assert devices["conn-meets.example"]["status"] == "healthy"
     hit_device = devices["conn-advisory.example"]
@@ -430,6 +443,13 @@ def test_unnumbered_reference_matches_and_opens_only_the_reviewed_link(
     assert finding["kind"] == "connector"
     assert "PUB-2026-004" in finding["summary"]
     assert finding["link"] == REVIEWED_NOTICE_LINK
+
+
+def test_remediation_opens_only_the_reviewed_source_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    web, _ = _advisory_devices(tmp_path, monkeypatch)
+    html = web.get("/", headers=HEADERS).text
 
     assert f'href="{REVIEWED_NOTICE_LINK}"' in html
     assert "unreviewed-raw.example.net" not in html

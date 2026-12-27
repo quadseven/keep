@@ -79,6 +79,22 @@ def _opt_bool(item: dict[str, Any], key: str) -> bool | None:
     return value
 
 
+def _duplicated(values: list[str]) -> bool:
+    return len(set(values)) != len(values)
+
+
+def _refuse_duplicates(items: list[dict[str, Any]]) -> None:
+    """Ambiguous rows fail the whole reading: a feed cannot repeat an id or enrollment."""
+    ids = [ref for item in items if (ref := text(item.get("id"))) is not None]
+    if _duplicated(ids):
+        raise SourceError("malformed payload: duplicate connector id")
+    enrollments = [
+        ref.casefold() for item in items if (ref := _opt_str(item, "enrollment_ref")) is not None
+    ]
+    if _duplicated(enrollments):
+        raise SourceError("malformed payload: duplicate enrollment")
+
+
 class ConnectorInventoryCollector:
     """Reads paginated installed connector build reports from a management inventory."""
 
@@ -110,6 +126,16 @@ class ConnectorInventoryCollector:
         return headers
 
     def _paged(self) -> list[dict[str, Any]]:
+        collected, total = self._collect_pages()
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            raise SourceError("malformed payload: total_items")
+        if len(collected) != total:
+            raise SourceError("partial response")
+        _refuse_duplicates(collected)
+        return collected
+
+    def _collect_pages(self) -> tuple[list[dict[str, Any]], Any]:
+        """Follow origin-pinned next-page links up to the page and item caps."""
         collected: list[dict[str, Any]] = []
         next_url: str | None = self.inventory_url
         expected_origin = _origin(self.inventory_url)
@@ -133,20 +159,7 @@ class ConnectorInventoryCollector:
                 raise SourceError("malformed payload: next_page")
         else:
             raise SourceError("too many pages")
-        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
-            raise SourceError("malformed payload: total_items")
-        if len(collected) != total:
-            raise SourceError("partial response")
-        refs = [ref for ref in (text(item.get("id")) for item in collected) if ref]
-        if len(set(refs)) != len(refs):
-            raise SourceError("malformed payload: duplicate connector id")
-        enrollments = [
-            ref.casefold()
-            for ref in (_opt_str(item, "enrollment_ref") for item in collected)
-            if ref is not None
-        ]
-        if len(set(enrollments)) != len(enrollments):
-            raise SourceError("malformed payload: duplicate enrollment")
+        return collected, total
         return collected
 
     def _observation(self, item: dict[str, Any], now: datetime) -> Observation:
