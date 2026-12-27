@@ -21,3 +21,13 @@ CREATE INDEX IF NOT EXISTS recent_failure ON source_attempt (started_at DESC)
 
 -- The last successful row carries forward open clocks even after earlier polls expire.
 ALTER TABLE source_attempt ADD COLUMN IF NOT EXISTS episodes jsonb;
+
+-- One rolling interval for the entire scheduled inventory. Never reset its fence.
+CREATE TABLE IF NOT EXISTS inventory_publisher (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    generation bigint NOT NULL,
+    started_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL,
+    cleaned_on date,
+    published boolean NOT NULL DEFAULT false
+);

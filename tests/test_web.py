@@ -1900,7 +1900,7 @@ def store(inventory_database):
     from keep.storage import ReadingStore
 
     with psycopg.connect(inventory_database) as db:
-        db.execute("TRUNCATE source_attempt")
+        db.execute("TRUNCATE source_attempt, inventory_publisher")
     return ReadingStore(inventory_database)
 
 
@@ -2177,3 +2177,296 @@ def test_daily_cleanup_retries_after_storage_error(store, monkeypatch, caplog):
     # A failed pass must be retried. A successful day needs no third cleanup.
     assert len(attempts) == 2 and "TEST-DETAIL" not in caplog.text
     assert "inventory_cleanup_failed" in caplog.text
+
+
+def _shared_reader(store):
+    # The durable reader has only source names and never builds a collector.
+    return Runner([], 60, store=store, read_sources=["Action1"])
+
+
+def _scheduled_batch(lease, name):
+    return [
+        SourceRecord(
+            "Action1",
+            SourceState.OK,
+            last_attempt=lease.started_at,
+            last_success=lease.started_at,
+            observations=[obs(name)],
+        )
+    ]
+
+
+def test_same_interval_has_one_winner_and_an_expired_writer_cannot_retry(store):
+    from concurrent.futures import ThreadPoolExecutor
+
+    barrier = threading.Barrier(2, timeout=5)
+
+    def contend():
+        barrier.wait()
+        return store.claim(600)
+
+    # Contenders race on a private database. Only one can begin external reads.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(lambda _: contend(), range(2)))
+    [first] = [claim for claim in claims if claim is not None]
+    with store._connect() as db:
+        db.execute("UPDATE inventory_publisher SET expires_at = clock_timestamp()")
+    assert not store.commit_batch(first, _scheduled_batch(first, "TEST-EXPIRED"))
+    newer = store.claim(600)
+    assert newer is not None
+
+    assert store.commit_batch(newer, _scheduled_batch(newer, "TEST-WINNER"))
+    assert store.claim(600) is None
+    for _ in range(2):
+        assert not store.commit_batch(first, _scheduled_batch(first, "TEST-OLD"))
+    [record], _ = _shared_reader(store).snapshot()
+    assert [item.name for item in record.observations] == ["TEST-WINNER"]
+
+
+def test_late_second_source_rolls_back_the_whole_scheduled_batch(store):
+    lease = store.claim(60)
+    # A conflicting completed read on the second source invalidates the entire pass.
+    later = lease.started_at + timedelta(seconds=1)
+    store.publish(
+        SourceRecord("TEST-SECOND", SourceState.OK, last_attempt=later, last_success=later)
+    )
+    first = SourceRecord(
+        "Action1",
+        SourceState.OK,
+        last_attempt=lease.started_at,
+        last_success=lease.started_at,
+        observations=[obs("TEST-PARTIAL")],
+    )
+    second = SourceRecord(
+        "TEST-SECOND", SourceState.OK, last_attempt=lease.started_at, last_success=lease.started_at
+    )
+    assert not store.commit_batch(lease, [first, second])
+    records, _ = store.read(["Action1", "TEST-SECOND"])
+    assert records["Action1"].last_success is None
+    assert records["TEST-SECOND"].last_success == later
+
+
+def test_interrupted_publisher_preserves_complete_inventory_until_retry(store):
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class PausedCollector(_SequenceCollector):
+        name = "TEST-SECOND"
+
+        def collect(self):
+            entered.set()
+            assert release.wait(timeout=10)
+            return []
+
+    # Simulate a skipped interval. An unfinished replacement cannot expose page one.
+    old = datetime.now(UTC) - timedelta(minutes=3)
+    store.publish(
+        SourceRecord(
+            "Action1",
+            SourceState.OK,
+            last_attempt=old,
+            last_success=old,
+            observations=[obs("TEST-LAST")],
+        )
+    )
+    web = _client_with_runner(_shared_reader(store))
+    writer = Runner(
+        [_SequenceCollector([[obs("TEST-LATE")]]), PausedCollector([])], 60, store=store
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(writer.publish_once)
+        try:
+            assert entered.wait(timeout=5)
+            _assert_overdue(web)
+            with store._connect() as db:
+                db.execute("UPDATE inventory_publisher SET expires_at = clock_timestamp()")
+            retry = Runner(
+                [_SequenceCollector([[obs("TEST-RETRY")]]), _SecondSource([[]])], 60, store=store
+            )
+            assert retry.publish_once()
+        finally:
+            release.set()
+        assert not future.result(timeout=10)
+    _assert_current_retry(web)
+
+
+def _assert_current_retry(web):
+    [source] = web.get("/api/v1/sources", headers=HEADERS).json()["sources"]
+    assert source["state"] == "ok" and source["reason"] is None
+    page = web.get("/", headers=HEADERS).text
+    assert "TEST-RETRY" in page and "TEST-LATE" not in page and "overdue" not in page
+
+
+class _SecondSource(_SequenceCollector):
+    name = "TEST-SECOND"
+
+
+def _assert_overdue(web):
+    [source] = web.get("/api/v1/sources", headers=HEADERS).json()["sources"]
+    assert source["state"] == "failed" and source["reason"] == "collection overdue"
+    page = web.get("/", headers=HEADERS).text
+    assert "TEST-LAST" in page and "collection overdue" in page and "TEST-LATE" not in page
+    [device] = web.get("/api/v1/devices", headers=HEADERS).json()["devices"]
+    assert any("stale" in gap for gap in device["unknown"])
+
+
+def test_shared_restart_uses_no_poller_and_keeps_gate_when_database_fails(
+    inventory_database, store, monkeypatch, caplog
+):
+
+    _clear_keep_env(monkeypatch)
+    monkeypatch.setenv("KEEP_INVENTORY_DSN", inventory_database)
+    writer = Runner([_SequenceCollector([[obs("TEST-SHARED")]])], 60, store=store)
+    assert writer.publish_once()
+    _, captured, started = _capture_from_env(monkeypatch)
+    reader = captured["runner"]
+    assert started == [] and reader.collectors == [] and reader.cache_path is None
+    web = _client_with_runner(reader)
+    assert web.get("/readyz").status_code == 200
+    assert "TEST-SHARED" in web.get("/", headers=HEADERS).text
+    assert "TEST-SHARED" in web.get("/api/v1/devices", headers=HEADERS).text
+    _assert_reader_gate(web)
+
+    _check_offline_gate(web, reader, monkeypatch, caplog)
+
+
+def _check_offline_gate(web, reader, monkeypatch, caplog):
+    import psycopg
+
+    def unavailable():
+        raise psycopg.OperationalError("TEST-PRIVATE")
+
+    monkeypatch.setattr(reader.store, "_connect", unavailable)
+    _assert_reader_gate(web)
+    assert web.get("/readyz").status_code == 503
+    assert "storage unavailable" in web.get("/", headers=HEADERS).text
+    assert "TEST-PRIVATE" not in caplog.text
+
+
+def _assert_reader_gate(web):
+    # The read gate rejects missing identity before returning any device.
+    for route in ("/", "/security", "/api/v1/devices", "/api/v1/sources", "/api/v1/security"):
+        response = web.get(route)
+        assert response.status_code == 403
+        assert "TEST-SHARED" not in response.text and "TEST-PRIVATE" not in response.text
+
+
+def test_scheduled_command_requires_storage_and_skips_a_claimed_interval(
+    store, inventory_database, monkeypatch, caplog
+):
+    import psycopg
+
+    from keep import collect
+
+    _clear_keep_env(monkeypatch)
+    source = _SequenceCollector([[obs("TEST-ONE")]])
+    monkeypatch.setattr(collect, "collectors_from_env", lambda: [source])
+    assert collect.main() == 1
+    monkeypatch.setenv("KEEP_INVENTORY_DSN", inventory_database)
+    # A duplicate invocation must exit before fetching another batch.
+    assert collect.main() == 0
+    assert collect.main() == 0
+    [saved], _ = _shared_reader(store).snapshot()
+    assert saved.state is SourceState.OK and saved.observations == [obs("TEST-ONE")]
+
+    def unavailable(self):
+        raise psycopg.OperationalError("TEST-DETAIL")
+
+    monkeypatch.setattr(type(store), "_connect", unavailable)
+    assert collect.main() == 1
+    assert "TEST-DETAIL" not in caplog.text
+
+
+def test_expiry_while_writing_rejects_the_batch(store, monkeypatch):
+    lease = store.claim(60)
+    write = store._insert
+
+    # Expire the writer after the first insert but before the final fence.
+    def expire(db, record):
+        inserted = write(db, record)
+        db.execute("UPDATE inventory_publisher SET expires_at = clock_timestamp()")
+        return inserted
+
+    monkeypatch.setattr(store, "_insert", expire)
+    assert not store.commit_batch(lease, _scheduled_batch(lease, "TEST-LATE"))
+    [record], _ = _shared_reader(store).snapshot()
+    assert record.state is SourceState.PENDING and record.observations == []
+
+
+def test_invalid_batch_identity_is_rejected_before_writing(store):
+    lease = store.claim(60)
+    # A retry cannot change the time attached to the winning lease.
+    with pytest.raises(ValueError, match="start time"):
+        store.commit_batch(lease, [SourceRecord("Action1")])
+    assert store.commit_batch(lease, _scheduled_batch(lease, "TEST-FIRST"))
+    assert not store.commit_batch(lease, _scheduled_batch(lease, "TEST-REPLAY"))
+
+
+@pytest.mark.parametrize(
+    ("age", "expected"),
+    [(960, SourceState.OK), (1800, SourceState.OK), (1801, SourceState.FAILED)],
+)
+def test_scheduled_reader_waits_two_full_intervals_before_overdue(
+    store, monkeypatch, age, expected
+):
+    # A 900-second poll plus 60 seconds of delivery jitter stays current.
+    # The agreed stale threshold is strictly over two complete intervals.
+    import keep.runner as polling
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW + timedelta(seconds=age)
+
+    _poll(store, NOW)
+    monkeypatch.setattr(polling, "datetime", Clock)
+    reader = Runner([], 900, store=store, read_sources=[_pages().name])
+    [record], _ = reader.snapshot()
+    assert record.state is expected
+    assert record.reason == ("collection overdue" if age > 1800 else None)
+
+
+def test_scheduler_guidance_accounts_for_early_wakeups():
+    # The database refuses an invocation even one second before its due time.
+    guide = Path("README.md").read_text()
+    assert "more often than the collection interval" in guide
+    assert "every minute" in guide and "early" in guide
+
+
+def test_scheduled_batch_continues_confirmed_update_episode(store):
+    claim = store.claim(900)
+    previous = claim.started_at - timedelta(days=2)
+    _poll(store, previous)
+    # The same pending category has two full days of positive evidence.
+    reading = obs("TEST-PENDING", observed_at=claim.started_at, updates_critical=1)
+    source = SourceRecord(
+        reading.source,
+        SourceState.OK,
+        last_attempt=claim.started_at,
+        last_success=claim.started_at,
+        observations=[reading],
+    )
+    assert store.commit_batch(claim, [source])
+    web = _client_with_runner(_shared_reader(store))
+    assert _update_finding(web)["days_behind"] == 2
+    assert "2 days behind" in web.get("/", headers=HEADERS).text
+
+
+def test_scheduled_publication_runs_daily_retention_once(store, monkeypatch):
+    # The shared web process no longer runs the background retention loop.
+    cleaned = []
+    prune = store.prune
+
+    def track(at):
+        cleaned.append(at)
+        prune(at)
+
+    monkeypatch.setattr(store, "prune", track)
+    writer = Runner([_SequenceCollector([[], []])], 60, store=store)
+    assert writer.publish_once()
+    with store._connect() as db:
+        db.execute("UPDATE inventory_publisher SET expires_at = clock_timestamp()")
+    assert writer.publish_once()
+    assert len(cleaned) == 1

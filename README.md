@@ -20,9 +20,23 @@ Keep holds readings in memory by default. Set `KEEP_INVENTORY_DSN` to share dura
 
 ## Durable inventory
 
-Use a dedicated PostgreSQL database. Apply [the inventory schema](src/keep/inventory.sql) once as the schema owner, then give the app permission to select and insert rows in `source_attempt`. Supply the connection string through the environment at runtime. Keep it private along with the database and backups. Leave the variable empty for memory-only runs.
+Use a dedicated PostgreSQL database. Apply [the inventory schema](src/keep/inventory.sql) as the schema owner before starting either role. Supply the connection string through the environment at runtime. Keep it private along with the database and backups. Leave the variable empty for memory-only runs.
 
-Each configured process still polls its sources. Use a single polling process and synchronized clocks. A source and its UTC poll start time identify an attempt. Keep publishes the whole list in one transaction, including a successful empty list. It ignores repeats and older attempts. Readers load the latest attempt and the last complete result together. A failed poll preserves earlier observations, flags them as stale and records a safe reason. A rejected write shows a storage failure in the writer until a later commit. Other processes can see only committed attempts.
+### Run a scheduled publisher
+
+Set `KEEP_INVENTORY_DSN` in the publisher and each web process. Reapply the inventory schema on upgrades. Stop older web processes that still poll before switching. Web processes read committed inventory without starting a collector, loading a local cache or requiring source credentials. They need select access to `source_attempt`. Give the publisher select, insert and delete on that table and select, insert and update on `inventory_publisher`. Keep the single publisher row between restarts.
+
+Run this command more often than the collection interval. For example, run it every minute for a 15-minute interval. A scheduler that runs once per interval can fire a second early. The database refuses the early claim, so the next chance would be a full interval later. More frequent starts let the next invocation try again soon. A refused claim makes no source requests. Supply read-only source settings to that command. Keep the same `KEEP_COLLECT_INTERVAL_SECONDS` on all processes.
+
+```
+PYTHONPATH=src uv run python -m keep.collect
+```
+
+The database clock starts a rolling interval when a publisher claims it. Only that publisher contacts the sources. Concurrent invocations exit successfully without polling. A publisher must finish within the interval. A late or rejected batch exits with a failure and rolls back every source. A retry can claim the next interval. Each attempt contains all source results, including failures and missing configuration. All sources become visible together.
+
+Once a successful reading is older than two full intervals, the shared reader marks it stale with `collection overdue` until a new result arrives. A storage outage marks retained values stale and makes `/readyz` return 503. A healthy shared reader needs storage access for readiness. The access gate still protects inventory and security data.
+
+A source and its UTC poll start time identify an attempt. Keep publishes the whole list in one transaction, including a successful empty list. It ignores repeats and older attempts. Readers load the latest attempt and the last complete result together. A failed poll preserves earlier observations, flags them as stale and records a safe reason. A rejected write shows a storage failure in the writer until a later commit. Other processes can see only committed attempts.
 
 Apply the schema again before upgrading an existing inventory database. The polling process needs delete permission on `source_attempt` for retention. After the first poll of each UTC day it keeps 30 days of detail, the last successful snapshot per UTC date for 90 dates including today, and each source's latest attempt and last successful batch regardless of age. Failure details remain for 30 days and the latest failure stays visible while it describes the current outage. The page shows up to 200 recent failures.
 

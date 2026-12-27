@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import psycopg
@@ -52,6 +53,13 @@ def _next_episodes(db: psycopg.Connection, attempt: SourceRecord) -> Jsonb | Non
     )
 
 
+@dataclass(frozen=True)
+class Claim:
+    generation: int
+    started_at: datetime
+    cleanup_due: bool
+
+
 class ReadingStore:
     def __init__(self, dsn: str):
         self._dsn = dsn
@@ -63,37 +71,91 @@ class ReadingStore:
             options="-c statement_timeout=10000 -c lock_timeout=5000 -c timezone=UTC",
         )
 
+    def claim(self, interval: float) -> Claim | None:
+        """One short transaction elects the publisher. No lock spans collection."""
+        with self._connect() as db:
+            row = db.execute(
+                """
+                INSERT INTO inventory_publisher (generation, started_at, expires_at)
+                VALUES (1, statement_timestamp(), statement_timestamp() + %s)
+                ON CONFLICT (singleton) DO UPDATE SET
+                    generation = inventory_publisher.generation + 1,
+                    started_at = excluded.started_at,
+                    expires_at = excluded.expires_at,
+                    published = false
+                WHERE inventory_publisher.expires_at <= excluded.started_at
+                RETURNING generation, started_at, cleaned_on IS DISTINCT FROM started_at::date
+                """,
+                (timedelta(seconds=interval),),
+            ).fetchone()
+        return Claim(*row) if row else None
+
+    def commit_batch(self, claim: Claim, attempts: list[SourceRecord]) -> bool:
+        """Fence the entire source set, including failures, at commit time."""
+        if not attempts or any(a.last_attempt != claim.started_at for a in attempts):
+            raise ValueError("a batch needs the same start time as its claim")
+        with self._connect() as db:
+            db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            held = db.execute(
+                """
+                SELECT generation FROM inventory_publisher
+                WHERE generation = %s AND started_at = %s AND NOT published
+                    AND expires_at > clock_timestamp() FOR UPDATE
+                """,
+                (claim.generation, claim.started_at),
+            ).fetchone()
+            if not held:
+                return False
+            for attempt in attempts:
+                if not self._insert(db, attempt):
+                    db.rollback()
+                    return False
+            # A large insert or a blocked source lock may have used up the lease.
+            written = db.execute(
+                """
+                UPDATE inventory_publisher SET published = true
+                WHERE generation = %s AND expires_at > clock_timestamp()
+                """,
+                (claim.generation,),
+            )
+            if written.rowcount != 1:
+                db.rollback()
+                return False
+        return True
+
     def publish(self, attempt: SourceRecord) -> None:
-        """Use the source and poll start time as the stable batch key."""
+        """Publish one manual reading, using the existing source high-water mark."""
+        with self._connect() as db:
+            db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            self._insert(db, attempt)
+
+    def _insert(self, db: psycopg.Connection, attempt: SourceRecord) -> bool:
+        """Serialize source high-water checks within the caller's transaction."""
         batch = None
         if attempt.state is SourceState.OK:
             batch = Jsonb([_serialize_observation(item) for item in attempt.observations])
-        with self._connect() as db:
-            # Serialize competing publishers before checking the high-water mark.
-            # The next statement sees the preceding publisher's commit.
-            db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (attempt.name,))
-            db.execute(
-                """
-                INSERT INTO source_attempt (source, started_at, state, reason,
-                                            observations, episodes)
-                SELECT %s, %s, %s, %s, %s, %s
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM source_attempt WHERE source = %s AND started_at >= %s
-                )
-                ON CONFLICT (source, started_at) DO NOTHING
-                """,
-                (
-                    attempt.name,
-                    attempt.last_attempt,
-                    attempt.state.value,
-                    attempt.reason,
-                    batch,
-                    _next_episodes(db, attempt),
-                    attempt.name,
-                    attempt.last_attempt,
-                ),
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (attempt.name,))
+        inserted = db.execute(
+            """
+            INSERT INTO source_attempt (source, started_at, state, reason, observations, episodes)
+            SELECT %s, %s, %s, %s, %s, %s
+            WHERE NOT EXISTS (
+                SELECT 1 FROM source_attempt WHERE source = %s AND started_at >= %s
             )
+            ON CONFLICT (source, started_at) DO NOTHING
+            """,
+            (
+                attempt.name,
+                attempt.last_attempt,
+                attempt.state.value,
+                attempt.reason,
+                batch,
+                _next_episodes(db, attempt),
+                attempt.name,
+                attempt.last_attempt,
+            ),
+        )
+        return inserted.rowcount == 1
 
     def prune(self, now: datetime) -> None:
         """Keep recent detail, one good batch per UTC day and the two live pointers."""
@@ -118,6 +180,14 @@ class ReadingStore:
                     AND (r.started_at::date <= %s OR r.started_at IS DISTINCT FROM r.daily)
                 """,
                 (utc - timedelta(days=30), utc.date() - timedelta(days=90)),
+            )
+
+            db.execute(
+                """
+                UPDATE inventory_publisher SET cleaned_on = %s
+                WHERE started_at::date = %s AND published
+                """,
+                (utc.date(), utc.date()),
             )
 
     def read(self, names: Iterable[str]) -> tuple[dict[str, SourceRecord], list[SourceFailure]]:
