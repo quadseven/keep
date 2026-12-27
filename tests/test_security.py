@@ -1252,11 +1252,20 @@ def test_the_page_names_the_missing_table_instead_of_claiming_safety(old_schema_
 
 
 def test_rerunning_the_init_adds_the_notices_tables_and_touches_no_other_rows(old_schema_db):
-    keeper = ("people", "controls", "services", "service_accounts", "incidents")
+    def snapshot(db):
+        # Literal queries only: the table names are fixed, nothing is built.
+        return (
+            db.execute("SELECT * FROM people").fetchall(),
+            db.execute("SELECT * FROM controls").fetchall(),
+            db.execute("SELECT * FROM services").fetchall(),
+            db.execute("SELECT * FROM service_accounts").fetchall(),
+            db.execute("SELECT * FROM incidents").fetchall(),
+        )
+
     with closing(sqlite3.connect(old_schema_db)) as db:
-        before = {table: db.execute(f"SELECT * FROM {table}").fetchall() for table in keeper}
+        before = snapshot(db)
         db.executescript(SCHEMA.read_text(encoding="ascii"))
-        after = {table: db.execute(f"SELECT * FROM {table}").fetchall() for table in keeper}
+        after = snapshot(db)
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
     assert before == after
     assert {"products", "product_notices"} <= tables
