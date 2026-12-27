@@ -148,18 +148,23 @@ class _InventoryCache:
         self._valid_until: datetime | None = None
         self._assessment_valid_until: datetime | None = None
         self._device_index: security.DeviceIndex | None = None
+        self._catalog: connectors.ConnectorPolicyCatalog | None = None
 
     @property
     def destinations(self) -> Destinations | None:
         return self._destinations
 
-    def _is_view_fresh(self, generation: int, now: datetime) -> bool:
-        if self._generation != generation or self._view is None:
+    def _is_view_fresh(
+        self, generation: int, now: datetime, catalog: connectors.ConnectorPolicyCatalog | None
+    ) -> bool:
+        if self._generation != generation or self._catalog != catalog or self._view is None:
             return False
         return self._valid_until is None or now < self._valid_until
 
-    def _is_assessment_fresh(self, generation: int, now: datetime) -> bool:
-        if self._generation != generation:
+    def _is_assessment_fresh(
+        self, generation: int, now: datetime, catalog: connectors.ConnectorPolicyCatalog | None
+    ) -> bool:
+        if self._generation != generation or self._catalog != catalog:
             return False
         return self._assessment_valid_until is None or now < self._assessment_valid_until
 
@@ -173,17 +178,20 @@ class _InventoryCache:
         valid_until: datetime | None,
         assessment_valid_until: datetime | None,
         now: datetime,
+        catalog: connectors.ConnectorPolicyCatalog | None,
     ) -> None:
         if self._is_newer_generation(generation):
             self._generation = generation
+            self._catalog = catalog
             self._view = view
             self._valid_until = valid_until
             self._assessment_valid_until = assessment_valid_until
             self._device_index = None
             return
         if generation == self._generation:
-            if not self._is_assessment_fresh(generation, now):
+            if not self._is_assessment_fresh(generation, now, catalog):
                 self._device_index = None
+            self._catalog = catalog
             self._view = view
             self._valid_until = valid_until
             self._assessment_valid_until = assessment_valid_until
@@ -211,7 +219,7 @@ class _InventoryCache:
         catalog: connectors.ConnectorPolicyCatalog | None = None,
     ) -> View:
         with self._lock:
-            if self._view is not None and self._is_view_fresh(generation, now):
+            if self._view is not None and self._is_view_fresh(generation, now, catalog):
                 return self._view
             view = _build_view(records, now, self._lifecycle, catalog, self._destinations)
             assessment_until = protection_valid_until(records, now)
@@ -226,6 +234,7 @@ class _InventoryCache:
                 self._freshness(records, view, now, evidence_until),
                 evidence_until,
                 now,
+                catalog,
             )
             return view
 
@@ -237,7 +246,7 @@ class _InventoryCache:
         catalog: connectors.ConnectorPolicyCatalog | None = None,
     ) -> security.DeviceIndex:
         with self._lock:
-            if self._is_assessment_fresh(generation, now):
+            if self._is_assessment_fresh(generation, now, catalog):
                 if self._device_index is not None:
                     return self._device_index
                 if self._view is not None:
@@ -254,6 +263,7 @@ class _InventoryCache:
             index = security.index_devices(view)
             if self._is_newer_generation(generation) or generation == self._generation:
                 self._generation = generation
+                self._catalog = catalog
                 self._view = view
                 self._valid_until = valid_until
                 self._assessment_valid_until = evidence_until

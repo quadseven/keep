@@ -1,11 +1,13 @@
 import inspect
 from datetime import UTC, datetime
+from itertools import chain
 
 import pytest
 
 from keep.collectors import kubernetes
 from keep.collectors.kubernetes import MAX_PAGES, KubernetesCollector
-from keep.model import Kind, SourceError, SourceState
+from keep.inventory import build
+from keep.model import Kind, SourceError, SourceRecord, SourceState
 from keep.net import fetch_json
 from keep.runner import Runner
 
@@ -774,3 +776,35 @@ def test_duplicate_container_names_fail_the_source():
     )
     with pytest.raises(SourceError, match="duplicate container"):
         both_collector(fetch).collect()
+
+
+@pytest.mark.parametrize("placeholder", ["uninitialized", "0" * 32, "None", "f" * 32])
+def test_nodes_with_a_placeholder_id_stay_apart(placeholder):
+    names = [f"node-{n}.example" for n in (1, 2, 3)]
+    fetch = api(
+        {
+            "metadata": {},
+            "items": [
+                node(name, uid=name, machine_id=placeholder, system_uuid=placeholder)
+                for name in names
+            ],
+        },
+        pods_page(),
+    )
+    observations = collector(fetch).collect()
+    assert [o.machine_id for o in observations] == [None, None, None]
+    record = SourceRecord(name="Kubernetes", state=SourceState.OK, observations=observations)
+    view = build([record], datetime(2026, 1, 2, 3, 5, tzinfo=UTC))
+    assert sorted(d.name for d in chain(view.attention, view.unknown, view.healthy)) == names
+
+
+def test_a_node_with_a_placeholder_machine_id_is_known_by_its_system_uuid():
+    fetch = api(
+        {
+            "metadata": {},
+            "items": [node("node-1.example", machine_id="0" * 32, system_uuid="TEST-SYSUUID-0003")],
+        },
+        pods_page(),
+    )
+    (obs,) = collector(fetch).collect()
+    assert obs.machine_id == "TEST-SYSUUID-0003"

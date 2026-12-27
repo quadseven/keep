@@ -6,6 +6,7 @@ import contextlib
 import inspect
 import json
 import logging
+import sqlite3
 import ssl
 import threading
 from contextlib import contextmanager
@@ -32,6 +33,7 @@ from keep.digest_store import DeliveryState, DigestStore, decode_items, encode_i
 from keep.inventory import Finding, Severity, build
 from keep.links import Destinations
 from keep.model import (
+    ConnectorBuildReport,
     ImageScanReport,
     Kind,
     Observation,
@@ -42,6 +44,8 @@ from keep.model import (
     VulnerabilityMatch,
 )
 from test_net import Server, http
+
+SCHEMA = Path(__file__).resolve().parents[1] / "src/keep/security.sql"
 
 DAY1 = datetime(2026, 1, 10, 14, 0, tzinfo=UTC)
 DAY2 = DAY1 + timedelta(days=1)
@@ -2851,3 +2855,87 @@ def test_a_recovered_workload_finding_ends_in_the_digest(tmp_path: Path):
     assert res3.chat_status == DeliveryState.SENT
     [state] = store.list_finding_states()
     assert state.episode == 2
+
+
+def _evidence_env(tmp_path: Path) -> dict[str, str]:
+    lifecycle = tmp_path / "lifecycle.json"
+    entry = {
+        "edition": "TEST-OS",
+        "release": "1",
+        "end_of_support_on": "2020-01-01",
+        "published_on": "2019-01-01",
+        "source": "TEST-PUBLISHER",
+    }
+    lifecycle.write_text(json.dumps({"entries": [entry]}), encoding="utf-8")
+    notices = tmp_path / "security.sqlite3"
+    with contextlib.closing(sqlite3.connect(notices)) as db, db:
+        db.executescript(SCHEMA.read_text(encoding="utf-8"))
+        db.execute(
+            "INSERT INTO products (id, name, version_scheme)"
+            " VALUES (1, 'managed-connector', 'dotted')"
+        )
+        db.execute(
+            "INSERT INTO product_notices (product_id, publisher, reference, min_safe_version,"
+            " severity, action, revised_on) VALUES (1, 'TEST-VENDOR', 'TEST-1', '2.6.0', 'high',"
+            " 'Upgrade connector', '2026-01-01')"
+        )
+    return {
+        "KEEP_INVENTORY_DSN": "postgresql://localhost/test",
+        "KEEP_DIGEST_STATE_DB": str(tmp_path / "state.sqlite3"),
+        "KEEP_DIGEST_CHAT_URL": "https://hooks.example.com/chat",
+        "KEEP_OS_LIFECYCLE_PATH": str(lifecycle),
+        "KEEP_SECURITY_DB": str(notices),
+    }
+
+
+def _run_with_evidence(env: dict[str, str], monkeypatch) -> tuple[int, list[str]]:
+    old_system = replace(
+        _obs(name="old-system.example", serial="TEST-SERIAL-0301"),
+        os_edition="TEST-OS",
+        os_release="1",
+    )
+    connector = replace(
+        _obs(name="connector.example", ref="TEST-REF-2", serial="TEST-SERIAL-0302"),
+        macs=(mac(2),),
+        connector=ConnectorBuildReport(
+            product="managed-connector",
+            enrollment_ref="TEST-ENR-1",
+            installed_build="2.5.0",
+            reported_at=DAY1 - timedelta(minutes=5),
+        ),
+    )
+    records = {name: _ok(name=name, at=DAY1) for name in DIGEST_SOURCES}
+    records["Action1"] = _ok(old_system, connector, at=DAY1)
+    sent: list[str] = []
+
+    class _Store:
+        def __init__(self, dsn: str):
+            pass
+
+        def read(self, names):
+            return records, []
+
+    def fake_fetch_json(url, *, headers=None, body=None, **_):
+        sent.append(body if isinstance(body, str) else json.dumps(body, default=str))
+        return {"ok": True}
+
+    monkeypatch.setattr(digest_module, "ReadingStore", _Store)
+    monkeypatch.setattr(digest_module, "fetch_json", fake_fetch_json)
+    return digest_module.run_from_env(env, now=DAY1), sent
+
+
+def test_the_digest_judges_by_the_same_evidence_as_the_pages(tmp_path: Path, monkeypatch):
+    code, sent = _run_with_evidence(_evidence_env(tmp_path), monkeypatch)
+    assert code == 0
+    (message,) = sent
+    assert "Operating system end of support" in message
+    assert "connector.example" in message
+
+
+def test_evidence_that_cannot_be_read_fails_the_run_and_sends_nothing(
+    tmp_path: Path, monkeypatch, caplog
+):
+    env = _evidence_env(tmp_path)
+    Path(env["KEEP_OS_LIFECYCLE_PATH"]).write_text("{", encoding="utf-8")
+    assert _run_with_evidence(env, monkeypatch) == (1, [])
+    assert "digest_evidence_unreadable" in caplog.text

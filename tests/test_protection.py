@@ -1148,3 +1148,33 @@ def test_support_detail_escapes_malformed_end_date_and_marks_valid_date():
     assert "<i>" not in rendered
     valid = replace(evidence, end_of_support_on="2025-01-01")
     assert '<time datetime="2025-01-01">2025-01-01</time>' in _support_detail(valid, None)
+
+
+@pytest.mark.parametrize("ahead", [timedelta(minutes=1), timedelta(days=400)])
+def test_a_report_dated_ahead_never_hides_a_present_one(ahead):
+    present = ProtectionReport(
+        source_kind="managed",
+        provider="TEST-ENGINE",
+        realtime_enabled=False,
+        definitions_current=True,
+        assessed_at=NOW - timedelta(hours=1),
+    )
+    future = replace(present, realtime_enabled=True, assessed_at=NOW + ahead)
+    host = _desktop("TEST-CLOCK", protection=present, serial="TEST-SERIAL-CLOCK")
+    other = replace(host, source="TEST-OTHER", protection=future)
+    view = build([ok_record(host), ok_record(other, name="TEST-OTHER")], NOW)
+    (device,) = view.attention
+    assert device.protection.status == "disabled"
+    assert [f.kind for f in device.findings] == ["protection"]
+
+
+def test_a_report_dated_ahead_alone_reads_unknown():
+    report = ProtectionReport(
+        source_kind="managed",
+        provider="TEST-ENGINE",
+        realtime_enabled=True,
+        definitions_current=True,
+        assessed_at=NOW + timedelta(days=1),
+    )
+    view = build([ok_record(_desktop("TEST-CLOCK", protection=report))], NOW)
+    assert view.unknown[0].protection.status == "unknown"

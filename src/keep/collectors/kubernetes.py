@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import urlencode, urlparse
 
 from keep.collectors import Fetch
-from keep.collectors.parse import required, text
+from keep.collectors.parse import machine_id, required, text
 from keep.model import Kind, Observation, SourceError
 from keep.net import fetch_json
 
@@ -97,7 +97,15 @@ def _node_info(status: dict[str, Any]) -> tuple[str | None, str | None]:
         return None, None
     if not isinstance(info, dict):
         raise SourceError("malformed payload: nodeInfo")
-    machine_id = text(info.get("machineID")) or text(info.get("systemUUID"))
+    # A placeholder is the same on every node that has one, so it names none.
+    node_id = next(
+        (
+            text(info.get(field))
+            for field in ("machineID", "systemUUID")
+            if machine_id(info.get(field)) is not None
+        ),
+        None,
+    )
     parts = [
         part
         for part in (
@@ -107,7 +115,7 @@ def _node_info(status: dict[str, Any]) -> tuple[str | None, str | None]:
         )
         if part
     ]
-    return machine_id, ", ".join(parts) or None
+    return node_id, ", ".join(parts) or None
 
 
 def _image_digest(value: Any) -> str | None:
@@ -226,7 +234,7 @@ class KubernetesCollector:
             status = {}
         elif not isinstance(status, dict):
             raise SourceError("malformed payload: status")
-        machine_id, detail = _node_info(status)
+        node_id, detail = _node_info(status)
         online, last_seen = _ready_state(status)
         return Observation(
             source=self.name,
@@ -235,7 +243,7 @@ class KubernetesCollector:
             kind=Kind.COMPUTER,
             name=name,
             detail=detail,
-            machine_id=machine_id,
+            machine_id=node_id,
             online=online,
             last_seen=last_seen,
         )

@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -26,6 +27,7 @@ from urllib.parse import unquote
 
 import psycopg
 
+from keep.connectors import ConnectorPolicyCatalog
 from keep.digest_store import (
     DEFAULT_LEASE_SECONDS,
     DEFAULT_MAX_ATTEMPTS,
@@ -41,6 +43,8 @@ from keep.inventory import Finding, Severity, build
 from keep.links import Destinations
 from keep.model import SourceError, SourceRecord, SourceState
 from keep.net import fetch_json, url_refusal
+from keep.protection import OsLifecycleCatalog
+from keep.security import connector_policies
 from keep.storage import ReadingStore
 
 log = logging.getLogger("keep.digest")
@@ -358,6 +362,8 @@ def _confirmed_findings(
     records: list[SourceRecord],
     now: datetime,
     destinations: Destinations | None,
+    lifecycle: OsLifecycleCatalog | None = None,
+    catalog: ConnectorPolicyCatalog | None = None,
 ) -> tuple[dict[tuple[str, str], Finding], dict[str, str], set[str]]:
     """Confirmed findings of the day, per device subject, from the view itself.
 
@@ -369,7 +375,7 @@ def _confirmed_findings(
     bucket is walked, including client-only devices.
     """
     source_states = {record.name: record.state for record in records}
-    view = build(records, now, destinations=destinations)
+    view = build(records, now, lifecycle=lifecycle, catalog=catalog, destinations=destinations)
     observed: dict[tuple[str, str], Finding] = {}
     device_names: dict[str, str] = {}
     confirmed_subjects: set[str] = set()
@@ -842,6 +848,8 @@ def deliver_daily_digest(
     email_sender: ChannelSender | None,
     acknowledgements: Iterable[Acknowledgement] = (),
     destinations: Destinations | None = None,
+    lifecycle: OsLifecycleCatalog | None = None,
+    catalog: ConnectorPolicyCatalog | None = None,
     lease_seconds: float = DEFAULT_LEASE_SECONDS,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
 ) -> DigestRunResult:
@@ -852,7 +860,7 @@ def deliver_daily_digest(
 
     store.expire_stale_deliveries(utc_now)
     observed, device_names, confirmed_subjects = _confirmed_findings(
-        record_list, utc_now, destinations
+        record_list, utc_now, destinations, lifecycle, catalog
     )
     states = store.sync_episodes(
         day,
@@ -980,6 +988,19 @@ def _env_inputs(source: Mapping[str, str]) -> tuple | None:
     )
 
 
+def _env_evidence(
+    source: Mapping[str, str],
+) -> tuple[OsLifecycleCatalog | None, ConnectorPolicyCatalog]:
+    """What the pages judge by besides the readings: the supported systems and
+    the reviewed connector notices, from the same two settings."""
+    lifecycle_path = (source.get("KEEP_OS_LIFECYCLE_PATH") or "").strip()
+    security_path = (source.get("KEEP_SECURITY_DB") or "").strip()
+    return (
+        OsLifecycleCatalog.from_json_file(Path(lifecycle_path)) if lifecycle_path else None,
+        connector_policies(Path(security_path) if security_path else None),
+    )
+
+
 def run_from_env(env: Mapping[str, str] | None = None, *, now: datetime | None = None) -> int:
     """Run one daily digest pass from environment configuration. Returns exit code."""
     source = os.environ if env is None else env
@@ -996,6 +1017,12 @@ def run_from_env(env: Mapping[str, str] | None = None, *, now: datetime | None =
         # The error's own text can quote the address with its password.
         log.error("digest_inventory_unreadable error=%s", type(error).__name__)
         return 1
+    try:
+        lifecycle, catalog = _env_evidence(source)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        # Without them the message would leave out what the pages show.
+        log.error("digest_evidence_unreadable error=%s", type(error).__name__)
+        return 1
     store = DigestStore(state_path)
     utc_now = (now or datetime.now(UTC)).astimezone(UTC)
     result = deliver_daily_digest(
@@ -1006,6 +1033,8 @@ def run_from_env(env: Mapping[str, str] | None = None, *, now: datetime | None =
         email_sender=email_sender,
         acknowledgements=acks,
         destinations=destinations,
+        lifecycle=lifecycle,
+        catalog=catalog,
     )
     store.prune_deliveries(utc_now.date())
     # A silence must not look like health: a source with no record, or one

@@ -269,10 +269,18 @@ def _reports_conflict(candidates: list[tuple[Observation, ProtectionReport, Sour
 
 
 def _select_latest(
-    candidates: list[tuple[Observation, ProtectionReport, SourceRecord]],
+    candidates: list[tuple[Observation, ProtectionReport, SourceRecord]], now: datetime
 ) -> tuple[Observation, ProtectionReport, SourceRecord]:
-    epoch = datetime.min.replace(tzinfo=UTC)
-    return max(candidates, key=lambda pair: pair[1].assessed_at or epoch)
+    """The newest report that can be true. One dated after now ranks last, so a
+    wrong clock on one source never hides what another one reports."""
+
+    def rank(pair: tuple[Observation, ProtectionReport, SourceRecord]) -> tuple[int, datetime]:
+        when = pair[1].assessed_at
+        if when is None or when.tzinfo is None:
+            return 1, datetime.min.replace(tzinfo=UTC)
+        return (0 if when > now else 2), when
+
+    return max(candidates, key=rank)
 
 
 def _protection_label(report: ProtectionReport) -> str:
@@ -399,7 +407,7 @@ def assess_protection(
 
     # Compare only reports at the newest assessment time. An older reading
     # must not veto a newer fix or hide a recent disablement.
-    obs, report, record = _select_latest(selected)
+    obs, report, record = _select_latest(selected, now)
     newest = [row for row in selected if row[1].assessed_at == report.assessed_at]
     if _reports_conflict(newest):
         return (
