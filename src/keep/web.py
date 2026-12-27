@@ -396,7 +396,7 @@ def create_app(
         data = _load_security(security_db, runner, cache, datetime.now(UTC), lifecycle)
         if data is None:
             return JSONResponse({"error": "Security database unavailable"}, 503)
-        return JSONResponse(api.security(data))
+        return JSONResponse(api.security(data, destinations=cache.destinations))
 
     @app.get("/security", response_class=HTMLResponse)
     def security_index(request: Request) -> HTMLResponse:
@@ -408,7 +408,10 @@ def create_app(
             )
         now = datetime.now(UTC)
         data = _load_security(security_db, runner, cache, now, lifecycle)
-        return HTMLResponse(security_page(data, now), 503 if data is None else 200)
+        return HTMLResponse(
+            security_page(data, now, destinations=cache.destinations),
+            503 if data is None else 200,
+        )
 
     @app.get("/", response_class=HTMLResponse)
     def index(

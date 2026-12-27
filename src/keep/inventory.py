@@ -43,6 +43,9 @@ class Finding:
     days_behind: int | None = None
     stale: bool = False
     action: str | None = None
+    # The reading's own exact moment for offline findings, so the page never
+    # has to re-pair a rendered row with its observation.
+    last_seen: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -449,7 +452,13 @@ def _findings(observation: Observation, record: SourceRecord, now: datetime) -> 
     if o.online is False:
         when = f", last seen {relative_age(o.last_seen, now)}" if o.last_seen else ""
         found.append(
-            Finding(Severity.HIGH, "offline", f"{unavailable_label(o.kind)}{when}", o.link)
+            Finding(
+                Severity.HIGH,
+                "offline",
+                f"{unavailable_label(o.kind)}{when}",
+                o.link,
+                last_seen=o.last_seen,
+            )
         )
     if o.updates_critical:
         found.append(

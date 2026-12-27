@@ -190,3 +190,8 @@ class Destinations:
             url = _expand_template(template, values, self.allowed_hosts)
             return (action, url) if url is not None else (None, None)
         return None, safe_url(observation.link, allowed_hosts=self.allowed_hosts)
+
+
+def reviewed_link(raw: str | None, destinations: Destinations | None) -> str | None:
+    """The one gate for every link given out: reviewed hosts only, when set."""
+    return safe_url(raw, allowed_hosts=destinations.allowed_hosts if destinations else None)

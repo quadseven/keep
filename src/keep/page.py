@@ -16,9 +16,8 @@ from keep.inventory import (
     Severity,
     View,
     relative_age,
-    unavailable_label,
 )
-from keep.links import safe_url
+from keep.links import Destinations, reviewed_link, safe_url
 from keep.model import Kind, SourceFailure, SourceRecord, SourceState
 from keep.protection import ProtectionAssessment, SupportAssessment
 from keep.security import (
@@ -193,33 +192,12 @@ def _sources(records: list[SourceRecord], now: datetime) -> str:
     )
 
 
-def _offline_last_seen_map(device: Device, now: datetime) -> dict[str, list[datetime]]:
-    """Exact last-seen moments per offline summary text, in source order.
-
-    Keyed by the summary alone: findings carry filtered links, so a link key
-    could not always match, and a cross-link fallback would hand one reading's
-    exact time to another. Findings render in the same source order the map
-    was built in, so popping in order pairs each finding with its own reading.
-    """
-    seen: dict[str, list[datetime]] = {}
-    for observation in device.observations:
-        if observation.online is False and observation.last_seen is not None:
-            summary = (
-                f"{unavailable_label(observation.kind)}, "
-                f"last seen {relative_age(observation.last_seen, now)}"
-            )
-            seen.setdefault(summary, []).append(observation.last_seen)
-    return seen
-
-
-def _finding_summary(finding: Finding, offline_seen: dict[str, list[datetime]]) -> str:
+def _finding_summary(finding: Finding) -> str:
+    """The summary, with the reading's own exact moment when it carries one."""
     marker = ", last seen "
-    if finding.kind == "offline" and marker in finding.summary:
+    if finding.kind == "offline" and marker in finding.summary and finding.last_seen is not None:
         prefix, _, age = finding.summary.partition(marker)
-        matches = offline_seen.get(finding.summary)
-        if matches:
-            moment = matches.pop(0)
-            return f"{prefix}{marker}{_time_moment(moment, age)}"
+        return f"{prefix}{marker}{_time_moment(finding.last_seen, age)}"
     return escape(finding.summary)
 
 
@@ -242,17 +220,9 @@ def _finding_link(finding: Finding, summary_html: str, device_name: str) -> str:
     return f'<a href="{escape(url)}" rel="noreferrer"{aria_attr}>{summary_html}</a>'
 
 
-def _finding_row(
-    finding: Finding,
-    device_name: str,
-    offline_seen: dict[str, list[datetime]] | None = None,
-) -> str:
+def _finding_row(finding: Finding, device_name: str) -> str:
     label = SEVERITY_LABELS[finding.severity]
-    summary = (
-        _finding_summary(finding, offline_seen)
-        if offline_seen is not None
-        else escape(finding.summary)
-    )
+    summary = _finding_summary(finding)
     if finding.days_behind is not None:
         unit = "day" if finding.days_behind == 1 else "days"
         summary += f" - {finding.days_behind} {unit} behind"
@@ -400,8 +370,7 @@ def _device(device: Device, now: datetime) -> str:
     meta = _join_meta(
         escape(part) for part in (kinds, device.detail, ", ".join(device.sources)) if part
     )
-    offline_seen = _offline_last_seen_map(device, now)
-    rows = [_finding_row(finding, device.name, offline_seen) for finding in device.findings]
+    rows = [_finding_row(finding, device.name) for finding in device.findings]
     rows.extend(_assessment_rows(device, now))
     rows.extend(_connector_rows(device, now))
     if device.appliance is not None:
@@ -834,15 +803,20 @@ def _binding_severity(match: NoticeMatch) -> str:
     ).severity
 
 
-def _notice_anchor(evidence: NoticeEvidence) -> str:
+def _notice_anchor(evidence: NoticeEvidence, destinations: Destinations | None) -> str:
     label = f"{escape(evidence.publisher)} {escape(evidence.reference)}"
-    if evidence.link and evidence.link.startswith("https://"):
-        return f'<a href="{escape(evidence.link)}" rel="noreferrer">{label}</a>'
+    url = reviewed_link(evidence.link, destinations)
+    if url is not None:
+        return f'<a href="{escape(url)}" rel="noreferrer">{label}</a>'
     return label
 
 
-def _notice_evidence_row(evidence: NoticeEvidence, installed: str | None) -> str:
-    head = f"{_notice_anchor(evidence)} (revised {_time_date(evidence.revised_on)})"
+def _notice_evidence_row(
+    evidence: NoticeEvidence,
+    installed: str | None,
+    destinations: Destinations | None,
+) -> str:
+    head = f"{_notice_anchor(evidence, destinations)} (revised {_time_date(evidence.revised_on)})"
     if evidence.comparison and installed is not None:
         body = (
             f": installed {escape(installed)} {_COMPARISON_TEXT[evidence.comparison]} "
@@ -854,7 +828,7 @@ def _notice_evidence_row(evidence: NoticeEvidence, installed: str | None) -> str
     return f"<li>{head}{body}</li>"
 
 
-def _notice_card(match: NoticeMatch) -> str:
+def _notice_card(match: NoticeMatch, destinations: Destinations | None) -> str:
     meta = [f"Scheme {escape(match.scheme)}"]
     if match.installed is not None:
         installed = f"Installed {escape(match.installed)}"
@@ -876,7 +850,9 @@ def _notice_card(match: NoticeMatch) -> str:
     else:
         badge = '<span class="state wait">Unknown</span>'
         rows = []
-    rows.extend(_notice_evidence_row(item, match.installed) for item in match.evidence)
+    rows.extend(
+        _notice_evidence_row(item, match.installed, destinations) for item in match.evidence
+    )
     rows.extend(f'<li class="meta">Unknown: {escape(gap)}</li>' for gap in match.unknown)
     return (
         '<article class="dev"><div class="top">'
@@ -920,7 +896,11 @@ def _security_summary(data: Security, open_incidents: int) -> str:
     return f'<section class="src" aria-label="Security triage summary">{cards}</section>'
 
 
-def security_page(data: Security | None, now: datetime) -> str:
+def security_page(
+    data: Security | None,
+    now: datetime,
+    destinations: Destinations | None = None,
+) -> str:
     nav = _header("/security")
     heading = "<h1>Security</h1>"
     if data is None:
@@ -940,7 +920,7 @@ def security_page(data: Security | None, now: datetime) -> str:
     summary = _security_summary(data, len(open_incidents))
     people = "".join(_posture(person, now) for person in data.people)
     if data.notices_table:
-        notice_cards = "".join(_notice_card(match) for match in data.notices)
+        notice_cards = "".join(_notice_card(match, destinations) for match in data.notices)
         notices = notice_cards or '<p class="sub" role="status">No product notices recorded.</p>'
     else:
         notices = (

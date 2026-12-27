@@ -20,7 +20,14 @@ from keep.collectors import Collector
 from keep.identity import Gate, Who
 from keep.inventory import Device, Finding, Severity, View, build
 from keep.links import Destinations, safe_url
-from keep.model import Kind, Observation, ProtectionReport, SourceRecord, SourceState
+from keep.model import (
+    Kind,
+    Observation,
+    ProtectionReport,
+    SourceRecord,
+    SourceState,
+    SupportReport,
+)
 from keep.page import inventory_page
 from keep.runner import Runner
 from keep.web import create_app
@@ -334,6 +341,129 @@ def test_two_offline_readings_of_one_age_cannot_show_each_others_exact_time():
     assert second_marker in html
     # Action1 reads first in source order, so its own exact time renders first.
     assert html.index(first_marker) < html.index(second_marker)
+
+
+def _time_marker(moment) -> str:
+    return f'<time datetime="{moment.isoformat().replace("+00:00", "Z")}">'
+
+
+def _offline_anchor_times(html: str) -> dict[str, str]:
+    """The <time datetime> inside each external anchor, for offline findings."""
+    return dict(re.findall(r'<a href="(https://[^"]+)"[^>]*>.*?<time datetime="([^"]+)"', html))
+
+
+def _twin_records(link_a: str, link_b: str) -> list[SourceRecord]:
+    seen_a = NOW - timedelta(hours=2, minutes=5)
+    seen_b = NOW - timedelta(hours=2, minutes=25)
+    first = Observation(
+        source="Action1",
+        ref="TEST-REF-Z1",
+        observed_at=NOW,
+        kind=Kind.COMPUTER,
+        name="TEST-TWIN2",
+        serial="TEST-SERIAL-0031",
+        online=False,
+        last_seen=seen_a,
+        link=link_a,
+    )
+    second = Observation(
+        source="Tailscale",
+        ref="TEST-REF-Z2",
+        observed_at=NOW,
+        kind=Kind.COMPUTER,
+        name="TEST-TWIN2",
+        serial="TEST-SERIAL-0031",
+        online=False,
+        last_seen=seen_b,
+        link=link_b,
+    )
+    return [ok_record(first, name="Action1"), ok_record(second, name="Tailscale")]
+
+
+def test_two_offline_sources_keep_their_own_time_in_both_link_orders():
+    # Ticket #109: rows sort by link after summary, so each finding must carry
+    # its own exact time; tested with the links in both sort orders.
+    value_a = (NOW - timedelta(hours=2, minutes=5)).isoformat().replace("+00:00", "Z")
+    value_b = (NOW - timedelta(hours=2, minutes=25)).isoformat().replace("+00:00", "Z")
+
+    html = (
+        _app_client(_twin_records("https://z.example.com/a", "https://a.example.com/b"))
+        .get("/", headers=HEADERS)
+        .text
+    )
+    times = _offline_anchor_times(html)
+    assert times["https://z.example.com/a"] == value_a
+    assert times["https://a.example.com/b"] == value_b
+
+    mirrored = (
+        _app_client(_twin_records("https://a.example.com/a", "https://z.example.com/b"))
+        .get("/", headers=HEADERS)
+        .text
+    )
+    times = _offline_anchor_times(mirrored)
+    assert times["https://a.example.com/a"] == value_a
+    assert times["https://z.example.com/b"] == value_b
+
+
+def test_offline_times_survive_an_allowlist_that_removes_one_or_both_links():
+    # Ticket #109: a dropped link must not cost a reading its exact time.
+    marker_a = _time_marker(NOW - timedelta(hours=2, minutes=5))
+    marker_b = _time_marker(NOW - timedelta(hours=2, minutes=25))
+    value_b = (NOW - timedelta(hours=2, minutes=25)).isoformat().replace("+00:00", "Z")
+    records = _twin_records("https://z.example.com/a", "https://a.example.com/b")
+
+    one_left = (
+        _app_client(records, destinations=Destinations(allowed_hosts=frozenset({"a.example.com"})))
+        .get("/", headers=HEADERS)
+        .text
+    )
+    times = _offline_anchor_times(one_left)
+    assert set(times) == {"https://a.example.com/b"}
+    assert times["https://a.example.com/b"] == value_b
+    assert marker_a in one_left
+    assert "z.example.com" not in one_left
+
+    none_left = (
+        _app_client(
+            records, destinations=Destinations(allowed_hosts=frozenset({"console.example.com"}))
+        )
+        .get("/", headers=HEADERS)
+        .text
+    )
+    assert marker_a in none_left
+    assert marker_b in none_left
+    assert _offline_anchor_times(none_left) == {}
+
+
+def test_a_support_link_in_the_api_passes_the_allowlist():
+    # Ticket #109: the support assessment link in the read API passes the gate too.
+    host = Observation(
+        source="Action1",
+        ref="TEST-REF-SUP",
+        observed_at=NOW,
+        kind=Kind.COMPUTER,
+        name="TEST-SUP",
+        serial="TEST-SERIAL-0032",
+        online=True,
+        os_family="windows",
+        os_edition="Pro",
+        os_release="22H2",
+        support=SupportReport(
+            edition="Pro",
+            release="22H2",
+            end_of_support_on="2020-01-01",
+            published_on="2019-01-01",
+            source="S",
+            link="https://unlisted.example.net/x",
+        ),
+    )
+    destinations = Destinations(allowed_hosts=frozenset({"console.example.com"}))
+    web = _app_client([ok_record(host, name="Action1")], destinations=destinations)
+
+    payload = web.get("/api/v1/devices", headers=HEADERS).json()["devices"][0]
+    assert payload["findings"]
+    assert "unlisted.example.net" not in str(payload)
+    assert "unlisted.example.net" not in web.get("/", headers=HEADERS).text
 
 
 @pytest.mark.parametrize(
