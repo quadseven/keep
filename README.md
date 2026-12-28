@@ -4,7 +4,51 @@ Self-hosted single pane of glass for home tech: inventory, updates, vulnerabilit
 
 Keep is read-only. It reads each source's API, joins the records into devices, and shows one list of what needs attention, worst first. Where a fix exists it links out to it.
 
-The [v1 specification](docs/v1.md) lists the decisions, the rules that follow from them and what is not built.
+Last checked against the code: 2026-12-28.
+
+## Status
+
+In use, and v1 is built. The [v1 specification](docs/v1.md) lists the decisions, the rules that follow from them and what is not built. A deployment lives in its operator's private infrastructure repo, so this file cannot say which build runs.
+
+## Quick start
+
+Keep needs Python 3.12 or later. Copy `.env.example`, fill in your own values, and export them.
+
+```
+uv sync
+PYTHONPATH=src uv run uvicorn --factory keep.web:from_env --port 8080 --no-access-log --no-proxy-headers
+```
+
+A deployment installs `requirements.txt`, which pins every dependency by hash. `/livez` and `/readyz` need no sign-in.
+
+## How to test
+
+```
+uv sync --locked
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest
+```
+
+`.github/workflows/check.yml` runs these four on every pull request. The inventory tests start a throwaway PostgreSQL. Without its server tools on `PATH`, or as root, they are skipped, so read the skip count.
+
+## How it deploys
+
+A merge deploys nothing. A deployment pins a commit of this repo and installs `requirements.txt` in its own repo, so a change reaches users when that pin moves.
+
+## Layout
+
+- `src/keep/`: the web app, the collection runner, the inventory store and the digest.
+- `src/keep/collectors/`: one module for each source.
+- `src/keep/*.sql`: the schemas of the inventory and the Security database.
+- `tests/`: the automated tests, on made-up devices.
+
+## Docs
+
+- [docs/v1.md](docs/v1.md): decisions, rules and what is not built.
+- [AGENTS.md](AGENTS.md): commands, checks and traps.
+
+The rest of this file is the reference.
 
 ## What works today
 
@@ -67,17 +111,6 @@ A workload's containers name their exact image digests, and the scan collector r
 
 A source that is unconfigured, unreachable, refused or malformed is labeled on the page with its reason. Its devices are never called healthy: a device is healthy only when every signal it should have was read successfully. A partial response fails the whole source, and an unknown count stays unknown rather than becoming zero.
 
-## Running it
-
-Keep needs Python 3.12 or later. Copy `.env.example`, fill in your own values, and export them.
-
-```
-uv sync
-PYTHONPATH=src uv run uvicorn --factory keep.web:from_env --port 8080 --no-access-log --no-proxy-headers
-```
-
-A deployment installs `requirements.txt`, which pins every dependency by hash. `/livez` and `/readyz` need no sign-in.
-
 ## Security
 
 The Security page shows operator-verified breach exposure and protective controls for each enrolled person. Keep reads them from a separate SQLite database. If `KEEP_SECURITY_DB` is unset, the section shows that it is unconfigured.
@@ -135,7 +168,6 @@ reverse_proxy http://keep.example.internal:8080 {
 
 - Network reach from Keep to each source. The local UniFi API needs a route to the console.
 - An Action1 API credential, and a UniFi Network API key. Keep only sends read requests apart from the Action1 token exchange, but neither vendor's key is restricted to reads by this app, so scope them as tightly as your plan allows.
-- Pull requests run the lint and the tests in `.github/workflows/check.yml`.
 
 ## Reviewed external links
 
