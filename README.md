@@ -4,7 +4,51 @@ Self-hosted single pane of glass for home tech: inventory, updates, vulnerabilit
 
 Keep is read-only. It reads each source's API, joins the records into devices, and shows one list of what needs attention, worst first. Where a fix exists it links out to it.
 
-The [v1 specification](docs/v1.md) lists the decisions, the rules that follow from them and what is not built.
+Last checked against the code: 2026-12-28.
+
+## Status
+
+In use, and v1 is built. The [v1 specification](docs/v1.md) lists the decisions, the rules that follow from them and what is not built. A deployment lives in its operator's private infrastructure repo, so this file cannot say which build runs.
+
+## Quick start
+
+Keep needs Python 3.12 or later. Copy `.env.example`, fill in your own values, and export them.
+
+```
+uv sync
+PYTHONPATH=src uv run uvicorn --factory keep.web:from_env --port 8080 --no-access-log --no-proxy-headers
+```
+
+A deployment installs `requirements.txt`, which pins every dependency by hash. `/livez` and `/readyz` need no sign-in.
+
+## How to test
+
+```
+uv sync --locked
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest
+```
+
+`.github/workflows/check.yml` runs these four on every pull request. The inventory tests start a throwaway PostgreSQL. Without its server tools on `PATH`, or as root, they are skipped, so read the skip count.
+
+## How it deploys
+
+A merge deploys nothing. A deployment pins a commit of this repo and installs `requirements.txt` in its own repo, so a change reaches users when that pin moves.
+
+## Layout
+
+- `src/keep/`: the web app, the collection runner, the inventory store and the digest.
+- `src/keep/collectors/`: one module for each source.
+- `src/keep/*.sql`: the schemas of the inventory and the Security database.
+- `tests/`: the automated tests, on made-up devices.
+
+## Docs
+
+- [docs/v1.md](docs/v1.md): decisions, rules and what is not built.
+- [AGENTS.md](AGENTS.md): commands, checks and traps.
+
+The rest of this file is the reference.
 
 ## What works today
 
@@ -67,17 +111,6 @@ A workload's containers name their exact image digests, and the scan collector r
 
 A source that is unconfigured, unreachable, refused or malformed is labeled on the page with its reason. Its devices are never called healthy: a device is healthy only when every signal it should have was read successfully. A partial response fails the whole source, and an unknown count stays unknown rather than becoming zero.
 
-## Running it
-
-Keep needs Python 3.12 or later. Copy `.env.example`, fill in your own values, and export them.
-
-```
-uv sync
-PYTHONPATH=src uv run uvicorn --factory keep.web:from_env --port 8080 --no-access-log --no-proxy-headers
-```
-
-A deployment installs `requirements.txt`, which pins every dependency by hash. `/livez` and `/readyz` need no sign-in.
-
 ## Security
 
 The Security page shows operator-verified breach exposure and protective controls for each enrolled person. Keep reads them from a separate SQLite database. If `KEEP_SECURITY_DB` is unset, the section shows that it is unconfigured.
@@ -135,7 +168,6 @@ reverse_proxy http://keep.example.internal:8080 {
 
 - Network reach from Keep to each source. The local UniFi API needs a route to the console.
 - An Action1 API credential, and a UniFi Network API key. Keep only sends read requests apart from the Action1 token exchange, but neither vendor's key is restricted to reads by this app, so scope them as tightly as your plan allows.
-- Pull requests run the lint and the tests in `.github/workflows/check.yml`.
 
 ## Reviewed external links
 
@@ -143,6 +175,6 @@ Set `KEEP_ALLOWED_LINK_HOSTS` to a space- or comma-separated list of reviewed HT
 
 ## Daily digest
 
-`python -m keep.digest` runs one pass of the daily change digest against the same environment as the collectors. It reads every configured source, consumes the inventory view, and sends at most one summary per UTC day and channel over HTTPS webhooks (`KEEP_DIGEST_CHAT_URL`, `KEEP_DIGEST_EMAIL_URL`); each channel may carry its own bearer token (`KEEP_DIGEST_CHAT_TOKEN`, `KEEP_DIGEST_EMAIL_TOKEN`), which is sent as the request's Authorization header and never reaches a log line or an error text. The address `off` switches a channel off; one with no address fails the run on a day that has something for it. `KEEP_DIGEST_CHAT_FORMAT=discord` (or the same for email) sends one text as a Discord webhook takes it, cut at whole lines with a count of the rest, which waits for a later digest with room; without it the body is Keep's own JSON. A finding appears when it is new or worsened - a higher severity on the same episode - and stays quiet while it only ages. Only a new or worsened confirmed critical vulnerability goes to the email channel. A finding counts as confirmed only when its source read answered OK: the silence of a failed source is never health, and a missing or unknown count never proves recovery. A run also fails when a configured source left no record at all or its last attempt is older than a daily cycle, so a collector that has stopped never looks like a calm night. A finding is over only when the source that reported it was read well this run and no longer reports it - the finding's record keeps which source produced it, so another source still seeing the device proves nothing; if the reporting source lists the device again later, that starts a new episode. A finding that no source reported - one the assessment derived, such as storage, protection, OS support or connector state - is over only when every source of the run was read well.
+`python -m keep.digest` runs one pass of the daily change digest against the same environment as the collectors. It reads every configured source, consumes the inventory view, and sends at most one summary per UTC day and channel over HTTPS webhooks (`KEEP_DIGEST_CHAT_URL`, `KEEP_DIGEST_EMAIL_URL`); each channel may carry its own bearer token (`KEEP_DIGEST_CHAT_TOKEN`, `KEEP_DIGEST_EMAIL_TOKEN`), which is sent as the request's Authorization header and never reaches a log line or an error text. The address `off` switches a channel off; `log` prints the day's list as one line in the job's own log, `digest` and a JSON object with the day, the count, the worst severity and the lines, and sends nothing; one with no address fails the run on a day that has something for it. `KEEP_DIGEST_CHAT_FORMAT=discord` (or the same for email) sends one text as a Discord webhook takes it, cut at whole lines with a count of the rest, which waits for a later digest with room; without it the body is Keep's own JSON. A finding appears when it is new or worsened - a higher severity on the same episode - and stays quiet while it only ages. Only a new or worsened confirmed critical vulnerability goes to the email channel. A finding counts as confirmed only when its source read answered OK: the silence of a failed source is never health, and a missing or unknown count never proves recovery. A run also fails when a configured source left no record at all or its last attempt is older than a daily cycle, so a collector that has stopped never looks like a calm night. A finding is over only when the source that reported it was read well this run and no longer reports it - the finding's record keeps which source produced it, so another source still seeing the device proves nothing; if the reporting source lists the device again later, that starts a new episode. A finding that no source reported - one the assessment derived, such as storage, protection, OS support or connector state - is over only when every source of the run was read well.
 
 Delivery state lives in its own SQLite database (`KEEP_DIGEST_STATE_DB`), with one bounded record per channel and day: retries are bounded, a send that may or may not have arrived is held as uncertain and never sent twice, and two racing workers cannot duplicate a dispatch. A retry sends what is true when it runs: a finding that was fixed or acknowledged meanwhile is not repeated, and when nothing is left the record closes without a send. What an uncertain send may have said stays quiet at that severity and below, while the uncertainty itself keeps being surfaced - reported with exit code 1 - until each of its items is acknowledged or its episode is over, or until the records age out of the retention window. Dated operator acknowledgements (`KEEP_ACKNOWLEDGEMENTS_FILE`, a private JSON file) quiet an item until it escalates or recurs in a new episode. Message payloads carry findings, severities, actions and reviewed links only - no serials, machine ids or addresses; every text from a source stays on one line; and every link passes the same reviewed-host gate as the page and API.
