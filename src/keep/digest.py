@@ -673,6 +673,18 @@ class WebhookSender:
             raise DeliveryError(error.reason, uncertain=error.uncertain) from error
 
 
+def log_line(message: DigestMessage) -> None:
+    """Print the day's list as one line for a reader of this job's log, and
+    send it nowhere. It names no device id: the text says all a reader needs."""
+    told = {
+        "day": message.day.isoformat(),
+        "count": len(message.items),
+        "worst": max(message.items, key=lambda item: item.severity_rank).severity,
+        "lines": message.text.split("\n")[1:],
+    }
+    print(f"digest {json.dumps(told, sort_keys=True)}", flush=True)
+
+
 def channel_off(message: DigestMessage) -> None:
     """The sender of a channel the operator switched off: nothing is claimed,
     marked or failed for it, so what is still open is told once it is on."""
@@ -926,6 +938,8 @@ def deliver_daily_digest(
     )
 
 
+# What a channel's address may say in place of an address.
+_WORDS: dict[str, ChannelSender] = {"off": channel_off, "log": log_line}
 _FORMATS = {"": (DigestMessage.to_payload, None), "discord": (discord_payload, discord_fit)}
 
 
@@ -936,8 +950,8 @@ def _env_sender(source: Mapping[str, str], channel: str) -> tuple[ChannelSender 
     url = (source.get(f"{prefix}_URL") or "").strip()
     if not url:
         return (None,)
-    if url == "off":
-        return (channel_off,)
+    if url in _WORDS:
+        return (_WORDS[url],)
     if (refusal := url_refusal(url)) is not None:
         log.error("digest_channel_address_refused key=%s reason=%s", f"{prefix}_URL", refusal)
         return None

@@ -1426,6 +1426,51 @@ def test_a_discord_channel_gets_one_text_that_can_notify_nobody(tmp_path: Path, 
     }
 
 
+def _log_channel(tmp_path: Path, monkeypatch, capsys, day: datetime = DAY1, **more):
+    """One run whose chat channel is the job's own log: the lines it printed."""
+    code, sent = _run_with_one_critical(
+        tmp_path,
+        monkeypatch,
+        day,
+        KEEP_DIGEST_CHAT_URL="log",
+        KEEP_DIGEST_EMAIL_URL="off",
+        **more,
+    )
+    assert (code, sent) == (0, [])
+    return capsys.readouterr().out.splitlines()
+
+
+def test_the_log_channel_prints_the_days_list_as_one_line_and_sends_nothing(
+    tmp_path: Path, monkeypatch, capsys
+):
+    [line] = _log_channel(tmp_path, monkeypatch, capsys)
+    word, _, told = line.partition(" ")
+    assert word == "digest"
+    assert json.loads(told) == {
+        "day": "2026-01-10",
+        "count": 1,
+        "worst": "critical",
+        "lines": [
+            "- [critical] TEST-HOST-1: 1 critical vulnerabilities"
+            " (action: Review critical vulnerability, episode 1)"
+        ],
+    }
+
+
+def test_the_log_channel_says_a_finding_once(tmp_path: Path, monkeypatch, capsys):
+    assert len(_log_channel(tmp_path, monkeypatch, capsys)) == 1
+    assert _log_channel(tmp_path, monkeypatch, capsys) == []
+    assert _log_channel(tmp_path, monkeypatch, capsys, DAY1 + timedelta(days=1)) == []
+
+
+def test_the_log_channel_names_no_address_and_stays_one_line(tmp_path: Path, monkeypatch, capsys):
+    sick = _obs(mac(1), vulns_critical=1, at=DAY1)
+    sick = replace(sick, name=f"nas\n{mac(1)} 192.0.2.7", link="https://192.0.2.1")
+    [line] = _log_channel(tmp_path, monkeypatch, capsys, sick=sick)
+    assert "192.0.2" not in line
+    assert mac(1) not in line
+
+
 @pytest.mark.parametrize("form", ["", "discord"], ids=["plain", "discord"])
 def test_no_address_at_home_leaves_with_a_message(tmp_path: Path, monkeypatch, form):
     sick = _obs(mac(1), vulns_critical=1, at=DAY1)
