@@ -405,7 +405,7 @@ def test_a_later_complete_report_recovers_without_erasing_the_failure_history():
 
 
 def test_collector_rejects_cross_origin_next_page_and_runner_cache_round_trip(tmp_path: Path):
-    # Source: AGENTS.md (collectors fail closed) + #99 persistence.
+    # Source: src/keep/AGENTS.md (collectors fail closed) + #99 persistence.
     seen: list[str] = []
 
     def bad_next(url, headers=None, trust_pem=None, limits=None):

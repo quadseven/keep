@@ -640,7 +640,7 @@ def test_workload_has_no_endpoint_antivirus_requirement(tmp_path: Path, monkeypa
 
 
 def test_action1_collector_reads_managed_protection_and_fails_closed_on_bad_payload():
-    # Source: #103 What to build (managed endpoint report) + AGENTS.md (collectors fail closed).
+    # Source: #103 What to build (managed endpoint report) + src/keep/AGENTS.md (fail closed).
     good_endpoint = {
         "id": "TEST-EP-1",
         "name": "win-host.example",
@@ -873,7 +873,7 @@ def test_web_cache_invalidates_when_protection_assessment_crosses_24h_expiry(
 
 
 def test_local_protection_collector_rejects_cross_origin_next_page_and_redacts_token():
-    # Source: AGENTS.md (collectors fail closed) + FLEET rule 40 (never log credentials).
+    # Source: src/keep/AGENTS.md (collectors fail closed) + FLEET rule 40 (never log credentials).
     seen: list[str] = []
 
     def fake_fetch(url, headers=None, trust_pem=None, limits=None):
