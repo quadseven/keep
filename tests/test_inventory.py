@@ -414,6 +414,97 @@ def test_offline_finding_formats_sub_day_and_day_ages(last_seen, expected_summar
     assert view.attention[0].findings[0].summary == expected_summary
 
 
+def _offline_severity(*readings, last_seen):
+    """The severity of the offline finding of one machine, told by (source, more fields)."""
+    records = [
+        record(
+            source,
+            computer(
+                "TEST-MACHINE",
+                source=source,
+                serial="TEST-SERIAL-SLEEPS",
+                online=False,
+                last_seen=last_seen,
+                **more,
+            ),
+        )
+        for source, more in readings
+    ]
+    [device] = build(records, NOW).attention
+    return {f.severity for f in device.findings if f.kind == "offline"}
+
+
+@pytest.mark.parametrize(
+    "readings",
+    [
+        [("Action1", {"detail": "Windows 11 (24H2)", "os_family": "windows"})],
+        [("Action1", {"detail": "macOS 15.2"})],
+        [("Tailscale", {"detail": "iOS / 1.90.1"})],
+        [("Tailscale", {"detail": "android / 1.90.1"})],
+        [
+            ("Action1", {"detail": "Windows 11 (24H2)", "os_family": "windows"}),
+            ("Tailscale", {"detail": "windows / 1.90.1"}),
+        ],
+    ],
+)
+def test_a_personal_machine_that_is_off_counts_after_a_week_not_after_hours(readings):
+    for age in (timedelta(hours=2), timedelta(days=6, hours=23)):
+        assert _offline_severity(*readings, last_seen=NOW - age) == {Severity.LOW}
+    for age in (timedelta(days=7), timedelta(days=40)):
+        assert _offline_severity(*readings, last_seen=NOW - age) == {Severity.HIGH}
+
+
+@pytest.mark.parametrize(
+    "readings",
+    [
+        [("Action1", {"detail": "Windows Server 2025", "os_family": "windows"})],
+        [
+            (
+                "Action1",
+                {"detail": "Windows", "os_family": "windows", "os_edition": "Server Standard"},
+            )
+        ],
+        [("Tailscale", {"detail": "linux / ubuntu noble / 1.90.1"})],
+        [("Tailscale", {"detail": None})],
+        [("Kubernetes", {"detail": "Windows 11"})],
+        [("Proxmox", {"detail": "Windows 11"})],
+        [("Beszel", {"detail": "macOS 15.2"})],
+        [
+            ("Tailscale", {"detail": "macOS / 1.90.1"}),
+            ("Beszel", {"detail": "macOS 15.2"}),
+        ],
+    ],
+)
+def test_a_server_or_an_unknown_machine_that_is_off_counts_at_once(readings):
+    assert _offline_severity(*readings, last_seen=NOW - timedelta(minutes=10)) == {Severity.HIGH}
+
+
+def test_a_client_that_only_the_network_knows_is_personal_too():
+    def severity(age):
+        away = Observation(
+            source="UniFi",
+            ref="TEST-CLIENT",
+            observed_at=NOW,
+            kind=Kind.CLIENT,
+            name="TEST-PHONE",
+            macs=(mac(0x31),),
+            online=False,
+            last_seen=NOW - age,
+        )
+        view = build([record("UniFi", away)], NOW)
+        [device] = [*view.attention, *view.clients]
+        return [f.severity for f in device.findings if f.kind == "offline"]
+
+    assert severity(timedelta(hours=2)) == [Severity.LOW]
+    assert severity(timedelta(days=8)) == [Severity.HIGH]
+
+
+def test_a_personal_machine_nobody_can_date_counts_at_once():
+    assert _offline_severity(("Action1", {"detail": "Windows 11"}), last_seen=None) == {
+        Severity.HIGH
+    }
+
+
 def test_joined_device_detail_combines_distinct_non_empty_details_in_order():
     shared = mac(0x20)
     obs_a = computer(

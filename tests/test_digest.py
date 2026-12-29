@@ -1130,6 +1130,29 @@ def test_two_sources_report_the_same_item_whatever_the_record_order(tmp_path: Pa
     assert items_by_order[0][1] == solo_offline.summary
 
 
+def test_a_personal_machine_off_for_a_week_is_said_again_as_worse(tmp_path: Path):
+    store = DigestStore(tmp_path / "sleeps.sqlite3")
+    said = []
+    for day in (0, 1, 7, 8):
+        now = DAY1 + timedelta(days=day)
+        chat = _RecordingSender()
+        machine = Observation(
+            source="Action1",
+            ref="TEST-REF-SLEEPS",
+            observed_at=now,
+            kind=Kind.COMPUTER,
+            name="TEST-DESKTOP",
+            detail="Windows 11 (24H2)",
+            online=False,
+            last_seen=DAY1 - timedelta(hours=2),
+        )
+        deliver_daily_digest(
+            [_ok(machine, at=now)], now, store, chat_sender=chat, email_sender=_RecordingSender()
+        )
+        said.append([item.severity for message in chat.sent for item in message.items])
+    assert said == [["low"], [], ["high"], []]
+
+
 def test_the_message_text_carries_exactly_its_items(tmp_path: Path):
     # Ticket #108: no phantom counts - the text lists exactly the items it carries.
     store = DigestStore(tmp_path / "text.sqlite3")

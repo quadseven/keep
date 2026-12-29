@@ -77,6 +77,7 @@ _ACTIONS = {
     ("updates", Severity.MEDIUM): "Install pending updates",
     ("firmware", Severity.MEDIUM): "Apply firmware update",
     ("offline", Severity.HIGH): "Check offline device",
+    ("offline", Severity.LOW): "None yet, it may be switched off",
     ("reboot", Severity.LOW): "Schedule reboot",
 }
 _ACTION_FALLBACK = "Review finding"

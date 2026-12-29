@@ -8,6 +8,7 @@ successfully; anything less lands in the unknown bucket.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -456,6 +457,37 @@ def relative_age_valid_until(moment: datetime, now: datetime) -> datetime:
     return moment + timedelta(seconds=next_seconds)
 
 
+# What people switch off or let sleep. A server's own reporters, a server edition,
+# Linux and a system nobody names are not in it: those count at once.
+PERSONAL_OFF_AFTER = timedelta(days=7)
+_ALWAYS_ON_SOURCES = frozenset({"Beszel", "Kubernetes", "Proxmox"})
+_PERSONAL_SYSTEMS = frozenset(
+    {"windows", "win10", "win11", "macos", "osx", "darwin", "ios", "ipados", "tvos", "android"}
+)
+_SERVER_SYSTEMS = frozenset({"server", "linux"})
+
+
+def _is_personal(group: list[Observation]) -> bool:
+    """True when every reading of this machine fits a desktop, a laptop or a phone.
+    One that only the network knows as a client is taken for such a thing too."""
+    words: set[str] = set()
+    for o in group:
+        if o.kind not in (Kind.COMPUTER, Kind.CLIENT) or o.source in _ALWAYS_ON_SOURCES:
+            return False
+        if o.kind is Kind.COMPUTER:
+            told = " ".join(filter(None, (o.os_family, o.os_edition, o.detail))).casefold()
+            words.update(re.findall(r"[a-z0-9]+", told))
+    if all(o.kind is Kind.CLIENT for o in group):
+        return True
+    return bool(words & _PERSONAL_SYSTEMS) and not words & _SERVER_SYSTEMS
+
+
+def _offline_severity(o: Observation, now: datetime, personal: bool) -> Severity:
+    if personal and o.last_seen is not None and now - o.last_seen < PERSONAL_OFF_AFTER:
+        return Severity.LOW
+    return Severity.HIGH
+
+
 def unavailable_label(kind: Kind) -> str:
     """A workload that fails its readiness is unready, not offline."""
     return "Unready" if kind is Kind.WORKLOAD else "Offline"
@@ -478,7 +510,9 @@ def _pending_update(
     )
 
 
-def _findings(observation: Observation, record: SourceRecord, now: datetime) -> list[Finding]:
+def _findings(
+    observation: Observation, record: SourceRecord, now: datetime, personal: bool = False
+) -> list[Finding]:
     o = observation
     # Provenance travels on the finding itself: when this reading's source did
     # not read OK, every finding built from it is stale, whatever its kind.
@@ -510,7 +544,7 @@ def _findings(observation: Observation, record: SourceRecord, now: datetime) -> 
         when = f", last seen {relative_age(o.last_seen, now)}" if o.last_seen else ""
         found.append(
             Finding(
-                Severity.HIGH,
+                _offline_severity(o, now, personal),
                 "offline",
                 f"{unavailable_label(o.kind)}{when}",
                 o.link,
@@ -889,13 +923,14 @@ def _device(
 ) -> Device:
     ordered = group if len(group) == 1 else sorted(group, key=_observation_key)
     name = ordered[0].name.strip() or ordered[0].name
+    personal = _is_personal(ordered)
     findings = []
     gaps = []
     for observation in ordered:
         record = by_source[observation.source]
         findings.extend(
             _apply_destinations(
-                _findings(observation, record, now),
+                _findings(observation, record, now, personal),
                 observation,
                 destinations,
             )
