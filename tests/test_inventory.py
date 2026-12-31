@@ -499,6 +499,54 @@ def test_a_client_that_only_the_network_knows_is_personal_too():
     assert severity(timedelta(days=8)) == [Severity.HIGH]
 
 
+def _gone_client(address, age, name=None, **more):
+    """The offline finding of a client the network knows, gone for `age`."""
+    away = Observation(
+        source="UniFi",
+        ref=address,
+        observed_at=NOW,
+        kind=Kind.CLIENT,
+        name=name or address,
+        macs=(address,),
+        online=False,
+        last_seen=None if age is None else NOW - age,
+        **more,
+    )
+    view = build([record("UniFi", away)], NOW)
+    [device] = [*view.attention, *view.clients]
+    [offline] = [f for f in device.findings if f.kind == "offline"]
+    return offline
+
+
+FACTORY_ADDRESS = mac(0x31)
+PRIVATE_ADDRESS = "02" + FACTORY_ADDRESS[2:]  # the bit that says "made up"
+
+
+@pytest.mark.parametrize("name", [None, "TEST-PHONE"])
+def test_a_client_with_a_made_up_address_never_counts_for_being_gone(name):
+    for age in (timedelta(hours=2), timedelta(days=7), timedelta(days=400), None):
+        assert _gone_client(PRIVATE_ADDRESS, age, name).severity is Severity.LOW
+
+
+def test_a_nameless_client_with_its_makers_address_counts_after_a_week():
+    assert _gone_client(FACTORY_ADDRESS, timedelta(days=6)).severity is Severity.LOW
+    assert _gone_client(FACTORY_ADDRESS, timedelta(days=7)).severity is Severity.HIGH
+
+
+@pytest.mark.parametrize(
+    ("detail", "said"),
+    [("wired", "(wired, no name in the router)"), (None, "(no name in the router)")],
+)
+def test_a_nameless_client_says_what_is_known_of_it(detail, said):
+    offline = _gone_client(FACTORY_ADDRESS, timedelta(days=8), detail=detail)
+    assert offline.summary == f"Offline, last seen 8 days ago {said}"
+
+
+def test_a_named_client_says_nothing_of_a_name():
+    offline = _gone_client(FACTORY_ADDRESS, timedelta(days=8), "TEST-CAM", detail="wired")
+    assert offline.summary == "Offline, last seen 8 days ago"
+
+
 def test_a_personal_machine_nobody_can_date_counts_at_once():
     assert _offline_severity(("Action1", {"detail": "Windows 11"}), last_seen=None) == {
         Severity.HIGH

@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from enum import IntEnum
 
 from keep.appliances import ApplianceAssessment, assess_appliance
-from keep.collectors.parse import mac
+from keep.collectors.parse import mac, mac_address
 from keep.connectors import ConnectorAssessment, ConnectorPolicyCatalog, assess_connector
 from keep.links import Destinations, safe_url
 from keep.model import Kind, Observation, SourceRecord, SourceState
@@ -482,7 +482,24 @@ def _is_personal(group: list[Observation]) -> bool:
     return bool(words & _PERSONAL_SYSTEMS) and not words & _SERVER_SYSTEMS
 
 
+def _has_private_address(o: Observation) -> bool:
+    """True for a client whose hardware address was made up, as phones and laptops
+    do for each network. Few cameras or sensors do, so this is a guess: such a
+    client is rated low, and stays in the list."""
+    return o.kind is Kind.CLIENT and mac_address(o.ref) is not None and mac(o.ref) is None
+
+
+def _nameless_client(o: Observation) -> str:
+    """What can be said of a client the network has only an address for."""
+    if o.kind is not Kind.CLIENT or o.name != o.ref:
+        return ""
+    return f" ({', '.join(filter(None, (o.detail, 'no name in the router')))})"
+
+
 def _offline_severity(o: Observation, now: datetime, personal: bool) -> Severity:
+    # Gone for good is what a visitor's phone does, so no age makes it count.
+    if personal and _has_private_address(o):
+        return Severity.LOW
     if personal and o.last_seen is not None and now - o.last_seen < PERSONAL_OFF_AFTER:
         return Severity.LOW
     return Severity.HIGH
@@ -546,7 +563,7 @@ def _findings(
             Finding(
                 _offline_severity(o, now, personal),
                 "offline",
-                f"{unavailable_label(o.kind)}{when}",
+                f"{unavailable_label(o.kind)}{when}{_nameless_client(o)}",
                 o.link,
                 stale=stale,
                 last_seen=o.last_seen,
